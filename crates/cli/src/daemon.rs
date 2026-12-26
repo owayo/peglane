@@ -6,7 +6,8 @@ mod tests;
 
 use crate::{
     agents::{self, Agent},
-    github, home, ipc,
+    github, home,
+    ipc::{self, StatusStage, StatusTrace},
     sessions::{self, Sessions},
     setup, skill,
 };
@@ -229,9 +230,22 @@ impl App {
     }
 
     fn snapshot(&self, method: &str, p: &Value, actor: &Value) -> Result<Value> {
+        self.snapshot_traced(method, p, actor, &StatusTrace::default())
+    }
+
+    fn snapshot_traced(
+        &self,
+        method: &str,
+        p: &Value,
+        actor: &Value,
+        trace: &StatusTrace,
+    ) -> Result<Value> {
+        trace.mark(StatusStage::ReadingPeers);
         let net = self.net();
         let peers = net.peers();
+        trace.mark(StatusStage::WaitingForSnapshot);
         let mut s = self.shared.lock();
+        trace.mark(StatusStage::SnapshotLocked);
         let mut warnings = net.warnings();
         warnings.extend(s.errors.values().cloned());
         if method == "whoami" {
@@ -374,9 +388,22 @@ impl App {
         Ok(result)
     }
 
+    #[cfg(test)]
     fn dispatch(&self, pid: u32, method: &str, p: Value) -> Result<Value> {
+        self.dispatch_traced(pid, method, p, &StatusTrace::default())
+    }
+
+    fn dispatch_traced(
+        &self,
+        pid: u32,
+        method: &str,
+        p: Value,
+        trace: &StatusTrace,
+    ) -> Result<Value> {
         ensure!(p.is_object(), "Expected named parameters");
+        trace.mark(StatusStage::CheckingCaller);
         let gui = sessions::is_desktop(pid);
+        trace.mark(StatusStage::CallerChecked);
         if !gui
             && !matches!(
                 method,
@@ -445,7 +472,9 @@ impl App {
             _ => {}
         }
         let actor = {
+            trace.mark(StatusStage::WaitingForState);
             let mut s = self.shared.lock();
+            trace.mark(StatusStage::StateLocked);
             let settings = s.settings.clone();
             if gui {
                 json!({"node":settings["name"],"node_id":settings["node_id"],"provider":"human","session":"desktop","os":settings["os"]})
@@ -459,17 +488,23 @@ impl App {
                 {
                     return Ok(json!({"ok":true}));
                 }
+                trace.mark(StatusStage::ResolvingSession);
                 let actor = s.sessions.resolve(pid, &settings, &p, method == "hook");
+                trace.mark(StatusStage::SessionResolved);
                 ensure!(
                     actor["session_conflict"] != true,
                     "Session is active in another process"
                 );
+                trace.mark(StatusStage::ObservingRun);
                 s.observe_run(&actor)?;
+                trace.mark(StatusStage::RunObserved);
                 actor
             }
         };
         let result = match method {
-            "whoami" | "board_list" | "hook" | "inbox" => self.snapshot(method, &p, &actor),
+            "whoami" | "board_list" | "hook" | "inbox" => {
+                self.snapshot_traced(method, &p, &actor, trace)
+            }
             "task_claim" => self.claim(&p, &actor, false),
             "request_create" => self.create(&p, &actor, gui),
             _ => self.task(method, &p, &actor, gui),
@@ -529,9 +564,9 @@ pub fn run() -> Result<()> {
         .open(dir.join("logs/daemon.log"))?;
     writeln!(log, "{} listening on TCP {}", now(), app.net().port())?;
     app.background();
-    ipc::serve(&dir, move |pid, method, params| {
+    ipc::serve(&dir, move |pid, method, params, trace| {
         Ok(app
-            .dispatch(pid, method, params)
+            .dispatch_traced(pid, method, params, trace)
             .unwrap_or_else(|e| json!({"ok":false,"result":"denied","reason":format!("{e:#}")})))
     })
 }

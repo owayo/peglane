@@ -88,6 +88,46 @@ fn conflict_notifications_follow_a_conversation_bound_after_sync() -> Result<()>
 }
 
 #[test]
+fn status_reports_the_lock_wait_before_the_session_can_be_resolved() -> Result<()> {
+    use StatusStage::*;
+
+    let (app, _dir) = sandbox()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(32);
+    thread::scope(|scope| -> Result<()> {
+        let held = app.shared.lock();
+        let request = scope.spawn(|| {
+            let trace = StatusTrace::start(&json!("whoami"), Some(&tx));
+            app.dispatch_traced(
+                std::process::id(),
+                "whoami",
+                json!({"clientInfo":{"name":"codex"}}),
+                &trace,
+            )
+        });
+        for expected in [Received, CheckingCaller, CallerChecked, WaitingForState] {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10))?.2, expected);
+        }
+        assert!(rx.try_recv().is_err());
+        drop(held);
+        assert_eq!(request.join().unwrap()?["ok"], true);
+        assert_eq!(
+            rx.try_iter().map(|event| event.2).collect::<Vec<_>>(),
+            [
+                StateLocked,
+                ResolvingSession,
+                SessionResolved,
+                ObservingRun,
+                RunObserved,
+                ReadingPeers,
+                WaitingForSnapshot,
+                SnapshotLocked
+            ]
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn github_credentials_are_desktop_only_and_optional() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let pid = std::process::id();

@@ -156,6 +156,10 @@ The result shows the account and the number of matches, including cards already 
 
 Open **Agents** to see sessions grouped by computer. Peglane registers the session on MCP connection, even before the first tool call. A session hook or a CLI call from the agent can also register it. The hook supplies the conversation ID so that a resumed conversation can recover its claims. You do not need to add each session by hand.
 
+MCP can list tools and answer `ping` while it registers the session. The first tool that needs the daemon waits for registration to finish.
+
+To diagnose a slow `peglane status`, start the daemon with `PEGLANE_TRACE_STATUS=1` in its environment. For `whoami` requests, including MCP registration, the daemon writes a local sequence number, elapsed microseconds and stage names to standard error. Follow the same `seq` from `Received` through `WaitingForState`, `ResolvingSession` and `WritingReply` to `ReplyWritten` or `WriteFailed`. Tracing omits request contents and drops entries if its queue fills. Restart the daemon without the variable to turn it off.
+
 If the conversation ID arrives after a duplicate claim, the session still gets the warning in its inbox and on the next prompt.
 
 ### Claim an issue

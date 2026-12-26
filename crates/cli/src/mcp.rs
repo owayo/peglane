@@ -1,6 +1,9 @@
 //! A narrow stdio bridge. Only the tools advertised here are callable from MCP.
 
-use std::io::{self, BufRead, Read, Write};
+use std::{
+    io::{self, BufRead, Read, Write},
+    thread,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -326,40 +329,54 @@ fn handle(
 fn serve_stdio(
     mut input: impl BufRead,
     mut output: impl Write,
-    call: impl Fn(&str, Value) -> Result<Value>,
+    call: impl Fn(&str, Value) -> Result<Value> + Sync,
 ) -> Result<()> {
-    let mut client = Value::Null;
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = input
-            .by_ref()
-            .take(8 * 1024 * 1024)
-            .read_until(b'\n', &mut line)?;
-        if n == 0 {
-            break;
-        }
-        ensure!(n < 8 * 1024 * 1024, "MCP request too large");
-        let connecting = client.is_null();
-        let response = match serde_json::from_slice(&line) {
-            Ok(request) => handle(request, &mut client, &call),
-            Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
-        };
-        if let Some(response) = response {
-            writeln!(output, "{response}")?;
-            output.flush()?;
-            // Only initialize sets clientInfo. Acknowledge it before contacting
-            // the daemon so a cold start doesn't delay protocol negotiation.
-            // A later tool call resolves the same run and retries if needed.
-            if connecting
-                && client.is_object()
-                && let Err(error) = call("whoami", json!({"clientInfo":client}))
-            {
-                eprintln!("Peglane could not register this session: {error}");
+    // Join on EOF or an early I/O error even if no tool is ever called.
+    thread::scope(|scope| {
+        let mut registration: Option<thread::ScopedJoinHandle<'_, ()>> = None;
+        let mut client = Value::Null;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = input
+                .by_ref()
+                .take(8 * 1024 * 1024)
+                .read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            ensure!(n < 8 * 1024 * 1024, "MCP request too large");
+            let connecting = client.is_null();
+            let response = match serde_json::from_slice(&line) {
+                Ok(request) => handle(request, &mut client, |method, args| {
+                    // Local replies never reach IPC. Keep actual calls ordered so
+                    // a late registration cannot overwrite a newer session.
+                    if let Some(worker) = registration.take() {
+                        worker
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("Registration failed"))?;
+                    }
+                    call(method, args)
+                }),
+                Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
+            };
+            if let Some(response) = response {
+                writeln!(output, "{response}")?;
+                output.flush()?;
+                // Only initialize sets clientInfo. Register once after its reply.
+                if connecting && client.is_object() {
+                    let args = json!({"clientInfo":client});
+                    let register = &call;
+                    registration = Some(scope.spawn(move || {
+                        if register("whoami", args).is_err() {
+                            eprintln!("Peglane could not register this session");
+                        }
+                    }));
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -369,6 +386,60 @@ pub(crate) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    #[test]
+    fn slow_registration_allows_local_replies_before_the_first_tool_call() -> Result<()> {
+        struct Replies(Vec<u8>, mpsc::Sender<Value>);
+        impl Write for Replies {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.1.send(serde_json::from_slice(&self.0)?).unwrap();
+                self.0.clear();
+                Ok(())
+            }
+        }
+        let input = br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"ping"}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"board_list"}}
+"#;
+        let (responses, replies) = mpsc::channel();
+        let (starting, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let bridge = std::thread::spawn(move || {
+            let wait = Mutex::new(wait);
+            let registered = AtomicBool::new(false);
+            serve_stdio(&input[..], Replies(vec![], responses), |method, _| {
+                if method == "whoami" {
+                    starting.send(())?;
+                    wait.lock().unwrap().recv()?;
+                    registered.store(true, Ordering::SeqCst);
+                } else {
+                    assert_eq!(method, "board_list");
+                    assert!(registered.load(Ordering::SeqCst));
+                }
+                Ok(json!({"ok":true}))
+            })
+        });
+        let timeout = std::time::Duration::from_secs(5);
+        assert_eq!(replies.recv_timeout(timeout)?["id"], 1);
+        started.recv_timeout(timeout)?;
+        assert!(replies.recv_timeout(timeout)?["result"]["tools"].is_array());
+        assert_eq!(replies.recv_timeout(timeout)?["id"], 3);
+        release.send(())?;
+        assert_eq!(replies.recv_timeout(timeout)?["id"], 4);
+        bridge.join().unwrap()
+    }
 
     #[test]
     fn stdio_negotiates_version_and_ignores_notifications() {
@@ -379,15 +450,15 @@ not json
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"approve"}}
 "#;
         let mut output = Vec::new();
-        let registrations = std::cell::Cell::new(0);
+        let registrations = AtomicUsize::new(0);
         serve_stdio(&input[..], &mut output, |method, args| {
             assert_eq!(method, "whoami");
             assert_eq!(args, json!({"clientInfo":{"name":"codex","version":""}}));
-            registrations.set(registrations.get() + 1);
+            registrations.fetch_add(1, Ordering::SeqCst);
             bail!("daemon offline")
         })
         .unwrap();
-        assert_eq!(registrations.get(), 1);
+        assert_eq!(registrations.into_inner(), 1);
         let responses: Vec<Value> = output
             .as_slice()
             .lines()
@@ -433,18 +504,18 @@ not json
         let input = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"claude-code","version":"1","extra":"ignored"}}}
 "#;
         let mut output = Vec::new();
-        let called = std::cell::Cell::new(false);
+        let called = AtomicBool::new(false);
         serve_stdio(&input[..], &mut output, |method, args| {
             assert_eq!(method, "whoami");
             assert_eq!(
                 args,
                 json!({"clientInfo":{"name":"claude-code","version":"1"}})
             );
-            called.set(true);
+            called.store(true, Ordering::SeqCst);
             Ok(json!({"ok":true,"session":"private-session"}))
         })
         .unwrap();
-        assert!(called.get());
+        assert!(called.into_inner());
         let response: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(response["result"]["serverInfo"]["name"], "peglane");
         assert!(!response.to_string().contains("private-session"));
