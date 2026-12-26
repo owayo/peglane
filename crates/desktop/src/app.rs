@@ -533,9 +533,11 @@ impl Screen {
             if method == "snapshot" {
                 match reply {
                     Ok(snapshot) => {
-                        if self.disconnected.take().is_none() && self.data == snapshot {
+                        let reconnected = self.disconnected.take().is_some();
+                        let Some(snapshot) = snapshot_update(&mut self.data, snapshot, reconnected)
+                        else {
                             continue;
-                        }
+                        };
                         let language = if snapshot["settings"]["language"] == "ja" {
                             "ja"
                         } else {

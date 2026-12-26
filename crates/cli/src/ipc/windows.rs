@@ -1,5 +1,5 @@
 use std::{
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::{self, Read, Write},
     os::windows::{
         fs::OpenOptionsExt,
@@ -16,8 +16,8 @@ use std::{
 use anyhow::{Result, ensure};
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
-        LocalFree,
+        ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
+        INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{
         Authorization::{
@@ -28,17 +28,18 @@ use windows_sys::Win32::{
         TokenUser,
     },
     Storage::FileSystem::{
-        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile,
+        SECURITY_IDENTIFICATION, WriteFile,
     },
     System::{
+        IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
-            GetNamedPipeServerProcessId, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES, PeekNamedPipe, SetNamedPipeHandleState,
+            GetNamedPipeServerProcessId, PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES,
         },
         Threading::{
-            CREATE_NO_WINDOW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-            PROCESS_QUERY_LIMITED_INFORMATION,
+            CREATE_NO_WINDOW, CreateEventW, GetCurrentProcess, INFINITE, OpenProcess,
+            OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
         },
     },
 };
@@ -119,7 +120,7 @@ impl Security {
         Ok(Self(NonNull::new(ptr).ok_or(io::ErrorKind::InvalidData)?))
     }
 
-    fn create(&self, name: &[u16], first: bool) -> io::Result<File> {
+    fn create(&self, name: &[u16], first: bool) -> io::Result<Stream> {
         let attrs = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: self.0.as_ptr(),
@@ -131,11 +132,11 @@ impl Security {
             0
         };
         // SAFETY: name is NUL-terminated, attrs and the descriptor live for
-        // the call. Each successful instance is transferred to exactly one File.
+        // the call. Each successful instance is transferred to one OwnedHandle.
         unsafe {
             let pipe = CreateNamedPipeW(
                 name.as_ptr(),
-                PIPE_ACCESS_DUPLEX | flags,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | flags,
                 PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 65536,
@@ -146,7 +147,7 @@ impl Security {
             if pipe == INVALID_HANDLE_VALUE {
                 return Err(io::Error::last_os_error());
             }
-            Ok(File::from_raw_handle(pipe))
+            Stream::new(OwnedHandle::from_raw_handle(pipe), 10)
         }
     }
 }
@@ -163,7 +164,7 @@ impl Drop for Security {
 pub(super) struct Listener {
     name: Vec<u16>,
     security: Security,
-    next: File,
+    next: Stream,
 }
 
 impl Listener {
@@ -181,11 +182,10 @@ impl Listener {
 
     pub(super) fn accept(&mut self) -> Result<(Stream, u32)> {
         loop {
-            // SAFETY: next is a live synchronous server pipe. The client may
-            // already have connected between CreateNamedPipe and this call.
-            let result = check(unsafe { ConnectNamedPipe(self.next.as_raw_handle(), null_mut()) });
+            // A client may connect between CreateNamedPipe and this call.
+            let result = self.next.perform(Operation::Connect);
             let next = self.security.create(&self.name, false)?;
-            let pipe = std::mem::replace(&mut self.next, next);
+            let stream = std::mem::replace(&mut self.next, next);
             if let Err(e) = result {
                 match e.raw_os_error().map(|n| n as u32) {
                     Some(ERROR_PIPE_CONNECTED) => {}
@@ -195,9 +195,8 @@ impl Listener {
             }
             let mut pid = 0;
             // SAFETY: pid is writable and the server still owns the instance.
-            if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } != 0
+            if unsafe { GetNamedPipeClientProcessId(stream.pipe.as_raw_handle(), &mut pid) } != 0
                 && pid != 0
-                && let Ok(stream) = Stream::new(pipe, 10)
             {
                 return Ok((stream, pid));
             }
@@ -213,6 +212,7 @@ pub(super) fn connect(home: &Path) -> Result<Stream> {
         match OpenOptions::new()
             .read(true)
             .write(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
             .security_qos_flags(SECURITY_IDENTIFICATION)
             .open(&name)
         {
@@ -242,56 +242,100 @@ pub(super) fn connect(home: &Path) -> Result<Stream> {
         account(server.as_raw_handle())? == sid,
         "Unexpected pipe owner"
     );
-    Ok(Stream::new(pipe, 120)?)
+    Ok(Stream::new(pipe.into(), 120)?)
 }
 
-// Synchronous named pipes have no read/write timeout. Limit how long an
-// abandoned connection can keep a worker or a CLI invocation waiting.
+// Only one operation can use the pipe and its manual-reset event at a time.
 pub(super) struct Stream {
-    pipe: File,
+    pipe: OwnedHandle,
+    event: OwnedHandle,
     timeout: Duration,
 }
 
+enum Operation<'a> {
+    Connect,
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+}
+
 impl Stream {
-    fn new(pipe: File, seconds: u64) -> io::Result<Self> {
-        // SAFETY: this call only changes the mode of the supplied live handle.
-        check(unsafe {
-            SetNamedPipeHandleState(pipe.as_raw_handle(), &PIPE_NOWAIT, null_mut(), null_mut())
-        })?;
+    fn new(pipe: OwnedHandle, seconds: u64) -> io::Result<Self> {
+        // SAFETY: default security, unnamed event, initially nonsignaled.
+        let event = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
         Ok(Self {
             pipe,
+            // SAFETY: CreateEventW returned a fresh, owned event handle.
+            event: unsafe { OwnedHandle::from_raw_handle(event) },
             timeout: Duration::from_secs(seconds),
         })
     }
 
-    fn wait(
-        &mut self,
-        mut operation: impl FnMut(&mut File) -> io::Result<usize>,
-    ) -> io::Result<usize> {
-        let deadline = Instant::now() + self.timeout;
-        loop {
-            match operation(&mut self.pipe) {
-                Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {}
-                Ok(0) => {}
-                result => return result,
+    fn perform(&mut self, operation: Operation<'_>) -> io::Result<usize> {
+        let pipe = self.pipe.as_raw_handle();
+        let event = self.event.as_raw_handle();
+        let mut state = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let pending = &raw mut state;
+        let timeout = match operation {
+            Operation::Connect => INFINITE,
+            _ => self.timeout.as_millis() as u32,
+        };
+        // SAFETY: both ends are opened for overlapped I/O. The buffers,
+        // handles and OVERLAPPED stay live until completion, even on timeout.
+        // Windows resets the event when queuing an operation.
+        let started = unsafe {
+            match operation {
+                Operation::Connect => ConnectNamedPipe(pipe, pending),
+                Operation::Read(buf) => ReadFile(
+                    pipe,
+                    buf.as_mut_ptr(),
+                    buf.len().min(u32::MAX as usize) as u32,
+                    null_mut(),
+                    pending,
+                ),
+                // Bound each write so a progressing peer gets a fresh timeout
+                // even for a frame much larger than the pipe buffer.
+                Operation::Write(buf) => WriteFile(
+                    pipe,
+                    buf.as_ptr(),
+                    buf.len().min(16384) as u32,
+                    null_mut(),
+                    pending,
+                ),
             }
-            // File::read can map a temporarily empty PIPE_NOWAIT pipe and a
-            // broken pipe to the same Ok(0). Check liveness before retrying.
-            // SAFETY: the pipe is live. No data or counts are requested.
-            check(unsafe {
-                PeekNamedPipe(
-                    self.pipe.as_raw_handle(),
-                    null_mut(),
-                    0,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                )
-            })?;
-            if Instant::now() >= deadline {
-                return Err(io::ErrorKind::TimedOut.into());
+        };
+        let wait_error = if started == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                return Err(error);
             }
-            thread::sleep(Duration::from_millis(2));
+            // SAFETY: only this operation can signal the live event.
+            match unsafe { WaitForSingleObject(event, timeout) } {
+                WAIT_OBJECT_0 => None,
+                WAIT_TIMEOUT => Some(io::ErrorKind::TimedOut.into()),
+                _ => Some(io::Error::last_os_error()),
+            }
+        } else {
+            None
+        };
+        // SAFETY: cancellation only requests completion. Drain the operation
+        // before releasing the buffers or reusing the event. If completion
+        // won the race, report its actual byte count instead of retrying it.
+        let mut transferred = 0;
+        let result = unsafe {
+            if wait_error.is_some() {
+                CancelIoEx(pipe, pending);
+            }
+            check(GetOverlappedResult(pipe, pending, &mut transferred, 1))
+        };
+        match result {
+            Ok(()) => Ok(transferred as usize),
+            Err(error) => Err(wait_error.unwrap_or(error)),
         }
     }
 }
@@ -301,7 +345,7 @@ impl Read for Stream {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.wait(|file| file.read(buf))
+        self.perform(Operation::Read(buf))
     }
 }
 
@@ -310,13 +354,11 @@ impl Write for Stream {
         if buf.is_empty() {
             return Ok(0);
         }
-        // A nonblocking write larger than the pipe quota can repeatedly make
-        // no progress even when the reader is already waiting.
-        self.wait(|file| file.write(&buf[..buf.len().min(16384)]))
+        self.perform(Operation::Write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.pipe.flush()
+        Ok(())
     }
 }
 
@@ -333,3 +375,7 @@ pub(super) fn start_service() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "windows_tests.rs"]
+mod tests;

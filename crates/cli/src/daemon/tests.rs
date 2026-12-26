@@ -16,6 +16,8 @@ fn sandbox_node(node: &str) -> Result<(App, TempDir)> {
     let net = config::network(home.path(), &settings)?;
     let shared = Arc::new(Shared(Mutex::new(State {
         store,
+        card_version: None,
+        snapshot_reads: 0,
         settings,
         sessions: Sessions::default(),
         ballots: Ballots::default(),
@@ -249,6 +251,171 @@ fn authored(number: u64) -> Value {
 fn board(app: &App) -> Result<Vec<Value>> {
     let snapshot = app.snapshot("snapshot", &json!({}), &Value::Null)?;
     Ok(serde_json::from_value(snapshot["cards"].clone())?)
+}
+
+#[test]
+fn desktop_snapshot_skips_unchanged_cards_at_any_board_size() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let mut previous = 0;
+    let mut unchanged_size = None;
+    for count in [0, 1_000, 5_000] {
+        let mut state = app.shared.lock();
+        let events = (previous + 1..=count).map(|i| {
+            let fields = sync::github_fields("org/repo", i, &authored(i));
+            (
+                format!("gh:org/repo#{i}"),
+                json!({"op":"github","fields":fields,"at":"2026-12-01T00:00:00.000000000+00:00"}),
+            )
+        });
+        state.store.append_many(events)?;
+        drop(state);
+        let reads = app.shared.lock().snapshot_reads;
+        let full = app.snapshot("snapshot", &json!({}), &Value::Null)?;
+        assert_eq!(app.shared.lock().snapshot_reads, reads + 1);
+        assert_eq!(full["cards"].as_array().unwrap().len(), count as usize);
+        let params = json!({"cards_version":full["cards_version"]});
+        let unchanged = app.snapshot("snapshot", &params, &Value::Null)?;
+        assert_eq!(app.shared.lock().snapshot_reads, reads + 1);
+        assert!(unchanged.get("cards").is_none());
+        assert!(full["cards_version"].is_string());
+        assert_eq!(unchanged["cards_version"], full["cards_version"]);
+        let size = |result| -> Result<usize> {
+            Ok(serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"result":result}))?.len() + 1)
+        };
+        let bytes = size(unchanged)?;
+        let full_bytes = size(full)?;
+        assert_eq!(bytes, *unchanged_size.get_or_insert(bytes));
+        assert!(bytes < full_bytes);
+        println!(
+            "{count} cards: {full_bytes} bytes / 1 read full, {bytes} bytes / 0 reads unchanged"
+        );
+        previous = count;
+    }
+    Ok(())
+}
+
+#[test]
+fn desktop_snapshot_versions_are_local_to_the_daemon_and_unfiltered_board() -> Result<()> {
+    let (app, _home) = sandbox()?;
+    let poll = |p: Value| app.snapshot("snapshot", &p, &Value::Null);
+    let initial = poll(json!({}))?;
+    let params = json!({"cards_version":initial["cards_version"]});
+    assert_eq!(poll(json!({}))?["cards"], json!([]));
+    assert_eq!(poll(json!({"cards_version":"stale"}))?["cards"], json!([]));
+    let (restart, _new_home) = sandbox()?;
+    let first = restart.snapshot("snapshot", &params, &Value::Null)?;
+    assert_eq!(first["cards"], json!([]));
+    assert_ne!(initial["cards_version"], first["cards_version"]);
+
+    let mut other = Store::open(std::path::Path::new(":memory:"), "two")?;
+    other.append(
+        "R1",
+        json!({"op":"create","fields":{"kind":"request","title":"Remote"}}),
+    )?;
+    app.shared.lock().store.apply(other.delta(&json!({}))?)?;
+    let remote = poll(params)?;
+    assert_eq!(remote["cards"][0]["title"], "Remote");
+    let params = json!({"cards_version":remote["cards_version"]});
+    let filtered = poll(json!({"cards_version":remote["cards_version"],"column":"done"}))?;
+    assert_eq!(filtered["cards"], json!([]));
+    assert!(filtered.get("cards_version").is_none());
+    let board = app.snapshot("board_list", &params, &actor("one"))?;
+    assert_eq!(board["cards"][0]["id"], "R1");
+    assert!(board.get("cards_version").is_none());
+    {
+        let mut state = app.shared.lock();
+        state.settings["notify_waiting"] = json!(true);
+        state.paused = true;
+        state
+            .errors
+            .insert("sessions".into(), "test warning".into());
+    }
+    let meta = poll(params.clone())?;
+    assert!(meta.get("cards").is_none());
+    assert_eq!(meta["paused"], true);
+    assert_eq!(meta["settings"]["notify_waiting"], true);
+    assert_eq!(meta["warnings"][0], "test warning");
+    app.shared
+        .lock()
+        .store
+        .append("R1", json!({"op":"patch","fields":{"title":"Local"}}))?;
+    let changed = poll(params)?;
+    assert_eq!(changed["cards"][0]["title"], "Local");
+    assert_ne!(changed["cards_version"], remote["cards_version"]);
+    Ok(())
+}
+
+#[test]
+fn desktop_snapshot_expires_done_cards_only_after_thirty_days() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let mut state = app.shared.lock();
+    let done = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>()?;
+    state.store.append(
+        "R1",
+        json!({"op":"create","at":done.to_rfc3339(),
+        "fields":{"kind":"request","status":"done"}}),
+    )?;
+    let mut poll = |p: &Value, at| state.snapshot("snapshot", p, &Value::Null, &[], at);
+    let first = poll(&json!({}), done)?;
+    assert_eq!(first["cards"][0]["status"], "done");
+    let params = json!({"cards_version":first["cards_version"]});
+    let boundary = done + chrono::Duration::days(30);
+    assert!(poll(&params, boundary)?.get("cards").is_none());
+    let later = poll(&params, boundary + chrono::Duration::nanoseconds(1))?;
+    assert_eq!(later["cards"], json!([]));
+    let rewind = poll(&json!({"cards_version":later["cards_version"]}), done)?;
+    assert_eq!(rewind["cards"], first["cards"]);
+    Ok(())
+}
+
+#[test]
+fn desktop_snapshot_tracks_local_sessions_and_online_peers_without_card_writes() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let local = actor("local");
+    let mut remote = actor("remote");
+    remote["node_id"] = json!("two");
+    for (n, holder) in [(1, &local), (2, &remote)] {
+        let p = json!({"card":format!("org/repo#{n}"),"github_state":authored(n)});
+        assert_eq!(app.claim(&p, holder, false)?["result"], "granted");
+    }
+    let mut state = app.shared.lock();
+    let cursor = state.store.summary()?;
+    let mut request = json!({});
+    let mut poll = |state: &mut State, online| -> Result<Value> {
+        let peer = Peer {
+            node_id: "two".into(),
+            name: "Other".into(),
+            emoji: String::new(),
+            address: String::new(),
+            online,
+        };
+        let response = state.snapshot("snapshot", &request, &Value::Null, &[peer], Utc::now())?;
+        request["cards_version"] = response["cards_version"].clone();
+        Ok(response)
+    };
+    let initial = poll(&mut state, false)?;
+    assert_eq!(initial["cards"][0]["holder"]["state"], "interrupted");
+    assert_eq!(initial["cards"][1]["holder"]["state"], "offline");
+    state.sessions.restore(&local);
+    assert_eq!(
+        poll(&mut state, false)?["cards"][0]["holder"]["state"],
+        "active"
+    );
+    assert_eq!(
+        poll(&mut state, true)?["cards"][1]["holder"]["state"],
+        "interrupted"
+    );
+    remote["state"] = json!("waiting");
+    state.remote.insert("two".to_owned(), vec![remote]);
+    let live = poll(&mut state, true)?;
+    assert_eq!(live["sessions"][1]["state"], "waiting");
+    assert_eq!(live["cards"][1]["holder"]["state"], "waiting");
+    assert!(poll(&mut state, true)?.get("cards").is_none());
+    let offline = poll(&mut state, false)?;
+    assert_eq!(offline["cards"][1]["holder"]["state"], "offline");
+    assert_eq!(offline["sessions"], json!([local]));
+    assert_eq!(state.store.summary()?, cursor);
+    Ok(())
 }
 
 #[test]
