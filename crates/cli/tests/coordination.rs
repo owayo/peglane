@@ -429,3 +429,49 @@ fn one_owner_across_concurrent_claims_owner_change_and_reconnect() {
     }
     next.run(&["verify", ISSUE], 0);
 }
+
+#[test]
+fn partitioned_pr_claims_on_different_issues_block_both_sessions_until_release() {
+    let (mut left, mut right) = pair();
+    let claim_pr = |node: &mut Node, issue: u64| {
+        node.start();
+        node.until(&["status"], |s| s["ok"] == true);
+        let state = json!({"kind":"pr","issue":issue,"assignee":"none","state":"open"});
+        let grant = node.run(
+            &[
+                "claim",
+                "Acme/Sample#34",
+                "--github-state",
+                &state.to_string(),
+            ],
+            0,
+        );
+        assert_eq!(grant["card"], format!("gh:acme/sample#{issue}"));
+        assert_eq!(grant["conflict"], false);
+    };
+    claim_pr(&mut left, 12);
+    left.stop();
+    claim_pr(&mut right, 13);
+    left.start();
+    let other = "acme/sample#13";
+    for (node, issue) in [(&left, ISSUE), (&right, other)] {
+        let board = node.until(&["board"], |r| {
+            r["cards"].as_array().is_some_and(|cards| cards.len() == 2)
+        });
+        for card in board["cards"].as_array().unwrap() {
+            assert_eq!(card["conflict"], true);
+        }
+        let inbox = node.run(&["inbox"], 0);
+        assert_eq!(inbox["cards"][0]["mine"], true);
+        assert_eq!(inbox["cards"][0]["conflict"], true);
+        let denied = node.run(&["verify", issue, "--generation", "1"], 1);
+        assert_eq!(denied["result"], "denied");
+        assert_eq!(denied["conflict"], true);
+    }
+    right.run(&["release", other, "--generation", "1"], 0);
+    for node in [&left, &right] {
+        node.until(&["show", other], |r| r["card"]["holder"].is_null());
+        assert_eq!(node.run(&["show", ISSUE], 0)["card"]["conflict"], false);
+    }
+    left.run(&["verify", ISSUE, "--generation", "1"], 0);
+}

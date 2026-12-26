@@ -50,6 +50,18 @@ pub fn same(a: &Value, b: &Value) -> bool {
             .all(|k| a[*k] == b[*k])
 }
 
+/// A provisional conflict recipient can acquire a conversation ID only in
+/// the original run. Never use this match to authorize writes to the card.
+pub fn can_rebind_claimant(other: &Value, actor: &Value) -> bool {
+    other["stamp"].is_object()
+        && other["session"] == other["run_id"]
+        && actor["session"].as_str().is_some_and(|id| !id.is_empty())
+        && actor["session"] != other["session"]
+        && ["node_id", "provider", "run_id"]
+            .iter()
+            .all(|k| actor[*k].is_string() && actor[*k] == other[*k])
+}
+
 pub fn in_conflict(card: &Value, actor: &Value) -> bool {
     card["conflict"] == true
         && (same(&card["holder"], actor)
@@ -126,6 +138,17 @@ pub fn visible(mut card: Value, actor: &Value) -> Option<Value> {
         card["handoff"] = Value::Null;
     }
     card.as_object_mut()?.remove("previous");
+    card.as_object_mut()?.remove("accepted_handoff");
+    if let Some(others) = card
+        .get_mut("other_claimants")
+        .and_then(Value::as_array_mut)
+    {
+        for other in others {
+            let fields = other.as_object_mut()?;
+            fields.remove("stamp");
+            fields.remove("run_id");
+        }
+    }
     card["external_input"] = json!(true);
     Some(card)
 }
@@ -150,7 +173,7 @@ fn clear_claim(c: &mut Value) {
     if !c["holder"].is_null() {
         c["generation"] = json!(generation(c) + 1);
     }
-    for k in ["holder", "handoff", "stamp", "previous"] {
+    for k in ["holder", "handoff", "stamp", "previous", "accepted_handoff"] {
         c[k] = Value::Null;
     }
     c["conflict"] = json!(false);
@@ -206,6 +229,18 @@ fn merge_fields(card: &mut Value, fields: &Value) {
     }
 }
 
+// The first acceptance consumes the offer. Only a sibling claim from the same
+// approved offer can still compete after the original owner's stamp is gone.
+fn competing_handoff(card: &Value, proposal: &Value) -> bool {
+    let accepted = &card["accepted_handoff"];
+    proposal["handoff"] == true
+        && proposal["replace"] == true
+        && proposal["base"] == accepted["base"]
+        && proposal["owner"] == accepted["owner"]
+        && proposal["approval_hash"] == accepted["approval_hash"]
+        && addressed(&accepted["to"], &proposal["holder"])
+}
+
 /// Replay is pure: no local timestamps, database reads, or process state.
 pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
     let op = a["op"].as_str()?;
@@ -213,11 +248,29 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
         return None;
     }
     let mut c = previous.unwrap_or_else(|| blank(id));
+    // A losing claim may have bound its conversation while disconnected.
+    // Retarget only its warning, without applying the losing owner's writes.
+    if op == "rebind" && a["owner"] != c["stamp"] {
+        if c["conflict"] == true
+            && a["base"] == c["generation"]
+            && let Some(others) = c.get_mut("other_claimants").and_then(Value::as_array_mut)
+            && let Some(other) = others.iter_mut().find(|other| {
+                other["stamp"] == a["owner"] && can_rebind_claimant(other, &a["holder"])
+            })
+        {
+            other["session"] = a["holder"]["session"].clone();
+        }
+        return Some(c);
+    }
     // Bind each write to the observed claim as well as its generation. Disconnected
     // machines can independently assign the same generation to different owners.
-    if (a["base"].is_number() && a["base"] != c["generation"] && op != "claim")
-        || (a["owner"].is_object() && a["owner"] != c["stamp"])
-    {
+    let owner_matches =
+        if op == "claim" && a["base"] != c["generation"] && c["accepted_handoff"].is_object() {
+            competing_handoff(&c, a)
+        } else {
+            !a["owner"].is_object() || a["owner"] == c["stamp"]
+        };
+    if !owner_matches || (a["base"].is_number() && a["base"] != c["generation"] && op != "claim") {
         return Some(c);
     }
     let old_hash = approval_hash(&c);
@@ -235,12 +288,12 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
                     c["conflict"] = json!(true);
                     let new = serde_json::from_value::<Stamp>(a["stamp"].clone()).ok()?;
                     let old = serde_json::from_value::<Stamp>(c["stamp"].clone()).ok()?;
-                    let other = if new < old {
-                        &c["holder"]
-                    } else {
-                        &a["holder"]
-                    };
-                    let identity = json!({"node_id":other["node_id"], "provider":other["provider"], "session":other["session"]});
+                    let losing = if new < old { &c } else { a };
+                    let other = &losing["holder"];
+                    let identity = json!({
+                        "node_id":other["node_id"], "provider":other["provider"], "session":other["session"],
+                        "run_id":other["run_id"], "stamp":losing["stamp"]
+                    });
                     if !c["other_claimants"].is_array() {
                         c["other_claimants"] = json!([]);
                     }
@@ -269,7 +322,24 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
                 c["previous"] = json!({"holder":c["holder"],"handoff":c["handoff"],"to":c["to"]});
             }
             if a["handoff"] == true {
+                // Only an accepted, approved offer can publish its note. A
+                // cancelled launch puts the offer back, including that note.
+                if let Some(note) = c["handoff"]["note"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let entry = json!({"op":"handoff","note":note,"author":display(&c["holder"]),"at":a["at"]});
+                    if c["previous"].is_object() {
+                        c["previous"]["note_index"] = json!(c["thread"].as_array()?.len());
+                    }
+                    c["thread"].as_array_mut()?.push(entry);
+                }
                 c["to"] = c["handoff"]["to"].clone();
+                c["accepted_handoff"] = json!({
+                    "base":base, "owner":c["stamp"], "approval_hash":c["approval_hash"], "to":c["to"]
+                });
+            } else {
+                c.as_object_mut()?.remove("accepted_handoff");
             }
             c["holder"] = a["holder"].clone();
             c["generation"] = json!(base + 1);
@@ -286,6 +356,9 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
             let prev = c["previous"].take();
             clear_claim(&mut c);
             if prev.is_object() {
+                if let Some(index) = prev["note_index"].as_u64() {
+                    c["thread"].as_array_mut()?.remove(index as usize);
+                }
                 c["to"] = prev["to"].clone();
                 c["holder"] = prev["holder"].clone();
                 c["handoff"] = prev["handoff"].clone();

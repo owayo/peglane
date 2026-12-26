@@ -39,6 +39,51 @@ fn sandbox_node(node: &str) -> Result<(App, TempDir)> {
 }
 
 #[test]
+fn conflict_notifications_follow_a_conversation_bound_after_sync() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let id = "gh:org/repo#2";
+    let mut other = Store::open(std::path::Path::new(":memory:"), "other")?;
+    let mut winner = actor("winner");
+    winner["node_id"] = json!("other");
+    let first = other.stamp();
+    other.append(
+        id,
+        json!({
+            "op":"claim", "base":0, "stamp":first, "holder":winner, "fields":{"kind":"issue"}
+        }),
+    )?;
+    let provisional = actor("local-run");
+    let mut bound = provisional.clone();
+    bound["session"] = json!("conversation");
+    {
+        let mut s = app.shared.lock();
+        s.store.observe(&first);
+        let second = s.store.stamp();
+        s.store.append(id, json!({
+            "op":"claim", "base":0, "stamp":second, "holder":provisional, "fields":{"kind":"issue"}
+        }))?;
+        let delta = other.delta(&s.store.summary()?)?;
+        s.store.apply(delta)?;
+        assert!(peglane_core::in_conflict(&s.lookup(id)?, &provisional));
+        s.observe_run(&bound)?;
+        let cursor = s.store.summary()?;
+        s.observe_run(&bound)?;
+        assert_eq!(s.store.summary()?, cursor);
+        assert!(peglane_core::verify(&s.lookup(id)?, &winner, Some(1)));
+    }
+    let hook = json!({"event":"UserPromptSubmit"});
+    assert_eq!(app.snapshot("hook", &hook, &bound)?["conflict"], true);
+    assert_eq!(
+        app.snapshot("hook", &hook, &provisional)?["conflict"],
+        false
+    );
+    let inbox = app.snapshot("inbox", &json!({}), &bound)?;
+    assert_eq!(inbox["cards"][0]["id"], id);
+    assert_eq!(inbox["cards"][0]["mine"], false);
+    Ok(())
+}
+
+#[test]
 fn github_credentials_are_desktop_only_and_optional() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let pid = std::process::id();
@@ -319,6 +364,56 @@ fn created_account_changes_are_scoped_to_the_refreshing_pc() -> Result<()> {
 }
 
 #[test]
+fn force_release_targets_the_claim_confirmed_before_sync() -> Result<()> {
+    let (first, _a) = sandbox_node("one")?;
+    let (second, _b) = sandbox_node("two")?;
+    let request = json!({"card":"org/repo#2","github_state":{"assignee":"none","state":"open"}});
+    let mut later = actor("later");
+    later["node_id"] = json!("two");
+    assert_eq!(first.claim(&request, &actor("first"), false)?["ok"], true);
+    // Order the proposals without sharing the winning event yet.
+    let stamp = first.shared.lock().store.stamp();
+    second.shared.lock().store.observe(&stamp);
+    assert_eq!(second.claim(&request, &later, false)?["ok"], true);
+    let confirmation = |card: &Value| {
+        json!({
+            "card":card["id"],"generation":card["generation"],"stamp":card["stamp"]
+        })
+    };
+    let stale = confirmation(&board(&second)?[0]);
+    let summary = second.shared.lock().store.summary()?;
+    let events = first.shared.lock().store.delta(&summary)?;
+    second.shared.lock().store.apply(events)?;
+    let current = &board(&second)?[0];
+    assert_eq!(current["generation"], stale["generation"]);
+    assert_ne!(current["stamp"], stale["stamp"]);
+    assert_eq!(current["holder"]["session"], "first");
+    assert_eq!(current["conflict"], true);
+
+    let fresh = confirmation(current);
+    let release = |args: &Value| second.task("force_release", args, &later, true);
+    assert_eq!(release(&stale)?["result"], "denied");
+    assert_eq!(
+        release(&json!({"card":fresh["card"],"generation":1}))?["result"],
+        "denied"
+    );
+    assert_eq!(
+        release(&json!({"card":fresh["card"],"generation":0,"stamp":fresh["stamp"]}))?["result"],
+        "denied"
+    );
+    assert_eq!(
+        second.task("force_release", &fresh, &later, false)?["result"],
+        "denied"
+    );
+    assert_eq!(&board(&second)?[0], current);
+    assert_eq!(release(&fresh)?["ok"], true);
+    let released = &board(&second)?[0];
+    assert!(released["holder"].is_null());
+    assert_eq!(released["conflict"], false);
+    Ok(())
+}
+
+#[test]
 fn approval_covers_exact_version_and_hook_only_announces_new_ids() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let (a, b) = (actor("first"), actor("second"));
@@ -367,23 +462,41 @@ fn handoff_transfers_once_and_timeout_restores_the_original_owner() -> Result<()
     let grant = app.claim(&p, &a, false)?;
     assert_eq!(grant["result"], "granted");
     assert_eq!(app.claim(&p, &b, false)?["result"], "denied");
-    let handoff = json!({"card":grant["card"],"note":"not approved yet","to":{"os":"windows"}});
+    let handoff = json!({"card":grant["card"],"note":"Check the build log","to":{"os":"windows"}});
     app.task("task_handoff", &handoff, &a, false)?;
-    let show = app.task("task_get", &p, &b, false)?;
-    assert!(!show.to_string().contains("not approved yet"));
+    let copies = || -> Result<usize> {
+        let response = app.task("task_get", &p, &b, false)?;
+        Ok(response.to_string().matches("Check the build log").count())
+    };
+    assert_eq!(copies()?, 0);
     let c = app.shared.lock().card(&p)?;
     let params =
         json!({"card":grant["card"],"owner":c["stamp"],"approval_hash":c["approval_hash"]});
     app.task("approve", &params, &a, true)?;
+    assert_eq!(copies()?, 1);
     let mut starting = b.clone();
     starting["state"] = json!("starting");
     assert_eq!(app.claim(&params, &starting, true)?["result"], "granted");
+    assert_eq!(copies()?, 1);
     app.shared.lock().expire(&starting)?;
+    assert_eq!(copies()?, 1);
     let c = app.shared.lock().card(&p)?;
     assert!(same(&a, &c["holder"]));
+    assert_eq!(c["handoff"]["note"], "Check the build log");
     let params =
         json!({"card":grant["card"],"owner":c["stamp"],"approval_hash":c["approval_hash"]});
-    assert_eq!(app.claim(&params, &b, true)?["result"], "granted");
+    assert_eq!(app.claim(&params, &starting, true)?["result"], "granted");
+    app.shared.lock().observe_run(&b)?;
+    let accepted = app.task("task_get", &p, &b, false)?;
+    assert_eq!(copies()?, 1);
+    assert!(accepted["card"]["handoff"].is_null());
+    assert!(
+        accepted["card"]["thread"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["note"] == "Check the build log" && entry["op"] == "handoff" })
+    );
     for method in ["task_release", "task_update", "task_verify"] {
         let response = app.task(
             method,
@@ -466,5 +579,55 @@ fn pr_claim_by_same_session_stays_on_the_existing_issue() -> Result<()> {
     let cards = app.shared.lock().store.cards()?;
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0]["status"], "review");
+    Ok(())
+}
+
+#[test]
+fn linking_a_pr_respects_the_holder_of_each_closing_issue() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let (a, b) = (actor("first"), actor("second"));
+    let issue = |n| json!({"card":format!("Org/Repo#{n}"), "github_state":authored(n)});
+    for (n, holder) in [(14, &a), (15, &b), (16, &a)] {
+        assert_eq!(app.claim(&issue(n), holder, false)?["result"], "granted");
+    }
+    let link = |n| json!({"card":format!("org/repo#{n}"),"generation":1,"pr":27,"note":"Linked"});
+    assert_eq!(app.task("task_update", &link(14), &a, false)?["ok"], true);
+    let before = app.shared.lock().card(&link(15))?;
+    let pr = json!({"card":"Org/Repo#27","github_state":{"kind":"pr","issue":15,"assignee":"none","state":"open"}});
+    let denied = app.claim(&pr, &b, false)?;
+    assert_eq!(denied["result"], "denied");
+    assert_eq!(app.task("task_update", &link(15), &b, false)?, denied);
+    assert_eq!(app.shared.lock().card(&link(15))?, before);
+    assert_eq!(app.task("task_update", &link(16), &a, false)?["ok"], true);
+    for n in [14, 16] {
+        assert_eq!(app.shared.lock().card(&link(n))?["pr"], 27);
+    }
+    Ok(())
+}
+
+#[test]
+fn linking_a_pr_respects_pending_votes_in_the_same_repository() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let (a, b) = (actor("first"), actor("second"));
+    let issue = json!({"card":"Org/Repo#15","github_state":authored(15)});
+    let mut link = app.claim(&issue, &b, false)?;
+    link["pr"] = json!(27);
+    let proposal = |repo, holder: &Value| {
+        json!({
+            "card":format!("gh:{repo}#14"),"pr_id":format!("gh:{repo}#27"),"holder":holder
+        })
+    };
+    let pending = proposal("org/repo", &a);
+    assert!(app.shared.lock().ballots.begin(&pending)?.is_none());
+    let before = app.shared.lock().card(&link)?;
+    let blocked = app.task("task_update", &link, &b, false)?;
+    assert_eq!(blocked["result"], "denied");
+    assert_eq!(blocked["holder"], a);
+    assert_eq!(app.shared.lock().card(&link)?, before);
+    app.shared.lock().ballots.finish("gh:org/repo#14");
+    for other in [proposal("org/other", &a), proposal("org/repo", &b)] {
+        assert!(app.shared.lock().ballots.begin(&other)?.is_none());
+    }
+    assert_eq!(app.task("task_update", &link, &b, false)?["ok"], true);
     Ok(())
 }

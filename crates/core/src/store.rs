@@ -81,6 +81,27 @@ impl Store {
                 id TEXT PRIMARY KEY, value TEXT NOT NULL
              );",
         )?;
+        // Match github_id and same across active cards. Keep this derived
+        // conflict out of the single-card replay so a release or relink clears
+        // it immediately without erasing any conflict on the card itself.
+        const HELD_PR: &str = "CASE WHEN json_type(value, '$.holder') = 'object' THEN
+            CASE json_extract(value, '$.kind')
+              WHEN 'pr' THEN id
+              WHEN 'issue' THEN 'gh:' || lower(coalesce(json_extract(value, '$.pr_repo'),
+                  json_extract(value, '$.repo'))) || '#' || json_extract(value, '$.pr')
+            END END";
+        db.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS held_pr ON cards ({HELD_PR}) WHERE {HELD_PR} IS NOT NULL;
+             CREATE TEMP VIEW linked_cards AS
+                SELECT id, value, {HELD_PR} AS pr,
+                       json_extract(value, '$.holder.node_id', '$.holder.provider', '$.holder.session') AS actor
+                FROM cards;
+             CREATE TEMP VIEW current_cards AS
+                SELECT a.id, CASE WHEN a.pr IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM linked_cards b WHERE b.pr = a.pr AND b.actor <> a.actor
+                ) THEN json_set(a.value, '$.conflict', json('true'), '$.pr_conflict', json('true'))
+                ELSE a.value END AS value FROM linked_cards a;"
+        ))?;
         // Keep ticking beyond the last event even after a clock rollback or a
         // restart following a sync with a machine whose clock is ahead.
         let (millis, counter) = db
@@ -149,15 +170,19 @@ impl Store {
     pub fn get(&self, card: &str) -> Result<Option<Value>> {
         let data: Option<String> = self
             .db
-            .query_row("SELECT value FROM cards WHERE id = ?1", [card], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT value FROM current_cards WHERE id = ?1",
+                [card],
+                |row| row.get(0),
+            )
             .optional()?;
         Ok(data.map(|text| serde_json::from_str(&text)).transpose()?)
     }
 
     pub fn cards(&self) -> Result<Vec<Value>> {
-        let mut stmt = self.db.prepare("SELECT value FROM cards ORDER BY id")?;
+        let mut stmt = self
+            .db
+            .prepare("SELECT value FROM current_cards ORDER BY id")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
@@ -458,6 +483,79 @@ mod tests {
         assert!(source.stamp() > before);
         source.append("R1", patch("Hi"))?;
         assert_eq!(source.summary()?, json!({"a":2}));
+        Ok(())
+    }
+
+    #[test]
+    fn pr_conflicts_follow_links_without_overwriting_card_conflicts() -> Result<()> {
+        let mut a = memory("a")?;
+        let mut b = memory("b")?;
+        let mut c = memory("c")?;
+        let claim = |store: &mut Store, id: &str, repo: &str| -> Result<()> {
+            let stamp = store.stamp();
+            store.append(
+                id,
+                json!({
+                    "op":"claim", "stamp":stamp, "base":0,
+                    "holder":{"node_id":stamp.node, "provider":"codex", "session":"work"},
+                    "fields":{"kind":"issue", "repo":"org/issues", "pr":34, "pr_repo":repo}
+                }),
+            )
+        };
+        let first = "gh:org/issues#12";
+        let second = "gh:org/issues#13";
+        let third = "gh:org/issues#14";
+        claim(&mut a, first, "Org/Repo")?;
+        claim(&mut a, second, "org/repo")?;
+        claim(&mut b, third, "org/other")?;
+        let base = a.delta(&json!({}))?;
+        b.apply(base.clone())?;
+        assert!(b.cards()?.iter().all(|card| card["conflict"] == false));
+
+        b.append(third, json!({"op":"patch","fields":{"pr_repo":"org/repo"}}))?;
+        let packet = b.delta(&a.summary()?)?;
+        a.apply(json!([packet[1]]))?;
+        assert_eq!(a.get(first)?.unwrap()["conflict"], false);
+        a.apply(packet.clone())?;
+        a.apply(packet)?;
+        assert!(a.cards()?.iter().all(|card| card["conflict"] == true));
+        assert_eq!(a.cards()?, b.cards()?);
+
+        c.apply(base)?;
+        claim(&mut c, first, "org/repo")?;
+        a.apply(c.delta(&a.summary()?)?)?;
+        b.append(third, json!({"op":"patch","fields":{"pr":35}}))?;
+        a.apply(b.delta(&a.summary()?)?)?;
+        let card = a.get(first)?.unwrap();
+        assert_eq!(card["conflict"], true);
+        assert_eq!(card["other_claimants"].as_array().unwrap().len(), 1);
+        assert_eq!(a.get(second)?.unwrap()["conflict"], false);
+        assert_eq!(a.get(third)?.unwrap()["conflict"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_pr_conflicts_are_visible_in_existing_databases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.sqlite");
+        let pr = "gh:org/repo#34";
+        let issue = "gh:org/repo#12";
+        {
+            let db = Connection::open(&path)?;
+            db.execute_batch("CREATE TABLE cards (id TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
+            for (id, kind, session) in [(pr, "pr", "x"), (issue, "issue", "y")] {
+                let card = json!({"id":id, "repo":"org/repo", "kind":kind, "conflict":false,
+                    "pr":(kind == "issue").then_some(34), "holder":{"session":session}});
+                db.execute(
+                    "INSERT INTO cards VALUES (?1, ?2)",
+                    params![id, card.to_string()],
+                )?;
+            }
+        }
+        let db = Store::open(&path, "desk")?;
+        for id in [pr, issue] {
+            assert_eq!(db.get(id)?.unwrap()["conflict"], true);
+        }
         Ok(())
     }
 

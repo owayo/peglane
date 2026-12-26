@@ -2,6 +2,15 @@ use super::*;
 use gpui::{HighlightStyle, StyledText};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
+pub(super) fn release_confirmation(card: &Value) -> Option<(&'static str, Value)> {
+    card["holder"].is_object().then(|| {
+        (
+            "force_release",
+            json!({"card":card["id"],"generation":card["generation"],"stamp":card["stamp"]}),
+        )
+    })
+}
+
 impl Screen {
     pub(super) fn detail(&self, cx: &Context<Self>) -> impl IntoElement {
         let card = list(&self.data, "cards")
@@ -166,7 +175,10 @@ impl Screen {
                 pane = pane.child(small(t!("unavailable").into_owned()));
             }
         }
-        if let Some((method, args)) = &self.confirm {
+        let release = release_confirmation(card);
+        if let Some((method, args)) = &self.confirm
+            && self.confirm == release
+        {
             pane = pane.child(
                 panel().child(t!("confirm_release").into_owned()).child(
                     wrap()
@@ -178,11 +190,10 @@ impl Screen {
             );
         } else {
             let mut actions = wrap();
-            if card["holder"].is_object() {
-                let args = json!({"card":self.selected,"generation":card["generation"]});
+            if release.is_some() {
                 actions = actions.child(
                     btn("release", t!("release").into_owned(), cx, move |app, _| {
-                        app.confirm = Some(("force_release", args.clone()))
+                        app.confirm = release.clone()
                     })
                     .danger(),
                 );

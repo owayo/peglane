@@ -10,8 +10,31 @@ const COLUMNS: [(&str, IconName, u32); 4] = [
 #[derive(Clone)]
 struct Drag {
     id: String,
-    generation: Value,
-    claimed: bool,
+    release: Option<(&'static str, Value)>,
+}
+
+impl Drag {
+    fn new(card: &Value) -> Self {
+        Self {
+            id: s(card, "id").to_owned(),
+            release: detail::release_confirmation(card),
+        }
+    }
+}
+
+#[test]
+fn detail_and_drag_keep_the_original_release_target() {
+    let mut card = json!({"id":"R1","holder":{"session":"later"},"generation":1,
+        "stamp":{"millis":2,"counter":0,"node":"two"}});
+    let drag = Drag::new(&card);
+    let detail = detail::release_confirmation(&card);
+    let expected = json!({"card":"R1","generation":1,"stamp":card["stamp"]});
+    card["stamp"]["node"] = json!("one");
+    assert_eq!(detail, Some(("force_release", expected)));
+    assert_eq!(drag.release, detail);
+    assert_ne!(detail, detail::release_confirmation(&card));
+    card["holder"] = Value::Null;
+    assert!(Drag::new(&card).release.is_none());
 }
 
 impl Render for Drag {
@@ -236,21 +259,19 @@ impl Screen {
                 if state == "todo" {
                     column = column
                         .drag_over::<Drag>(|style, drag, _, _| {
-                            if drag.claimed {
+                            if drag.release.is_some() {
                                 style.bg(rgb(TINT))
                             } else {
                                 style
                             }
                         })
                         .can_drop(|drag, _, _| {
-                            drag.downcast_ref::<Drag>().is_some_and(|d| d.claimed)
+                            drag.downcast_ref::<Drag>()
+                                .is_some_and(|d| d.release.is_some())
                         })
                         .on_drop(cx.listener(|app, drag: &Drag, _, cx| {
                             app.select(&drag.id);
-                            app.confirm = Some((
-                                "force_release",
-                                json!({"card":drag.id,"generation":drag.generation}),
-                            ));
+                            app.confirm = drag.release.clone();
                             cx.notify();
                         }));
                 }
@@ -267,7 +288,8 @@ impl Screen {
     }
 
     fn tile(&self, card: &Value, cx: &Context<Self>) -> impl IntoElement {
-        let id = s(card, "id").to_owned();
+        let drag = Drag::new(card);
+        let id = drag.id.clone();
         let to = address(&card["to"], &self.data);
         let holder = &card["holder"];
         let kind = s(card, "kind");
@@ -336,11 +358,6 @@ impl Screen {
         if card["handoff"].is_object() || card["conflict"] == true || pending(card) {
             tile = tile.child(badges(card));
         }
-        let drag = Drag {
-            id: id.clone(),
-            generation: card["generation"].clone(),
-            claimed: holder.is_object(),
-        };
         let mut footer = row().text_size(px(12.)).text_color(rgb(SUB));
         for (field, icon) in [
             ("thread", IconName::MessageSquare),

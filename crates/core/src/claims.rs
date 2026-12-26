@@ -43,14 +43,18 @@ pub(crate) fn permits_claim(card: &Value, proposal: &Value) -> bool {
 }
 
 impl Ballots {
-    // Different closing Issues still contend for the same pull request.
+    /// A pending claim by a different session for the same canonical PR,
+    /// even when the sessions are working on different closing Issues.
+    pub fn pr_contender(&self, pr: &str, actor: &Value) -> Option<&Value> {
+        self.0
+            .values()
+            .find(|other| other["pr_id"] == pr && !same(&other["holder"], actor))
+    }
+
     fn contender(&self, id: &str, proposal: &Value) -> Option<&Value> {
-        self.0.get(id).or_else(|| {
-            let pr = proposal["pr_id"].as_str()?;
-            self.0
-                .values()
-                .find(|other| other["pr_id"] == pr && !same(&other["holder"], &proposal["holder"]))
-        })
+        self.0
+            .get(id)
+            .or_else(|| self.pr_contender(proposal["pr_id"].as_str()?, &proposal["holder"]))
     }
 }
 

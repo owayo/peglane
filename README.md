@@ -156,6 +156,8 @@ The result shows the account and the number of matches, including cards already 
 
 Open **Agents** to see sessions grouped by computer. Peglane registers the session on MCP connection, even before the first tool call. A session hook or a CLI call from the agent can also register it. The hook supplies the conversation ID so that a resumed conversation can recover its claims. You do not need to add each session by hand.
 
+If the conversation ID arrives after a duplicate claim, the session still gets the warning in its inbox and on the next prompt.
+
 ### Claim an issue
 
 In the session that will do the work, replace the repository and issue number with yours.
@@ -175,11 +177,17 @@ If the result is `needs_confirmation`, ask the user about the existing self-assi
 | After opening PR 34 | `peglane update "owner/repo#12" --pr 34 --generation 3` |
 | After the merge closes the issue | `peglane release "owner/repo#12" --reason merged --completed --generation 3` |
 
+A single session can link the same PR to several issues with `update --pr`. If another session holds the PR or has a pending claim for it on this computer, Peglane rejects the update and leaves the card unchanged.
+
 `--completed` requires the generation and checks GitHub before marking the card **Done**. For an issue card, the issue must be closed, even if a linked PR has merged. For a standalone PR, the PR must be merged. Omit `--completed` to give up a claim on unfinished work.
 
 Stop if verification fails. A claim survives an agent exit. Resume the conversation, or use `peglane claim "owner/repo#12" --resume` in the same folder on the same computer for an interrupted claim.
 
+When you release a claim from the card details or drag it to **To do**, check the holder. If sync changes the claim while you are confirming, review the new holder and confirm again.
+
 **Offline computers can claim the same work.** Check `unconfirmed` even on success. If the board shows **Duplicate claim** after a reconnect, stop and confirm who should continue before publishing. Agents that skip Peglane can still modify the repository.
+
+If two sessions claim different issues for the same PR while offline, both cards show a duplicate claim after sync. Verification fails for both until one session releases its claim or links a different PR.
 
 ### Request work
 
@@ -204,6 +212,10 @@ peglane attach-git "owner/repo#12"
 ```
 
 Choose a destination, add notes and select **Offer handoff**. When the recipient starts work, Peglane verifies the bundle and imports it under `refs/peglane/` before transferring the claim. The working tree stays unchanged. Uncommitted edits stay on the source computer.
+
+After acceptance, the receiving agent can read the approved note in the card’s thread with `task_get`. If launch fails, the note returns to the handoff offer.
+
+If two computers accept the same approved handoff while offline, both recipients see a duplicate claim after sync. Check who should continue before resuming work.
 
 ## Configuration
 
