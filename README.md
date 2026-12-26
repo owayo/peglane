@@ -84,6 +84,8 @@ On Windows, run the setup EXE and open Peglane from the Start menu. On macOS, ru
 
 **Save your work before updating.** The EXE, PKG and `make install` close your running copy of Peglane at the destination, including the tray, daemon, CLI and MCP sessions. Unsaved edits can be lost. Claude Code, Codex and copies in other folders stay open. Reconnect MCP after the update.
 
+If the macOS package cannot stop the previous installation, the update stops. The installer tries to restore the previous LaunchAgent if it was loaded before the update.
+
 On Windows, the installer ignores differences in letter case when matching executable paths. Copies in separate folders whose names differ by a soft hyphen or by the Unicode representation of a character keep running.
 
 Each installer adds `peglane` to PATH and starts the daemon at login. Windows registers a scheduled task for the current user. macOS registers a LaunchAgent. Open a new terminal and run `peglane status --json`.
@@ -115,6 +117,10 @@ Adding a folder leaves its contents untouched. Use the buttons under a path to r
 Peglane saves each list on this computer. **Remove from list** keeps the files and agent launch settings intact. **Default** uses the daemon’s environment variable, falling back to `~/.claude` or `~/.codex`. Select **Add default** or **Use default** to bring it back.
 
 To register MCP and hooks from a terminal, run `peglane setup claude` or `peglane setup codex`. Running `peglane setup` configures each agent found on PATH. The CLI uses the first folder in each list unless you override it with `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in the terminal.
+
+Keep agent configuration folders separate from Peglane’s data folder (`PEGLANE_HOME`, normally `~/.peglane`). If any selected folder points to that data folder, setup stops before registering any agent.
+
+If setup reports a concurrent edit, check the settings file and retry. Peglane leaves the other edit in place.
 
 If Claude Code already has a `peglane` MCP server, setup keeps it and marks the affected folder in Settings. Set `CLAUDE_CONFIG_DIR` to each marked folder and run `claude mcp get peglane` before restarting Claude Code. The JSON reply lists those folders in `verify_claude_mcp`.
 

@@ -117,8 +117,40 @@ fn profiles(saved: &Value) -> &[Value] {
     }
 }
 
-fn identity(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+// 初回の setup では保存先が未作成のこともある。実在する親までリンクを解決する。
+fn identity(path: &Path) -> Result<PathBuf> {
+    let mut prefix = path;
+    loop {
+        match prefix.canonicalize() {
+            Ok(base) => {
+                let suffix = path.strip_prefix(prefix)?;
+                // 作成前の部分は canonicalize で大文字・小文字を解決できない。
+                // 既存のパスはそのままにし、未作成の保存先の衝突を避ける。
+                if cfg!(any(windows, target_os = "macos"))
+                    && !suffix.as_os_str().is_empty()
+                    && let Some(text) = suffix.to_str()
+                {
+                    return Ok(base.join(text.to_lowercase()));
+                }
+                return Ok(base.join(suffix));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && prefix.file_name().is_some() => {
+                prefix = prefix
+                    .parent()
+                    .context("Missing configuration directory parent")?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn checked_identity(path: &Path, home: &Path) -> Result<PathBuf> {
+    let key = identity(path)?;
+    ensure!(
+        key != home,
+        "Select the agent's configuration folder, not Peglane's"
+    );
+    Ok(key)
 }
 
 pub fn edit_folders(agent: Agent, saved: &Value, edit: &Value, home: &Path) -> Result<Value> {
@@ -146,20 +178,15 @@ pub fn edit_folders(agent: Agent, saved: &Value, edit: &Value, home: &Path) -> R
                     .filter(|a| !a.is_empty())
                     .context("Missing folders")?
             };
-            let home = home.canonicalize()?;
+            let home = identity(home)?;
             let mut seen: std::collections::HashSet<_> = items
                 .iter()
                 .filter_map(|item| agent.folder(item).ok())
-                .map(|path| identity(&path))
+                .filter_map(|path| identity(&path).ok())
                 .collect();
             for item in additions {
                 let path = agent.folder(item)?;
-                let key = identity(&path);
-                ensure!(
-                    key != home,
-                    "Select the agent's configuration folder, not Peglane's"
-                );
-                if seen.insert(key) {
+                if seen.insert(checked_identity(&path, &home)?) {
                     items.push(item.clone());
                 }
             }
@@ -219,6 +246,7 @@ pub fn targets(
         folders,
         requested,
         &env::var_os("PATH").unwrap_or_default(),
+        &crate::home()?,
     )
 }
 
@@ -227,8 +255,10 @@ fn targets_in(
     folders: &Value,
     requested: Option<&Value>,
     path: &OsStr,
+    home: &Path,
 ) -> Result<Vec<Target>> {
     ensure!(requested.is_none() || only.is_some(), "Missing provider");
+    let home = identity(home)?;
     let mut targets = Vec::new();
     for agent in Agent::ALL {
         if only.is_some_and(|a| a != agent) {
@@ -241,7 +271,7 @@ fn targets_in(
         let items = profiles(&folders[agent.provider()]);
         let mut seen = std::collections::HashSet::new();
         for (folder, custom) in destinations(agent, items, requested)? {
-            if seen.insert(identity(&folder)) {
+            if seen.insert(checked_identity(&folder, &home)?) {
                 targets.push(Target {
                     agent,
                     executable: executable.clone(),
@@ -325,6 +355,45 @@ mod tests {
     }
 
     #[test]
+    fn profiles_match_missing_directories_without_creating_them() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin)?;
+        let home = identity(&root.path().join("new/peglane"))?;
+        assert!(checked_identity(&bin.join("../new/peglane"), &home).is_err());
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(checked_identity(&root.path().join("New/Peglane"), &home).is_err());
+        checked_identity(&bin.join("../new/claude"), &home)?;
+        assert!(!root.path().join("new").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn profiles_reject_peglane_home_before_bulk_registration() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("peglane");
+        let bin = root.path().join("bin");
+        let other = root.path().join("agent");
+        for dir in [&home, &bin, &other] {
+            fs::create_dir(dir)?;
+        }
+        for agent in Agent::ALL {
+            stub(&bin, agent)?;
+            for conflict in [&home, &bin.join("../peglane")] {
+                let all = json!([other, conflict]);
+                let saved = json!({(agent.provider()):all});
+                let select = |paths: &Value| {
+                    targets_in(Some(agent), &saved, Some(paths), bin.as_os_str(), &home)
+                };
+                assert!(select(&all).is_err());
+                assert!(select(&json!([conflict])).is_err());
+                assert_eq!(select(&json!([other]))?[0].folder, other);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn individual_and_bulk_setup_use_only_the_selected_profiles() -> Result<()> {
         let home = tempfile::tempdir()?;
         let bin = home.path().join("bin");
@@ -338,8 +407,15 @@ mod tests {
             stub(&bin, agent)?;
             let all = json!([first, second]);
             let saved = json!({(agent.provider()):all});
-            let select =
-                |paths: &Value| targets_in(Some(agent), &saved, Some(paths), bin.as_os_str());
+            let select = |paths: &Value| {
+                targets_in(
+                    Some(agent),
+                    &saved,
+                    Some(paths),
+                    bin.as_os_str(),
+                    home.path(),
+                )
+            };
             let settings = match agent {
                 Agent::Codex => "config.toml",
                 Agent::Claude => "settings.json",
@@ -362,7 +438,7 @@ mod tests {
                     assert!(folder.join("mcp-args").is_file());
                 }
             }
-            let cli = targets_in(Some(agent), &saved, None, bin.as_os_str())?;
+            let cli = targets_in(Some(agent), &saved, None, bin.as_os_str(), home.path())?;
             assert_eq!(cli.len(), 1);
             assert_eq!(cli[0].folder, first);
             for invalid in [
@@ -399,13 +475,13 @@ mod tests {
             fs::create_dir(dir)?;
         }
         let folders = json!({"claude-code":claude,"codex":codex});
-        assert!(targets_in(None, &folders, None, path).is_err());
+        assert!(targets_in(None, &folders, None, path, home.path()).is_err());
         let command = stub(&bin, Agent::Codex)?;
         let state = snapshot_in(&folders, path);
         assert_eq!(state["claude-code"]["installed"], false);
         assert_eq!(state["codex"]["installed"], true);
-        assert!(targets_in(Some(Agent::Claude), &folders, None, path).is_err());
-        let targets = targets_in(None, &folders, None, path)?;
+        assert!(targets_in(Some(Agent::Claude), &folders, None, path, home.path()).is_err());
+        let targets = targets_in(None, &folders, None, path, home.path())?;
         crate::setup::register(&targets)?;
         let result = crate::skill::install(&targets)?;
         let skill = codex.join("skills").join("peglane").join("SKILL.md");
@@ -416,8 +492,8 @@ mod tests {
         assert!(config.contains("peglane hook"));
         assert_eq!(fs::read_dir(&claude)?.count(), 0);
         fs::remove_file(command)?;
-        assert!(targets_in(Some(Agent::Codex), &folders, None, path).is_err());
-        assert!(targets_in(None, &folders, None, path).is_err());
+        assert!(targets_in(Some(Agent::Codex), &folders, None, path, home.path()).is_err());
+        assert!(targets_in(None, &folders, None, path, home.path()).is_err());
         Ok(())
     }
 
@@ -434,8 +510,11 @@ mod tests {
         stub(&bin, Agent::Claude)?;
         stub(&bin, Agent::Codex)?;
         let folders = json!({"claude-code":claude,"codex":codex});
-        assert_eq!(targets_in(None, &folders, None, path)?.len(), 2);
-        let targets = targets_in(Some(Agent::Claude), &folders, None, path)?;
+        assert_eq!(
+            targets_in(None, &folders, None, path, home.path())?.len(),
+            2
+        );
+        let targets = targets_in(Some(Agent::Claude), &folders, None, path, home.path())?;
         crate::setup::register(&targets)?;
         crate::skill::install(&targets)?;
         assert_eq!(
@@ -447,9 +526,9 @@ mod tests {
         assert_eq!(fs::read_dir(&codex)?.count(), 0);
         fs::rename(&claude, home.path().join("moved"))?;
         assert_eq!(snapshot_in(&folders, path)["claude-code"]["valid"], false);
-        assert!(targets_in(Some(Agent::Claude), &folders, None, path).is_err());
+        assert!(targets_in(Some(Agent::Claude), &folders, None, path, home.path()).is_err());
         assert!(!claude.try_exists()?);
-        assert!(targets_in(Some(Agent::Codex), &folders, None, path).is_ok());
+        assert!(targets_in(Some(Agent::Codex), &folders, None, path, home.path()).is_ok());
         Ok(())
     }
 
