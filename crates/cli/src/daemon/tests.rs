@@ -319,6 +319,56 @@ fn created_account_changes_are_scoped_to_the_refreshing_pc() -> Result<()> {
 }
 
 #[test]
+fn force_release_targets_the_claim_confirmed_before_sync() -> Result<()> {
+    let (first, _a) = sandbox_node("one")?;
+    let (second, _b) = sandbox_node("two")?;
+    let request = json!({"card":"org/repo#2","github_state":{"assignee":"none","state":"open"}});
+    let mut later = actor("later");
+    later["node_id"] = json!("two");
+    assert_eq!(first.claim(&request, &actor("first"), false)?["ok"], true);
+    // Order the proposals without sharing the winning event yet.
+    let stamp = first.shared.lock().store.stamp();
+    second.shared.lock().store.observe(&stamp);
+    assert_eq!(second.claim(&request, &later, false)?["ok"], true);
+    let confirmation = |card: &Value| {
+        json!({
+            "card":card["id"],"generation":card["generation"],"stamp":card["stamp"]
+        })
+    };
+    let stale = confirmation(&board(&second)?[0]);
+    let summary = second.shared.lock().store.summary()?;
+    let events = first.shared.lock().store.delta(&summary)?;
+    second.shared.lock().store.apply(events)?;
+    let current = &board(&second)?[0];
+    assert_eq!(current["generation"], stale["generation"]);
+    assert_ne!(current["stamp"], stale["stamp"]);
+    assert_eq!(current["holder"]["session"], "first");
+    assert_eq!(current["conflict"], true);
+
+    let fresh = confirmation(current);
+    let release = |args: &Value| second.task("force_release", args, &later, true);
+    assert_eq!(release(&stale)?["result"], "denied");
+    assert_eq!(
+        release(&json!({"card":fresh["card"],"generation":1}))?["result"],
+        "denied"
+    );
+    assert_eq!(
+        release(&json!({"card":fresh["card"],"generation":0,"stamp":fresh["stamp"]}))?["result"],
+        "denied"
+    );
+    assert_eq!(
+        second.task("force_release", &fresh, &later, false)?["result"],
+        "denied"
+    );
+    assert_eq!(&board(&second)?[0], current);
+    assert_eq!(release(&fresh)?["ok"], true);
+    let released = &board(&second)?[0];
+    assert!(released["holder"].is_null());
+    assert_eq!(released["conflict"], false);
+    Ok(())
+}
+
+#[test]
 fn approval_covers_exact_version_and_hook_only_announces_new_ids() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let (a, b) = (actor("first"), actor("second"));

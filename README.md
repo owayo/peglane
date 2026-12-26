@@ -170,6 +170,8 @@ A single session can link the same PR to several issues with `update --pr`. If a
 
 Stop if verification fails. A claim survives an agent exit. Resume the conversation, or use `peglane claim "owner/repo#12" --resume` in the same folder on the same computer for an interrupted claim.
 
+When you release a claim from the card details or drag it to **To do**, check the holder. If sync changes the claim while you are confirming, review the new holder and confirm again.
+
 **Offline computers can claim the same work.** Check `unconfirmed` even on success. If the board shows **Duplicate claim** after a reconnect, stop and confirm who should continue before publishing. Agents that skip Peglane can still modify the repository.
 
 If two sessions claim different issues for the same PR while offline, both cards show a duplicate claim after sync. Verification fails for both until one session releases its claim or links a different PR.

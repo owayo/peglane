@@ -437,6 +437,9 @@ impl App {
                 json!({"op":"release","completed":completed,"note":p["reason"].as_str().unwrap_or(if completed {"Completed"} else {"Released"})})
             }
             "force_release" if gui && expected.is_some() => {
+                if !p["stamp"].is_object() || p["stamp"] != card["stamp"] {
+                    return Ok(denied(&id, &card["holder"], "Claim changed, review again"));
+                }
                 json!({"op":"release","note":"Released by user"})
             }
             "approve" if gui => {
