@@ -9,5 +9,6 @@
 | 0005 | [Detect local agents independently of their configuration folders](0005-local-agent-folders.md) | Accepted, single-folder selection superseded by [0006](0006-multiple-agent-folders.md) |
 | 0006 | [Select several configuration folders per agent](0006-multiple-agent-folders.md) | Accepted |
 | 0007 | [Stop only the copy being upgraded](0007-stop-running-installation.md) | Accepted |
+| 0008 | [Remember ended runs on the computer that observed them](0008-remember-ended-runs.md) | Accepted |
 
 [Development guide](../development.md)

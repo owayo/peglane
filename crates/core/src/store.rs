@@ -16,6 +16,31 @@ const MAX_EVENTS: usize = 256;
 const MAX_DELTA: usize = 24 * 1024 * 1024;
 const MAX_EVENT: usize = 16 * 1024 * 1024;
 
+// A resumed conversation matches a holder by session, a provisional
+// identity by run. UNION deduplicates cards with more than one role.
+const REBIND_IDS: &str = "
+    SELECT id FROM cards
+    WHERE json_extract(value, '$.holder.node_id') = ?1
+      AND (json_extract(value, '$.holder.run_id') = ?2
+           OR json_extract(value, '$.holder.session') = ?3)
+    UNION
+    SELECT id FROM cards
+    WHERE json_extract(value, '$.creator.node_id') = ?1
+      AND json_extract(value, '$.creator.run_id') = ?2
+      AND json_extract(value, '$.creator.session') = ?2
+      AND ?2 != ?3
+    UNION
+    SELECT id FROM cards
+    WHERE json_extract(value, '$.conflict') = 1
+      AND ?2 != ?3
+      AND EXISTS (
+          SELECT 1 FROM json_each(cards.value, '$.other_claimants') AS claimant
+          WHERE json_extract(claimant.value, '$.node_id') = ?1
+            AND json_extract(claimant.value, '$.run_id') = ?2
+            AND json_extract(claimant.value, '$.session') = ?2
+      )
+    ORDER BY id";
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Stamp {
     pub millis: i64,
@@ -79,7 +104,22 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS cards (
                 id TEXT PRIMARY KEY, value TEXT NOT NULL
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS rebind_holder ON cards (
+                json_extract(value, '$.holder.node_id'), json_extract(value, '$.holder.run_id'),
+                json_extract(value, '$.holder.session'), id
+             ) WHERE json_extract(value, '$.holder.node_id') IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS rebind_creator ON cards (
+                json_extract(value, '$.creator.node_id'), json_extract(value, '$.creator.run_id'),
+                json_extract(value, '$.creator.session'), id
+             ) WHERE json_extract(value, '$.creator.node_id') IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS rebind_conflict ON cards (
+                json_extract(value, '$.conflict'), id
+             ) WHERE json_extract(value, '$.conflict') = 1;
+             CREATE TABLE IF NOT EXISTS ended_runs (
+                node TEXT NOT NULL, run_id TEXT NOT NULL,
+                PRIMARY KEY (node, run_id)
+             ) WITHOUT ROWID;",
         )?;
         // Match github_id and same across active cards. Keep this derived
         // conflict out of the single-card replay so a release or relink clears
@@ -120,6 +160,24 @@ impl Store {
                 node: node_id.to_owned(),
             },
         })
+    }
+
+    /// A session end is local to this node. Keep one marker per run outside
+    /// the replicated log, even if replay temporarily hides its claims.
+    pub fn end_run(&self, run_id: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO ended_runs (node, run_id) VALUES (?1, ?2)",
+            params![self.clock.node, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn run_ended(&self, run_id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ended_runs WHERE node = ?1 AND run_id = ?2)",
+            params![self.clock.node, run_id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn stamp(&mut self) -> Stamp {
@@ -177,6 +235,30 @@ impl Store {
             )
             .optional()?;
         Ok(data.map(|text| serde_json::from_str(&text)).transpose()?)
+    }
+
+    /// Look up only local candidates, then use the normal card read path.
+    /// The caller still verifies identity and ownership before rebinding.
+    pub fn rebind_candidates(&self, actor: &Value) -> Result<Vec<Value>> {
+        if actor["node_id"] != self.clock.node {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.db.prepare_cached(REBIND_IDS)?;
+        let ids = stmt.query_map(
+            params![
+                self.clock.node,
+                actor["run_id"].as_str(),
+                actor["session"].as_str()
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut cards = Vec::new();
+        for id in ids {
+            if let Some(card) = self.get(&id?)? {
+                cards.push(card);
+            }
+        }
+        Ok(cards)
     }
 
     pub fn cards(&self) -> Result<Vec<Value>> {
@@ -444,6 +526,24 @@ mod tests {
 
     fn patch(title: &str) -> Value {
         json!({"op":"patch","fields":{"title":title},"at":"2026-12-02T00:00:00Z"})
+    }
+
+    #[test]
+    fn session_rebind_uses_indexes_for_unrelated_cards() -> Result<()> {
+        let store = memory("one")?;
+        let sql = format!("EXPLAIN QUERY PLAN {REBIND_IDS}");
+        let mut stmt = store.db.prepare(&sql)?;
+        let plan = stmt
+            .query_map(["one", "run", "chat"], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for index in ["rebind_holder", "rebind_creator", "rebind_conflict"] {
+            assert!(
+                plan.iter()
+                    .any(|line| line.starts_with("SEARCH cards ") && line.contains(index)),
+                "{plan:?}"
+            );
+        }
+        Ok(())
     }
 
     const SYNC: &str = "sync:org/repo";

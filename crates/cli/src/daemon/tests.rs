@@ -65,22 +65,66 @@ fn conflict_notifications_follow_a_conversation_bound_after_sync() -> Result<()>
         let delta = other.delta(&s.store.summary()?)?;
         s.store.apply(delta)?;
         assert!(peglane_core::in_conflict(&s.lookup(id)?, &provisional));
+        assert_eq!(s.store.rebind_candidates(&bound)?.len(), 1);
         s.observe_run(&bound)?;
+        assert!(s.store.rebind_candidates(&bound)?.is_empty());
         let cursor = s.store.summary()?;
         s.observe_run(&bound)?;
         assert_eq!(s.store.summary()?, cursor);
         assert!(peglane_core::verify(&s.lookup(id)?, &winner, Some(1)));
     }
-    let hook = json!({"event":"UserPromptSubmit"});
-    assert_eq!(app.snapshot("hook", &hook, &bound)?["conflict"], true);
-    assert_eq!(
-        app.snapshot("hook", &hook, &provisional)?["conflict"],
-        false
-    );
+    for event in ["SessionStart", "UserPromptSubmit"] {
+        let hook = json!({"event":event});
+        assert_eq!(app.snapshot("hook", &hook, &bound)?["conflict"], true);
+        assert_eq!(
+            app.snapshot("hook", &hook, &provisional)?["conflict"],
+            false
+        );
+    }
     let inbox = app.snapshot("inbox", &json!({}), &bound)?;
     assert_eq!(inbox["cards"][0]["id"], id);
     assert_eq!(inbox["cards"][0]["mine"], false);
     Ok(())
+}
+
+#[test]
+fn status_reports_the_lock_wait_before_the_session_can_be_resolved() -> Result<()> {
+    use StatusStage::*;
+
+    let (app, _dir) = sandbox()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(32);
+    thread::scope(|scope| -> Result<()> {
+        let held = app.shared.lock();
+        let request = scope.spawn(|| {
+            let trace = StatusTrace::start(&json!("whoami"), Some(&tx));
+            app.dispatch_traced(
+                std::process::id(),
+                "whoami",
+                json!({"clientInfo":{"name":"codex"}}),
+                &trace,
+            )
+        });
+        for expected in [Received, CheckingCaller, CallerChecked, WaitingForState] {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10))?.2, expected);
+        }
+        assert!(rx.try_recv().is_err());
+        drop(held);
+        assert_eq!(request.join().unwrap()?["ok"], true);
+        assert_eq!(
+            rx.try_iter().map(|event| event.2).collect::<Vec<_>>(),
+            [
+                StateLocked,
+                ResolvingSession,
+                SessionResolved,
+                ObservingRun,
+                RunObserved,
+                ReadingPeers,
+                WaitingForSnapshot,
+                SnapshotLocked
+            ]
+        );
+        Ok(())
+    })
 }
 
 #[test]
@@ -115,6 +159,100 @@ fn authored(number: u64) -> Value {
 fn board(app: &App) -> Result<Vec<Value>> {
     let snapshot = app.snapshot("snapshot", &json!({}), &Value::Null)?;
     Ok(serde_json::from_value(snapshot["cards"].clone())?)
+}
+
+#[test]
+fn pending_request_stays_with_creator_regardless_of_first_hook_order() -> Result<()> {
+    for hook_first in [false, true] {
+        let (app, _dir) = sandbox()?;
+        let call = |method: &str, mut p: Value| {
+            p["clientInfo"] = json!({"name":"claude-code"});
+            app.dispatch(std::process::id(), method, p)
+        };
+        let hook = || {
+            call(
+                "hook",
+                json!({
+                    "provider":"claude-code", "event":"UserPromptSubmit", "session_id":"chat"
+                }),
+            )
+        };
+        let before = call("whoami", json!({}))?["session"].clone();
+        assert_eq!(before["session"], before["run_id"]);
+        if hook_first {
+            hook()?;
+        }
+        let created = call("request_create", json!({"title":"Test"}))?;
+        let card = json!({"card":created["card"]});
+        let original = app.shared.lock().card(&card)?;
+        if !hook_first {
+            hook()?;
+        }
+        let after = call("whoami", json!({}))?["session"].clone();
+        assert_eq!(after["run_id"], before["run_id"]);
+        assert_eq!(after["session"], "chat");
+        let current = call("task_get", card.clone())?["card"].clone();
+        assert!(same(&current["creator"], &after));
+        assert_eq!(current["approved"], false);
+        assert_eq!(current["approval_hash"], original["approval_hash"]);
+        assert!(app.task("task_get", &card, &before, false).is_err());
+        let edit = json!({"card":created["card"], "body":"Revised"});
+        assert!(
+            app.task("task_update", &edit, &actor("other"), false)
+                .is_err()
+        );
+        assert_eq!(call("task_update", edit)?["ok"], true);
+        assert_eq!(call("task_get", card.clone())?["card"]["body"], "Revised");
+        assert!(app.task("task_get", &card, &actor("other"), false).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn creator_rebind_is_scoped_to_the_provisional_run_and_survives_replay() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let creator = actor("run");
+    let request = app.create(&json!({"title":"Test"}), &creator, false)?;
+    let id = request["card"].as_str().unwrap();
+    let hash = app.shared.lock().lookup(id)?["approval_hash"].clone();
+    let params = json!({"card":id,"approval_hash":hash});
+    app.task("approve", &params, &creator, true)?;
+    assert_eq!(app.claim(&params, &actor("worker"), false)?["ok"], true);
+    let mut bound = creator.clone();
+    bound["session"] = json!("chat");
+    let mut s = app.shared.lock();
+    let original = s.lookup(id)?;
+    for (key, value) in [
+        ("node_id", "other"),
+        ("provider", "claude-code"),
+        ("run_id", "other"),
+    ] {
+        let mut different = bound.clone();
+        different[key] = json!(value);
+        s.observe_run(&different)?;
+        assert_eq!(s.lookup(id)?, original);
+        let action = json!({"op":"rebind_creator", "creator":different});
+        assert_eq!(
+            peglane_core::reduce(id, Some(original.clone()), &action).unwrap(),
+            original
+        );
+    }
+    s.observe_run(&bound)?;
+    let mut expected = original;
+    expected["creator"]["session"] = json!("chat");
+    assert_eq!(s.lookup(id)?, expected);
+    let mut events = s.store.delta(&json!({}))?;
+    let mut remote = Store::open(std::path::Path::new(":memory:"), "remote")?;
+    let rebind = events.as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(rebind["action"]["op"], "rebind_creator");
+    remote.apply(json!([rebind]))?;
+    remote.apply(events)?;
+    remote.apply(json!([rebind]))?;
+    assert_eq!(remote.get(id)?.unwrap(), expected);
+    bound["session"] = json!("another");
+    s.observe_run(&bound)?;
+    assert_eq!(s.lookup(id)?, expected);
+    Ok(())
 }
 
 #[test]
@@ -217,6 +355,183 @@ fn adding_and_removing_profiles_preserves_existing_files_and_settings() -> Resul
     fs::remove_dir(&second)?;
     edit(json!({"remove":second}))?;
     assert_eq!(saved()?, Value::Null);
+    Ok(())
+}
+
+fn session_hook(app: &App, event: &str, session: &str) -> Result<Value> {
+    app.dispatch(
+        std::process::id(),
+        "hook",
+        json!({"provider":"codex", "event":event, "session_id":session, "thread_id":session, "cwd":app.home}),
+    )
+}
+
+fn claim_in_session(app: &App, session: &str, resume: bool) -> Result<Value> {
+    session_hook(app, "SessionStart", session)?;
+    app.dispatch(
+        std::process::id(),
+        "task_claim",
+        json!({"card":"org/repo#2", "clientInfo":{"name":"codex"}, "thread_id":session,
+               "resume":resume, "cwd":app.home, "github_state":{"assignee":"none", "state":"open"}}),
+    )
+}
+
+fn start_claimed_session(app: &App) -> Result<Value> {
+    let claim = claim_in_session(app, "chat", false)?;
+    assert_eq!(claim["result"], "granted");
+    Ok(claim["holder"].clone())
+}
+
+fn restart_sessions(app: &App) -> Result<()> {
+    let mut s = app.shared.lock();
+    s.store = Store::open(&app.home.join("state.sqlite"), "one")?;
+    s.sessions = Sessions::restore_claims(&s.store, "one")?;
+    s.sessions.refresh();
+    Ok(())
+}
+
+#[test]
+fn session_end_survives_restart_without_releasing_the_claim() -> Result<()> {
+    for ended in [false, true] {
+        for restart in [false, true] {
+            let (app, _dir) = sandbox()?;
+            let original = start_claimed_session(&app)?;
+            if ended {
+                let summary = app.shared.lock().store.summary()?;
+                session_hook(&app, "SessionEnd", "chat")?;
+                assert_eq!(app.shared.lock().store.summary()?, summary);
+            }
+            if restart {
+                restart_sessions(&app)?;
+            }
+            let sessions = app.shared.lock().sessions.list();
+            assert_eq!(
+                sessions.is_empty(),
+                ended,
+                "ended={ended}, restart={restart}"
+            );
+            let card = app.shared.lock().lookup("gh:org/repo#2")?;
+            assert!(peglane_core::verify(&card, &original, Some(1)));
+            let reply = claim_in_session(&app, "different", true)?;
+            assert_eq!(reply["result"], if ended { "granted" } else { "denied" });
+            assert_eq!(
+                reply["holder"]["session"],
+                if ended { "different" } else { "chat" }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ending_a_previous_run_does_not_interrupt_a_resumed_conversation() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let mut old = start_claimed_session(&app)?;
+    session_hook(&app, "SessionEnd", "chat")?;
+    restart_sessions(&app)?;
+    session_hook(&app, "SessionStart", "chat")?;
+    let card = app.shared.lock().lookup("gh:org/repo#2")?;
+    assert!(peglane_core::verify(&card, &old, Some(1)));
+    assert_ne!(card["holder"]["run_id"], old["run_id"]);
+    old["state"] = json!("interrupted");
+    app.shared.lock().observe_run(&old)?;
+    app.dispatch(
+        std::process::id(),
+        "hook",
+        json!({"provider":"codex", "event":"SessionEnd", "session_id":"chat",
+               "thread_id":"chat", "run_id":old["run_id"], "cwd":app.home}),
+    )?;
+    assert_eq!(app.shared.lock().sessions.list().len(), 1);
+    let mut remote = card["holder"].clone();
+    remote["state"] = json!("interrupted");
+    remote["node_id"] = json!("other");
+    app.shared.lock().observe_run(&remote)?;
+    restart_sessions(&app)?;
+    let sessions = app.shared.lock().sessions.list();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["run_id"], card["holder"]["run_id"]);
+    Ok(())
+}
+
+#[test]
+fn first_hook_rebinds_the_local_holder_by_run() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let params = json!({"card":"org/repo#2","github_state":{"assignee":"none","state":"open"}});
+    let mut holder = actor("run");
+    assert_eq!(app.claim(&params, &holder, false)?["result"], "granted");
+    holder["session"] = json!("chat");
+    let mut s = app.shared.lock();
+    assert!(s.store.rebind_candidates(&actor("other"))?.is_empty());
+    s.observe_run(&holder)?;
+    assert!(peglane_core::verify(&s.card(&params)?, &holder, Some(1)));
+    Ok(())
+}
+
+#[test]
+fn idle_session_skips_unrelated_cards() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    app.shared.lock().store.append_many((1..=1000).map(|n| {
+        (
+            format!("gh:org/repo#{n}"),
+            json!({
+                "op":"github","fields":sync::github_fields("org/repo", n, &authored(n))
+            }),
+        )
+    }))?;
+    let client = json!({"clientInfo":{"name":"codex"}, "thread_id":"idle"});
+    let status = app.dispatch(std::process::id(), "whoami", client)?;
+    assert_eq!(status["session"]["state"], "active");
+    assert!(
+        app.shared
+            .lock()
+            .store
+            .rebind_candidates(&status["session"])?
+            .is_empty()
+    );
+    assert_eq!(session_hook(&app, "Stop", "idle")?["requests"], json!([]));
+    assert_eq!(app.shared.lock().sessions.list()[0]["state"], "waiting");
+    assert_eq!(
+        session_hook(&app, "SessionEnd", "idle")?["requests"],
+        json!([])
+    );
+    assert!(app.shared.lock().sessions.list().is_empty());
+    Ok(())
+}
+
+#[test]
+fn quiet_hooks_keep_state_and_clear_only_the_ended_runs_history() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let request = app.create(&json!({"title":"Test"}), &actor("sender"), true)?;
+    let start = session_hook(&app, "SessionStart", "chat")?;
+    assert_eq!(start["requests"], json!([request["card"]]));
+    let run = app.shared.lock().sessions.list()[0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    {
+        let mut s = app.shared.lock();
+        for id in [run.as_str(), "other"] {
+            s.last_reply.insert((id.into(), "R1".into()), json!("seen"));
+        }
+        s.announced.insert("other".into(), HashSet::new());
+    }
+    assert_eq!(session_hook(&app, "Stop", "chat")?["requests"], json!([]));
+    assert_eq!(
+        session_hook(&app, "UserPromptSubmit", "chat")?["requests"],
+        json!([])
+    );
+    assert_eq!(app.shared.lock().last_reply.len(), 2);
+    let second = app.create(&json!({"title":"Second"}), &actor("sender"), true)?;
+    assert_eq!(
+        session_hook(&app, "UserPromptSubmit", "chat")?["requests"],
+        json!([second["card"]])
+    );
+    session_hook(&app, "SessionEnd", "chat")?;
+    let s = app.shared.lock();
+    assert!(!s.announced.contains_key(&run));
+    assert!(s.announced.contains_key("other"));
+    assert_eq!(s.last_reply.len(), 1);
+    assert!(s.last_reply.contains_key(&("other".into(), "R1".into())));
     Ok(())
 }
 

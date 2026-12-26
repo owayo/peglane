@@ -6,7 +6,8 @@ mod tests;
 
 use crate::{
     agents::{self, Agent},
-    github, home, ipc,
+    github, home,
+    ipc::{self, StatusStage, StatusTrace},
     sessions::{self, Sessions},
     setup, skill,
 };
@@ -117,9 +118,23 @@ impl State {
 
     fn observe_run(&mut self, h: &Value) -> Result<()> {
         if h["state"] == "interrupted" {
+            if h["node_id"] == self.settings["node_id"]
+                && let Some(id) = h["run_id"].as_str()
+            {
+                self.store.end_run(id)?;
+            }
             return Ok(());
         }
-        for c in self.store.cards()? {
+        for c in self.store.rebind_candidates(h)? {
+            if h["node_id"] == self.settings["node_id"] && peglane_core::can_rebind_creator(&c, h) {
+                self.store.append(
+                    c["id"].as_str().context("Missing card ID")?,
+                    json!({"op":"rebind_creator", "creator":{
+                        "node_id":h["node_id"], "provider":h["provider"],
+                        "run_id":h["run_id"], "session":h["session"]
+                    }}),
+                )?;
+            }
             // The peer's winning claim may arrive before our first hook.
             // Record this rebind against our own proposal, never the winner.
             if c["conflict"] == true
@@ -215,15 +230,41 @@ impl App {
     }
 
     fn snapshot(&self, method: &str, p: &Value, actor: &Value) -> Result<Value> {
+        self.snapshot_traced(method, p, actor, &StatusTrace::default())
+    }
+
+    fn snapshot_traced(
+        &self,
+        method: &str,
+        p: &Value,
+        actor: &Value,
+        trace: &StatusTrace,
+    ) -> Result<Value> {
+        trace.mark(StatusStage::ReadingPeers);
         let net = self.net();
         let peers = net.peers();
+        trace.mark(StatusStage::WaitingForSnapshot);
         let mut s = self.shared.lock();
+        trace.mark(StatusStage::SnapshotLocked);
         let mut warnings = net.warnings();
         warnings.extend(s.errors.values().cloned());
         if method == "whoami" {
             return Ok(
                 json!({"ok":true,"session":actor,"peers":peers,"port":net.port(),"warnings":warnings,"paused":s.paused}),
             );
+        }
+        if method == "hook"
+            && !matches!(
+                p["event"].as_str(),
+                Some("SessionStart" | "UserPromptSubmit")
+            )
+        {
+            let run = actor["run_id"].as_str().context("Missing run")?;
+            if p["event"] == "SessionEnd" {
+                s.announced.remove(run);
+                s.last_reply.retain(|(r, _), _| r != run);
+            }
+            return Ok(json!({"ok":true,"requests":[]}));
         }
         let desktop = method == "snapshot";
         let mut cards = vec![];
@@ -304,16 +345,6 @@ impl App {
         }
         if method == "hook" {
             let run = actor["run_id"].as_str().context("Missing run")?;
-            if p["event"] == "SessionEnd" {
-                s.announced.remove(run);
-                s.last_reply.retain(|(r, _), _| r != run);
-            }
-            if !matches!(
-                p["event"].as_str(),
-                Some("SessionStart" | "UserPromptSubmit")
-            ) {
-                return Ok(json!({"ok":true,"requests":[]}));
-            }
             let seen = s.announced.entry(run.into()).or_default();
             if p["event"] == "SessionStart" {
                 seen.clear();
@@ -357,9 +388,22 @@ impl App {
         Ok(result)
     }
 
+    #[cfg(test)]
     fn dispatch(&self, pid: u32, method: &str, p: Value) -> Result<Value> {
+        self.dispatch_traced(pid, method, p, &StatusTrace::default())
+    }
+
+    fn dispatch_traced(
+        &self,
+        pid: u32,
+        method: &str,
+        p: Value,
+        trace: &StatusTrace,
+    ) -> Result<Value> {
         ensure!(p.is_object(), "Expected named parameters");
+        trace.mark(StatusStage::CheckingCaller);
         let gui = sessions::is_desktop(pid);
+        trace.mark(StatusStage::CallerChecked);
         if !gui
             && !matches!(
                 method,
@@ -428,22 +472,39 @@ impl App {
             _ => {}
         }
         let actor = {
+            trace.mark(StatusStage::WaitingForState);
             let mut s = self.shared.lock();
+            trace.mark(StatusStage::StateLocked);
             let settings = s.settings.clone();
             if gui {
                 json!({"node":settings["name"],"node_id":settings["node_id"],"provider":"human","session":"desktop","os":settings["os"]})
             } else {
+                // A delayed end for the previous run must not resolve to the
+                // resumed conversation in the same host process.
+                if method == "hook"
+                    && p["event"] == "SessionEnd"
+                    && let Some(id) = p["run_id"].as_str()
+                    && s.store.run_ended(id)?
+                {
+                    return Ok(json!({"ok":true}));
+                }
+                trace.mark(StatusStage::ResolvingSession);
                 let actor = s.sessions.resolve(pid, &settings, &p, method == "hook");
+                trace.mark(StatusStage::SessionResolved);
                 ensure!(
                     actor["session_conflict"] != true,
                     "Session is active in another process"
                 );
+                trace.mark(StatusStage::ObservingRun);
                 s.observe_run(&actor)?;
+                trace.mark(StatusStage::RunObserved);
                 actor
             }
         };
         let result = match method {
-            "whoami" | "board_list" | "hook" | "inbox" => self.snapshot(method, &p, &actor),
+            "whoami" | "board_list" | "hook" | "inbox" => {
+                self.snapshot_traced(method, &p, &actor, trace)
+            }
             "task_claim" => self.claim(&p, &actor, false),
             "request_create" => self.create(&p, &actor, gui),
             _ => self.task(method, &p, &actor, gui),
@@ -477,12 +538,7 @@ pub fn run() -> Result<()> {
     let settings = config::load(&dir)?;
     let cfg = config::network(&dir, &settings)?;
     let store = Store::open(&dir.join("state.sqlite"), &cfg.node_id)?;
-    let mut sessions = Sessions::default();
-    for c in store.cards()? {
-        if c["holder"]["node_id"] == cfg.node_id {
-            sessions.restore(&c["holder"]);
-        }
-    }
+    let sessions = Sessions::restore_claims(&store, &cfg.node_id)?;
     let shared = Arc::new(Shared(Mutex::new(State {
         store,
         sessions,
@@ -508,9 +564,9 @@ pub fn run() -> Result<()> {
         .open(dir.join("logs/daemon.log"))?;
     writeln!(log, "{} listening on TCP {}", now(), app.net().port())?;
     app.background();
-    ipc::serve(&dir, move |pid, method, params| {
+    ipc::serve(&dir, move |pid, method, params, trace| {
         Ok(app
-            .dispatch(pid, method, params)
+            .dispatch_traced(pid, method, params, trace)
             .unwrap_or_else(|e| json!({"ok":false,"result":"denied","reason":format!("{e:#}")})))
     })
 }

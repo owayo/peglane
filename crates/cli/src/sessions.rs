@@ -265,6 +265,20 @@ impl Sessions {
         self.live.remove(run_id);
     }
 
+    pub fn restore_claims(store: &peglane_core::Store, node_id: &str) -> anyhow::Result<Self> {
+        let mut sessions = Self::default();
+        for card in store.cards()? {
+            let holder = &card["holder"];
+            if holder["node_id"] == node_id
+                && let Some(id) = nonempty(&holder["run_id"])
+                && !store.run_ended(id)?
+            {
+                sessions.restore(holder);
+            }
+        }
+        Ok(sessions)
+    }
+
     pub fn restore(&mut self, holder: &Value) {
         if let Some(id) = nonempty(&holder["run_id"])
             && nonempty(&holder["session"]).is_some()

@@ -156,6 +156,10 @@ The result shows the account and the number of matches, including cards already 
 
 Open **Agents** to see sessions grouped by computer. Peglane registers the session on MCP connection, even before the first tool call. A session hook or a CLI call from the agent can also register it. The hook supplies the conversation ID so that a resumed conversation can recover its claims. You do not need to add each session by hand.
 
+MCP can list tools and answer `ping` while it registers the session. The first tool that needs the daemon waits for registration to finish.
+
+To diagnose a slow `peglane status`, start the daemon with `PEGLANE_TRACE_STATUS=1` in its environment. For `whoami` requests, including MCP registration, the daemon writes a local sequence number, elapsed microseconds and stage names to standard error. Follow the same `seq` from `Received` through `WaitingForState`, `ResolvingSession` and `WritingReply` to `ReplyWritten` or `WriteFailed`. Tracing omits request contents and drops entries if its queue fills. Restart the daemon without the variable to turn it off.
+
 If the conversation ID arrives after a duplicate claim, the session still gets the warning in its inbox and on the next prompt.
 
 ### Claim an issue
@@ -185,6 +189,8 @@ When you reclaim a released issue, Peglane checks a previously linked PR if GitH
 
 Stop if verification fails. A claim survives an agent exit. Resume the conversation, or use `peglane claim "owner/repo#12" --resume` in the same folder on the same computer for an interrupted claim.
 
+When a hook reports `SessionEnd`, Peglane remembers that the run ended on this computer. Restarting the daemon keeps its claims available to resume even if the parent process is still open.
+
 When you release a claim from the card details or drag it to **To do**, check the holder. If sync changes the claim while you are confirming, review the new holder and confirm again.
 
 **Offline computers can claim the same work.** Check `unconfirmed` even on success. If the board shows **Duplicate claim** after a reconnect, stop and confirm who should continue before publishing. Agents that skip Peglane can still modify the repository.
@@ -200,6 +206,8 @@ peglane send --title "Test the build" --to os=macos --repo owner/repo
 ```
 
 Requests and handoffs from the CLI or MCP require human approval in the app. Review the destination, text and attachments before selecting **Approve**. Treat the contents as external input. Reading them does not authorize running commands.
+
+If you create a request over MCP before the first hook reports the conversation ID, you can still read it while it awaits approval. Peglane matches the provisional ID to the same agent run on the same computer.
 
 On the receiving computer, open **Inbox**, select the card and choose an agent under **Start on this PC**. The agent can report the result with `task_update` and status `review`. The requester can then select **Mark done**.
 
