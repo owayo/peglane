@@ -65,7 +65,7 @@ case "$1" in
         plutil -replace 0.BundleIsRelocatable -bool false "$stage/components.plist"
         plutil -replace 0.BundleIsVersionChecked -bool true "$stage/components.plist"
         plutil -replace 0.BundleOverwriteAction -string upgrade "$stage/components.plist"
-        install -m 755 packaging/macos/preinstall packaging/macos/postinstall "$stage/scripts/"
+        install -m 755 packaging/macos/preinstall packaging/macos/postinstall packaging/macos/agent.sh "$stage/scripts/"
         pkgbuild --root "$stage/root" --component-plist "$stage/components.plist" \
             --identifier com.owayo.peglane.pkg --version "$version" --install-location /Applications \
             --ownership recommended --scripts "$stage/scripts" "$pkg"
@@ -75,12 +75,13 @@ case "$1" in
         verify_app "$stage/Peglane.app"
         pkgutil --expand-full "$pkg" "$stage/check"
         verify_app "$stage/check/Payload/Peglane.app"
-        for name in preinstall postinstall; do
+        for name in preinstall postinstall agent.sh; do
             test -x "$stage/check/Scripts/$name"
             cmp "packaging/macos/$name" "$stage/check/Scripts/$name"
         done
         test -x "$stage/check/Scripts/stop-peglane"
         codesign --verify --strict "$stage/check/Scripts/stop-peglane"
+        bash packaging/test-pkg-upgrade.sh "$stage/check/Scripts"
         bash packaging/test-install-macos.sh "$stage"
         ;;
     uninstall|run) bash packaging/local-macos.sh "$1" ;;

@@ -84,6 +84,8 @@ On Windows, run the setup EXE and open Peglane from the Start menu. On macOS, ru
 
 **Save your work before updating.** The EXE, PKG and `make install` close your running copy of Peglane at the destination, including the tray, daemon, CLI and MCP sessions. Unsaved edits can be lost. Claude Code, Codex and copies in other folders stay open. Reconnect MCP after the update.
 
+If the macOS package cannot stop the previous installation, the update stops. The installer tries to restore the previous LaunchAgent if it was loaded before the update.
+
 On Windows, the installer ignores differences in letter case when matching executable paths. Copies in separate folders whose names differ by a soft hyphen or by the Unicode representation of a character keep running.
 
 Each installer adds `peglane` to PATH and starts the daemon at login. Windows registers a scheduled task for the current user. macOS registers a LaunchAgent. Open a new terminal and run `peglane status --json`.

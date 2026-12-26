@@ -17,11 +17,26 @@ if [[ -e "$link" || -L "$link" ]]; then
 fi
 uid=$(stat -f '%u' /dev/console)
 [[ "$uid" -ge 501 ]] || { echo "Log into a desktop session first." >&2; exit 1; }
+scripts=$(dirname "$0")
+run_agent() {
+    # The installed version may predate recovery. Feed the packaged script to
+    # the user shell without requiring access to Installer's temporary directory.
+    launchctl asuser "$uid" /usr/bin/sudo -H -u "#$uid" -- /bin/bash -s -- "$1" < "$scripts/agent.sh"
+}
+
+stopped=false
 job="gui/$uid/com.owayo.peglane.daemon"
 if launchctl print "$job" >/dev/null 2>&1; then
     [[ -f "$app/Contents/MacOS/peglane" ]] || { echo "A conflicting LaunchAgent is loaded." >&2; exit 1; }
-    launchctl bootout "$job"
+    run_agent bootout
+    stopped=true
 fi
 if [[ -d $app ]]; then
-    "$(dirname "$0")/stop-peglane" "$app/Contents/MacOS"
+    "$scripts/stop-peglane" "$app/Contents/MacOS" || {
+        status=$?
+        if $stopped; then
+            run_agent restore || echo "Could not restore the previous Peglane LaunchAgent." >&2
+        fi
+        exit "$status"
+    }
 fi

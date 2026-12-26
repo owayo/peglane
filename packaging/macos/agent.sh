@@ -23,6 +23,16 @@ stop_agent() {
 }
 
 case "$1" in
+    bootout|restore)
+        [[ -f "$plist" && $(plutil -extract Label raw "$plist") == "$label" &&
+           $(plutil -extract ProgramArguments.1 raw "$plist") == daemon ]] ||
+            { echo "Unrecognized LaunchAgent $label." >&2; exit 1; }
+        if [[ $1 == bootout ]]; then
+            launchctl bootout "$domain/$label"
+        else
+            launchctl bootstrap "$domain" "$plist"
+        fi
+        ;;
     install)
         stop_agent
         mkdir -p "$dir"
@@ -44,5 +54,5 @@ case "$1" in
             sudo pkgutil --forget com.owayo.peglane.pkg
         fi
         ;;
-    *) echo "Expected install or uninstall." >&2; exit 2 ;;
+    *) echo "Expected bootout, restore, install or uninstall." >&2; exit 2 ;;
 esac
