@@ -317,10 +317,64 @@ fn insert(tx: &Transaction<'_>, event: &Event, local_echo: bool) -> Result<()> {
     Ok(())
 }
 
+fn replay_action(card: &str, current: Option<Value>, action: &Value) -> Option<Value> {
+    #[cfg(test)]
+    tests::REPLAYED.set(tests::REPLAYED.get() + 1);
+    crate::reduce(card, current, action)
+}
+
+fn replay_history(db: &Connection, card: &str) -> Result<Option<Value>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT e.action FROM events e JOIN received r ON e.node = r.node
+         WHERE e.card = ?1 AND e.seq <= r.seq ORDER BY e.millis, e.counter, e.node, e.seq",
+    )?;
+    let mut current = None;
+    for action in stmt.query_map([card], |row| row.get::<_, String>(0))? {
+        current = replay_action(card, current, &serde_json::from_str(&action?)?);
+    }
+    Ok(current)
+}
+
+// The card_history index gives us the last event in replay order. Checking
+// all events is conservative: a later event behind a gap forces full replay.
+fn replay_sync_tail(db: &Connection, card: &str, added: (&str, i64)) -> Result<Option<Value>> {
+    let last: Option<(String, i64, String, String)> = db
+        .query_row(
+            "SELECT e.node, e.seq, e.action, c.value FROM events e JOIN cards c ON c.id = e.card
+             WHERE e.card = ?1
+             ORDER BY e.millis DESC, e.counter DESC, e.node DESC, e.seq DESC LIMIT 1",
+            [card],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((node, seq, action, cached)) = last else {
+        return Ok(None);
+    };
+    if (node.as_str(), seq) != added {
+        return Ok(None);
+    }
+    let action: Value = serde_json::from_str(&action)?;
+    let Some(at) = action["at"].as_str() else {
+        return Ok(None);
+    };
+    let Ok(current) = serde_json::from_str::<Value>(&cached) else {
+        return Ok(None);
+    };
+    let sync = serde_json::json!({"op":"github","fields":{"kind":"sync","last_sync":at},"at":at});
+    if current["id"] == card
+        && current["kind"] == "sync"
+        && at.parse::<DateTime<Utc>>().is_ok()
+        && action == sync
+    {
+        return Ok(replay_action(card, Some(current), &action));
+    }
+    Ok(None)
+}
+
 /// Only expose a contiguous prefix. Filling a gap can make events for several
 /// cards visible, including cards absent from the current packet.
 fn materialize<'a>(tx: Transaction<'_>, nodes: impl IntoIterator<Item = &'a str>) -> Result<()> {
-    let mut dirty = BTreeSet::new();
+    let mut dirty = BTreeMap::new();
     for node in nodes {
         let old = cursor(&tx, node)?;
         let mut seq = old;
@@ -332,7 +386,12 @@ fn materialize<'a>(tx: Transaction<'_>, nodes: impl IntoIterator<Item = &'a str>
                 break;
             }
             seq += 1;
-            dirty.insert(row.get::<_, String>(1)?);
+            // A single newly visible event can extend the cached state.
+            // Multiple additions (including gap fills) require full replay.
+            dirty
+                .entry(row.get::<_, String>(1)?)
+                .and_modify(|single| *single = None)
+                .or_insert(Some((node, seq)));
         }
         if seq > old {
             tx.execute(
@@ -342,17 +401,16 @@ fn materialize<'a>(tx: Transaction<'_>, nodes: impl IntoIterator<Item = &'a str>
             )?;
         }
     }
-    // Late events may sort before those already materialized. Replaying just
-    // the affected cards keeps reductions independent of arrival order.
-    for card in dirty {
-        let mut stmt = tx.prepare_cached(
-            "SELECT e.action FROM events e JOIN received r ON e.node = r.node
-             WHERE e.card = ?1 AND e.seq <= r.seq ORDER BY e.millis, e.counter, e.node, e.seq",
-        )?;
-        let mut current = None;
-        for action in stmt.query_map([&card], |row| row.get::<_, String>(0))? {
-            current = crate::reduce(&card, current, &serde_json::from_str(&action?)?);
-        }
+    for (card, single) in dirty {
+        let current = if let Some(added) = single
+            && let Some(repo) = card.strip_prefix("sync:")
+            && crate::validate_repo(repo).is_ok()
+            && let Some(updated) = replay_sync_tail(&tx, &card, added)?
+        {
+            Some(updated)
+        } else {
+            replay_history(&tx, &card)?
+        };
         if let Some(value) = current {
             tx.execute(
                 "INSERT INTO cards (id, value) VALUES (?1, ?2)
@@ -372,6 +430,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    thread_local! {
+        pub(super) static REPLAYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn memory(node: &str) -> Result<Store> {
         Store::open(Path::new(":memory:"), node)
     }
@@ -382,6 +444,99 @@ mod tests {
 
     fn patch(title: &str) -> Value {
         json!({"op":"patch","fields":{"title":title},"at":"2026-12-02T00:00:00Z"})
+    }
+
+    const SYNC: &str = "sync:org/repo";
+
+    fn synced(n: i64) -> Value {
+        let at = DateTime::from_timestamp(n * 300, 0).unwrap().to_rfc3339();
+        json!({"op":"github","fields":{"kind":"sync","last_sync":at},"at":at})
+    }
+
+    #[test]
+    fn sync_append_replays_one_action_regardless_of_history_length() -> Result<()> {
+        let mut store = memory("one")?;
+        let mut counts = Vec::new();
+        let mut start = 1;
+        for len in [1, 288, 2016, 8640] {
+            store.append_many((start..=len).map(|n| (SYNC.to_owned(), synced(n))))?;
+            REPLAYED.set(0);
+            store.append(SYNC, synced(len + 1))?;
+            counts.push(REPLAYED.get());
+            assert_eq!(
+                store.get(SYNC)?.unwrap()["last_sync"],
+                synced(len + 1)["at"]
+            );
+            assert_eq!(store.summary()?, json!({"one":len+1}));
+            start = len + 2;
+        }
+        assert_eq!(counts, [1; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn sync_updates_match_full_replay_across_restart_and_gaps() -> Result<()> {
+        let event = |node: &str, seq: i64, millis: i64, time: i64| {
+            json!({"stamp":{"node":node,"millis":millis,"counter":0},
+                "seq":seq,"card":SYNC,"action":synced(time)})
+        };
+        let a1 = event("a", 1, 10, 1);
+        let a2 = event("a", 2, 20, 2);
+        let a3 = event("a", 3, 30, 3);
+        let b1 = event("b", 1, 30, 4);
+        let b2 = event("b", 2, 30, 5);
+        let check = |store: &mut Store, packet: Value, count: usize, time: i64| -> Result<()> {
+            REPLAYED.set(0);
+            store.apply(packet)?;
+            assert_eq!(REPLAYED.get(), count);
+            let current = store.get(SYNC)?;
+            assert_eq!(current, replay_history(&store.db, SYNC)?);
+            assert_eq!(current.unwrap()["last_sync"], synced(time)["at"]);
+            Ok(())
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.sqlite");
+        {
+            let mut store = Store::open(&path, "local")?;
+            check(&mut store, json!([a3, b1]), 1, 4)?;
+            assert_eq!(store.summary()?, json!({"b":1}));
+        }
+        let mut store = Store::open(&path, "local")?;
+        // When clocks tie, sequence orders events from b and node ID orders a before b.
+        check(&mut store, json!([b2]), 1, 5)?;
+        check(&mut store, json!([a1, a1]), 3, 5)?;
+        check(&mut store, json!([a2]), 5, 5)?;
+        check(&mut store, json!([b2, a3]), 0, 5)?;
+        assert_eq!(store.summary()?, json!({"a":3,"b":2}));
+        assert_eq!(store.delta(&json!({}))?, json!([a1, a2, a3, b1, b2]));
+        check(
+            &mut store,
+            json!([event("b", 3, 50, 7), event("a", 4, 40, 6)]),
+            7,
+            7,
+        )?;
+        check(&mut store, json!([event("a", 5, 60, 8)]), 1, 8)?;
+        Ok(())
+    }
+
+    #[test]
+    fn sync_replays_history_for_extra_fields_or_missing_cache() -> Result<()> {
+        let mut store = memory("one")?;
+        store.append(SYNC, synced(1))?;
+        let mut update = synced(2);
+        update["fields"]["title"] = json!("Metadata");
+        REPLAYED.set(0);
+        store.append(SYNC, update)?;
+        assert_eq!(REPLAYED.get(), 2);
+        store
+            .db
+            .execute("DELETE FROM cards WHERE id = ?1", [SYNC])?;
+        REPLAYED.set(0);
+        store.append(SYNC, synced(3))?;
+        assert_eq!(REPLAYED.get(), 3);
+        assert_eq!(store.get(SYNC)?.unwrap()["title"], "Metadata");
+        assert_eq!(store.get(SYNC)?, replay_history(&store.db, SYNC)?);
+        Ok(())
     }
 
     #[test]
