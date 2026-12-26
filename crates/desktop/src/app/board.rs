@@ -69,6 +69,46 @@ pub(super) fn badges(card: &Value) -> Div {
 }
 
 impl Screen {
+    pub(super) fn next_step(&self, card: &Value, action: &str) -> Div {
+        let approval = matches!(action, "approve_request" | "approve_handoff");
+        let (color, background) = match action {
+            "approve_request" | "approve_handoff" => (AMBER, 0xfff3da),
+            "conflict" => (RED, 0xffeae7),
+            _ => (BLUE, TINT),
+        };
+        let heading = format!("action.{action}");
+        let guide = format!("guide.{action}");
+        let mut note = col().p_2().rounded_md().gap_1().bg(rgb(background)).child(
+            small(t!(&heading).into_owned())
+                .text_size(px(13.))
+                .text_color(rgb(color))
+                .font_weight(FontWeight::SEMIBOLD),
+        );
+        if approval {
+            let (sender, to) = if action == "approve_handoff" {
+                (&card["holder"], &card["handoff"]["to"])
+            } else {
+                (&card["creator"], &card["to"])
+            };
+            let sender = person(sender, &self.data);
+            let mut recipient = address(to, &self.data);
+            if recipient.is_empty() {
+                recipient = t!("all").into_owned();
+            }
+            let route = if sender.is_empty() {
+                format!("{} · {recipient}", t!("destination"))
+            } else {
+                format!("{sender} → {recipient}")
+            };
+            note = note.child(small(route));
+        }
+        note.child(
+            small(t!(&guide).into_owned())
+                .line_height(px(18.))
+                .text_color(rgb(INK)),
+        )
+    }
+
     pub(super) fn board(&self, cards: Vec<&Value>, cx: &Context<Self>) -> impl IntoElement {
         let mut board = col()
             .id("board-scroll")
@@ -124,7 +164,7 @@ impl Screen {
                             .or_insert_with(|| s(holder, "node").to_owned());
                         id
                     } else {
-                        match s(&card["to"], "node") {
+                        match s(card_destination(card), "node") {
                             "any" => "",
                             id => id,
                         }
@@ -212,6 +252,22 @@ impl Screen {
                 board = board.child(lane);
                 continue;
             }
+            if self.page == Page::Inbox {
+                // A request and an interrupted task can share a board column but
+                // need very different actions. Put approvals first in each group.
+                let mut items = cards;
+                items.sort_by_key(|card| match event(card, settings) {
+                    Some("pending") => 0,
+                    Some("conflict") => 1,
+                    Some(_) => 2,
+                    None => 3,
+                });
+                board = board.child(
+                    lane.gap_2()
+                        .children(items.into_iter().map(|card| self.tile(card, cx))),
+                );
+                continue;
+            }
             let has_issues = cards.iter().any(|card| card["kind"] == "issue");
             let mut columns = div().flex().gap_3().w_full();
             for (state, icon, color) in COLUMNS {
@@ -290,7 +346,7 @@ impl Screen {
     fn tile(&self, card: &Value, cx: &Context<Self>) -> impl IntoElement {
         let drag = Drag::new(card);
         let id = drag.id.clone();
-        let to = address(&card["to"], &self.data);
+        let to = address(card_destination(card), &self.data);
         let holder = &card["holder"];
         let kind = s(card, "kind");
         let header = row()
@@ -321,7 +377,12 @@ impl Screen {
                 .line_clamp(2)
                 .child(s(card, "title").to_owned()),
         );
-        if !to.is_empty() {
+        if self.page == Page::Inbox
+            && let Some(action) = inbox_action(card, &self.data["settings"])
+        {
+            tile = tile.child(self.next_step(card, action));
+        }
+        if !to.is_empty() && (self.page != Page::Inbox || !pending(card)) {
             tile = tile.child(
                 row()
                     .gap_1()
@@ -355,10 +416,21 @@ impl Screen {
                     )),
             );
         }
-        if card["handoff"].is_object() || card["conflict"] == true || pending(card) {
+        if self.page != Page::Inbox
+            && (card["handoff"].is_object() || card["conflict"] == true || pending(card))
+        {
             tile = tile.child(badges(card));
         }
         let mut footer = row().text_size(px(12.)).text_color(rgb(SUB));
+        if self.page == Page::Inbox {
+            footer = footer.child(
+                row()
+                    .gap_1()
+                    .text_color(rgb(BLUE))
+                    .child(t!("open_details").into_owned())
+                    .child(IconName::ChevronRight),
+            );
+        }
         for (field, icon) in [
             ("thread", IconName::MessageSquare),
             ("attachments", IconName::Paperclip),
@@ -421,11 +493,19 @@ impl Screen {
         if groups.is_empty() {
             view = view.child(panel().child(t!("no_sessions").into_owned()));
         }
-        for (node, agents) in groups {
+        let waiting = |agent: &Value| waiting_elsewhere(agent, &self.data["settings"]);
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by_key(|(_, agents)| !agents.iter().any(|agent| waiting(agent)));
+        for (node, mut agents) in groups {
             view = view.child(title(node));
+            agents.sort_by_key(|agent| !waiting(agent));
             for agent in agents {
                 let cwd = s(agent, "cwd");
                 let mut item = panel()
+                    .when(waiting(agent), |el| {
+                        el.border_color(rgb(AMBER))
+                            .child(small(t!("guide.waiting").into_owned()).text_color(rgb(AMBER)))
+                    })
                     .child(
                         wrap()
                             .child(title(person(agent, &self.data)))

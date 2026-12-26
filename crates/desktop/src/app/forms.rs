@@ -67,10 +67,40 @@ struct Request {
     files: Vec<String>,
 }
 
+pub(super) struct SubmittedNote<Id = gpui::EntityId> {
+    method: &'static str,
+    card: String,
+    input: Id,
+    text: String,
+}
+
+impl<Id: PartialEq> SubmittedNote<Id> {
+    pub(super) fn capture(method: &'static str, params: &Value, input: Id) -> Option<Self> {
+        if !matches!(method, "comment" | "task_handoff") {
+            return None;
+        }
+        Some(Self {
+            method,
+            card: params["card"].as_str()?.to_owned(),
+            input,
+            text: params["note"].as_str()?.to_owned(),
+        })
+    }
+
+    fn matches(&self, method: &str, success: bool, card: &str, input: Id, text: &str) -> bool {
+        success
+            && self.method == method
+            && self.card == card
+            && self.input == input
+            && self.text == text
+    }
+}
+
 pub(super) struct Fields {
     prefs: Option<Preferences>,
     request: Option<Request>,
     note: Entity<TextareaState>,
+    sent_note: Option<String>,
     to: Value,
 }
 
@@ -155,12 +185,40 @@ impl Fields {
             prefs,
             request,
             note: cx.new(|cx| TextareaState::new(window, cx).auto_grow(rows, 12)),
+            sent_note: None,
             to,
         }
     }
 
     pub(super) fn note(&self, cx: &Context<Screen>) -> String {
         self.note.read(cx).value().to_string()
+    }
+
+    pub(super) fn note_id(&self) -> gpui::EntityId {
+        self.note.entity_id()
+    }
+
+    pub(super) fn note_reply(
+        &mut self,
+        submitted: SubmittedNote,
+        method: &str,
+        success: bool,
+        card: &str,
+        cx: &Context<Screen>,
+    ) {
+        if submitted.matches(method, success, card, self.note_id(), &self.note(cx)) {
+            self.sent_note = Some(submitted.text);
+        }
+    }
+
+    pub(super) fn clear_sent_note(&mut self, window: &mut Window, cx: &mut Context<Screen>) {
+        // set_value needs the window. Recheck for edits since the reply arrived.
+        if let Some(text) = self.sent_note.take()
+            && text == self.note(cx)
+        {
+            self.note
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
     }
 
     pub(super) fn note_control(&self, cx: &Context<Screen>) -> Div {
@@ -1142,6 +1200,32 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assigning_or_attaching_does_not_submit_the_draft() {
+        for method in ["assign", "attachment_add"] {
+            let params = json!({"card":"a","to":{},"path":"example.txt"});
+            assert!(SubmittedNote::capture(method, &params, 1).is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_successful_reply_for_the_same_note_clears_it() {
+        for method in ["comment", "task_handoff"] {
+            let params = json!({"card":"a","note":"確認を依頼"});
+            let note = SubmittedNote::capture(method, &params, 1).unwrap();
+            assert!(note.matches(method, true, "a", 1, "確認を依頼"));
+            assert!(!note.matches(method, false, "a", 1, "確認を依頼"));
+            assert!(!note.matches("assign", true, "a", 1, "確認を依頼"));
+            assert!(!note.matches("attachment_add", true, "a", 1, "確認を依頼"));
+            assert!(!note.matches(method, true, "a", 1, "確認を依頼\n追記"));
+
+            // A different card, a new request, or reopening the same card.
+            assert!(!note.matches(method, true, "b", 1, "確認を依頼"));
+            assert!(!note.matches(method, true, "", 2, "確認を依頼"));
+            assert!(!note.matches(method, true, "a", 2, "確認を依頼"));
+        }
+    }
 
     #[test]
     fn lists_preserve_paths_with_spaces_across_platforms() {

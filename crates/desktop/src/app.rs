@@ -136,6 +136,19 @@ pub fn run(login: bool) {
                                 open = true;
                                 app.navigate(Page::Board);
                             }
+                            tray::Action::Inbox => {
+                                open = true;
+                                // A previous board search must not hide the target of a tray alert.
+                                app.filters = CardFilters::default();
+                                app.search = None;
+                                app.collapsed.clear();
+                                app.group = Group::Flat;
+                                app.navigate(Page::Inbox);
+                            }
+                            tray::Action::Agents => {
+                                open = true;
+                                app.navigate(Page::Agents);
+                            }
                             tray::Action::New => {
                                 open = true;
                                 app.navigate(Page::New);
@@ -147,7 +160,7 @@ pub fn run(login: bool) {
                     app.tick(cx);
                     if let Ok(icon) = &mut tray
                         && let Err(e) = icon.refresh(
-                            app.status(),
+                            app.activity(),
                             app.data["paused"] == true,
                             app.data["settings"]["language"] == "ja",
                         )
@@ -344,6 +357,7 @@ struct Screen {
     collapsed: BTreeSet<String>,
     selected: String,
     fields: Option<forms::Fields>,
+    pending_note: Option<forms::SubmittedNote>,
     confirm: Option<(&'static str, Value)>,
     error: Option<String>,
     tray_error: Option<String>,
@@ -434,6 +448,7 @@ impl Screen {
             collapsed: BTreeSet::new(),
             selected: String::new(),
             fields: None,
+            pending_note: None,
             confirm: None,
             error: None,
             disconnected: None,
@@ -467,10 +482,15 @@ impl Screen {
         }
     }
     fn submit(&mut self, method: &'static str, params: Value) {
+        let note = self
+            .fields
+            .as_ref()
+            .and_then(|fields| forms::SubmittedNote::capture(method, &params, fields.note_id()));
         if let Err(error) = self.worker.submit(method, params) {
             self.error = Some(error);
             return;
         }
+        self.pending_note = note;
         self.error = None;
         if method == "install_skill" {
             self.installed.clear();
@@ -489,18 +509,13 @@ impl Screen {
     fn toggle(&mut self) {
         self.submit("pause", json!({"paused": self.data["paused"] != true}));
     }
-    fn status(&self) -> tray::Status {
-        if self.disconnected.is_some()
-            || self.error.is_some()
-            || !list(&self.data, "warnings").is_empty()
-            || self.alerts.iter().any(|(kind, _)| *kind == "conflict")
-        {
-            tray::Status::Error
-        } else if !self.alerts.is_empty() {
-            tray::Status::Pending
-        } else {
-            tray::Status::Ready
-        }
+    fn activity(&self) -> tray::Activity {
+        tray::Activity::new(
+            &self.alerts,
+            self.disconnected.is_some()
+                || self.error.is_some()
+                || !list(&self.data, "warnings").is_empty(),
+        )
     }
     fn inform(&mut self, message: String) {
         self.flash = Some((message, Instant::now() + Duration::from_secs(4)));
@@ -560,6 +575,11 @@ impl Screen {
                     Err(e) => self.disconnected = Some(e),
                 }
             } else {
+                if let Some(note) = self.pending_note.take()
+                    && let Some(fields) = &mut self.fields
+                {
+                    fields.note_reply(note, method, reply.is_ok(), &self.selected, cx);
+                }
                 match reply {
                     Ok(reply) if method == "setup" => {
                         self.setup = SetupReport::from_reply(&reply);
@@ -606,8 +626,6 @@ impl Screen {
                         }
                         if method == "request_create" && self.page == Page::New {
                             self.navigate(Page::Board);
-                        } else if matches!(method, "comment" | "task_handoff" | "assign") {
-                            self.fields = None;
                         }
                         if method != "task_get" {
                             self.inform(t!("success").into_owned());
@@ -646,6 +664,8 @@ impl Render for Screen {
         if self.fields.is_none() && (has_detail || matches!(self.page, Page::New | Page::Settings))
         {
             self.fields = Some(forms::Fields::new(self, window, cx));
+        } else if let Some(fields) = &mut self.fields {
+            fields.clear_sent_note(window, cx);
         }
         for message in [&self.disconnected, &self.tray_error, &self.error]
             .into_iter()

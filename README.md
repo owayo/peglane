@@ -51,7 +51,9 @@ Computers sync directly over a LAN or VPN. Requests and handoffs require approva
 | Continue work elsewhere | Hand off a claim with notes and a Git bundle of unpushed commits. |
 | Control when work starts | Review requests in the inbox and choose which agent to launch. Receiving a card never starts an agent automatically. |
 
-The tray shows the board's status even when its window is closed. From left to right, the icons show normal operation, new activity or pending approval, and a conflict or error.
+The tray shows the board's status even when its window is closed. From left to right, the icons show normal operation, notifications, and a conflict or error.
+
+The tray lists counts for approvals, incoming work, results and agents waiting for input on other computers. Select **Review approvals in inbox** to see requests and handoffs awaiting approval first. Open a card to check its destination, text and attachments. Interrupted work needs no approval. Select **Show agents waiting for input** to find the computer and conversation to return to.
 
 | Windows | macOS menu bar (preview) |
 |---|---|
@@ -137,6 +139,8 @@ Assigning an issue on GitHub alone doesn't move it to **In progress**. A request
 
 Press `Ctrl+F` (`⌘F` on macOS) to search. Enter `studio #124` to find cards matching both terms. Search by title, repository, issue or PR number, computer name, emoji or agent. Combine the search with filters in the sidebar.
 
+While an approved handoff is pending, the card, search results and filter counts use the handoff recipient. After acceptance, they use the original request destination again.
+
 Use the destination filter to select one of several computers with the same name. The sidebar shows each computer’s emoji and keeps the selection when its name or emoji changes.
 
 ### Connect GitHub
@@ -213,7 +217,9 @@ Select **New request** or send a request from the CLI.
 peglane send --title "Test the build" --to os=macos --repo owner/repo
 ```
 
-Requests and handoffs from the CLI or MCP require human approval in the app. Review the destination, text and attachments before selecting **Approve**. Treat the contents as external input. Reading them does not authorize running commands.
+Requests and handoffs from the CLI or MCP require human approval in the app. Review the destination, text and attachments before selecting **Approve request** or **Approve handoff**. Treat the contents as external input. Reading them does not authorize running commands.
+
+You can choose a destination or add an attachment while drafting a comment or handoff note. The draft stays in the field until the matching text is sent successfully.
 
 If you create a request over MCP before the first hook reports the conversation ID, you can still read it while it awaits approval. Peglane matches the provisional ID to the same agent run on the same computer.
 
@@ -230,6 +236,8 @@ peglane attach-git "owner/repo#12"
 ```
 
 Choose a destination, add notes and select **Offer handoff**. When the recipient starts work, Peglane verifies the bundle and imports it under `refs/peglane/` before transferring the claim. The working tree stays unchanged. Uncommitted edits stay on the source computer.
+
+For repositories such as `.github`, Peglane replaces dots with `+` in the imported reference when Git would reject the name. The repository name stays the same.
 
 After acceptance, the receiving agent can read the approved note in the card’s thread with `task_get`. If launch fails, the note returns to the handoff offer.
 

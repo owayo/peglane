@@ -47,12 +47,16 @@ impl Screen {
                         .ghost(),
                     ),
             )
-            .child(title(s(card, "title").to_owned()))
-            .child(board::badges(card));
+            .child(title(s(card, "title").to_owned()));
         if card["holder"].is_object() {
             pane = pane.child(small(person(&card["holder"], &self.data)).text_color(rgb(BLUE)));
         }
         let settings = &self.data["settings"];
+        if let Some(action) = inbox_action(card, settings) {
+            pane = pane.child(self.next_step(card, action));
+        } else if card["handoff"].is_object() {
+            pane = pane.child(board::badges(card));
+        }
         let repo = s(card, "repo").to_owned();
         if !repo.is_empty() && !list(settings, "repos").iter().any(|r| r == &repo) {
             let mut repos = list(settings, "repos").to_vec();
@@ -138,14 +142,20 @@ impl Screen {
             }
         }
         if pending(card) {
+            let label = if offer["approved"] == false {
+                "approve_handoff"
+            } else {
+                "approve_request"
+            };
             pane = pane.child(
                 call(
-                    "approve",
+                    label,
                     "approve",
                     json!({"card":self.selected,"approval_hash":card["approval_hash"]}),
                     cx,
                 )
-                .primary(),
+                .primary()
+                .disabled(self.worker.busy() || self.disconnected.is_some()),
             );
         } else if card["status"] != "done"
             && (card["holder"].is_null() || offer["approved"] == true)
