@@ -511,6 +511,87 @@ fn handoff_transfers_once_and_timeout_restores_the_original_owner() -> Result<()
 }
 
 #[test]
+fn reclaiming_an_issue_checks_the_released_pr_before_unlinking_it() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let a = actor("first");
+    for (number, closed) in [(2, "closed"), (3, "merged")] {
+        let issue = json!({"card":format!("org/repo#{number}"),"github_state":authored(number)});
+        let mut grant = app.claim(&issue, &a, false)?;
+        grant["pr"] = json!(42);
+        assert_eq!(app.task("task_update", &grant, &a, false)?["ok"], true);
+        assert_eq!(app.task("task_release", &grant, &a, false)?["ok"], true);
+        let released = app.shared.lock().card(&issue)?;
+        assert_eq!(released["pr"], 42);
+        assert_eq!(released["status"], "review");
+
+        let pr = |state: &str| json!({"kind":"pr", "repo":"org/repo", "number":42, "state":state});
+        for response in [
+            pr("open"),
+            pr("unknown"),
+            json!({"kind":"issue","repo":"org/repo","number":42,"state":closed}),
+            json!({"kind":"pr","repo":"org/other","number":42,"state":closed}),
+            json!({"kind":"pr","repo":"org/repo","number":43,"state":closed}),
+        ] {
+            let denied = app.claim_with_pr_lookup(&issue, &a, false, |_, _| Ok(response))?;
+            assert_eq!(denied["result"], "denied");
+        }
+        assert!(
+            app.claim_with_pr_lookup(&issue, &a, false, |_, _| bail!("unavailable"))
+                .is_err()
+        );
+        let mut another = issue.clone();
+        another["github_state"]["pr"] = json!(43);
+        let blocked = app.claim_with_pr_lookup(&another, &a, false, |_, _| {
+            panic!("The issue already has another open PR")
+        })?;
+        assert_eq!(blocked["result"], "denied");
+        assert_eq!(app.shared.lock().card(&issue)?, released);
+
+        let next = app.claim_with_pr_lookup(&issue, &a, false, |repo, n| {
+            assert_eq!((repo, n), ("org/repo", 42));
+            Ok(pr(closed))
+        })?;
+        assert_eq!(next["result"], "granted");
+        let card = app.shared.lock().card(&issue)?;
+        assert!(card["pr"].is_null() && card["pr_repo"].is_null());
+        assert_eq!(card["status"], "doing");
+    }
+    Ok(())
+}
+
+#[test]
+fn reclaiming_an_issue_preserves_a_link_changed_during_the_pr_lookup() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let a = actor("first");
+    let pr = json!({"card":"org/fork#42","github_state":{"kind":"pr","issue":2,
+        "issue_repo":"org/repo","assignee":"none","state":"open"}});
+    let grant = app.claim(&pr, &a, false)?;
+    assert_eq!(app.task("task_release", &grant, &a, false)?["ok"], true);
+    let issue = json!({"card":"org/repo#2","github_state":authored(2)});
+    let denied = app.claim_with_pr_lookup(&issue, &a, false, |repo, n| {
+        assert_eq!((repo, n), ("org/fork", 42));
+        let mut s = app
+            .shared
+            .0
+            .try_lock()
+            .expect("PR lookup must not lock the board");
+        s.store.append(
+            "gh:org/repo#2",
+            json!({
+                "op":"github", "fields":{"pr":43, "pr_repo":"org/other"}
+            }),
+        )?;
+        Ok(json!({"kind":"pr","repo":repo,"number":n,"state":"closed"}))
+    })?;
+    assert_eq!(denied["result"], "denied");
+    let card = app.shared.lock().card(&issue)?;
+    assert_eq!(card["pr"], 43);
+    assert_eq!(card["pr_repo"], "org/other");
+    assert!(card["holder"].is_null());
+    Ok(())
+}
+
+#[test]
 fn each_closing_issue_requires_its_own_claim_by_the_same_pr_holder() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let (a, b) = (actor("first"), actor("second"));
