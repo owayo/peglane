@@ -56,6 +56,45 @@ function Test-Payload([string]$Directory) {
     }
 }
 
+function Test-PeglaneProcessPaths([string]$Directory, [string]$OtherDirectory) {
+    # Scope the process stubs to this test. Simulate a PID changing paths
+    # between the CIM snapshot and the check on the open process handle.
+    $installed = Join-Path $Directory 'peglane.exe'
+    $portable = Join-Path $OtherDirectory 'peglane.exe'
+    $created = [DateTime]::Now
+    $stopped = [Collections.Generic.List[int]]::new()
+    $snapshot = @(
+        [pscustomobject]@{ ProcessId = 1; ExecutablePath = $installed; CommandLine = '"' + $installed + '" daemon'; CreationDate = $created }
+        [pscustomobject]@{ ProcessId = 2; ExecutablePath = (Join-Path $Directory 'PEGLANE.EXE'); CreationDate = $created }
+        [pscustomobject]@{ ProcessId = 3; ExecutablePath = (Join-Path $Directory 'peglane-desktop.exe'); CreationDate = $created }
+        [pscustomobject]@{ ProcessId = 4; ExecutablePath = $portable; CreationDate = $created }
+        [pscustomobject]@{ ProcessId = 5; ExecutablePath = $installed; CreationDate = $created }
+    )
+    function Get-CimInstance { if (!$stopped.Count) { $snapshot } }
+    function Get-Process([int]$Id) {
+        $path = if ($Id -eq 5) { $portable } else { $snapshot[$Id - 1].ExecutablePath }
+        $stub = [pscustomobject]@{ Id = $Id; Path = $path; StartTime = $created; Handle = 1; HasExited = $false; Stopped = $stopped }
+        $stub | Add-Member ScriptMethod Kill { $this.Stopped.Add($this.Id) }
+        $stub | Add-Member ScriptMethod Dispose {}
+        $stub
+    }
+    function Invoke-CimMethod {
+        @{ ReturnValue = 0; Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+    }
+
+    $all = $snapshot
+    $snapshot = @($all[0], $all[3])
+    if ((@(Get-PeglaneProcesses $Directory -DaemonOnly).ProcessId -join ',') -ne '1') {
+        throw 'Expected only the installed daemon'
+    }
+    $snapshot = $all
+    if ((@(Get-PeglaneProcesses $Directory).ProcessId -join ',') -ne '1,2,3,5') {
+        throw 'Unexpected upgrade candidates'
+    }
+    Stop-PeglaneProcesses $Directory
+    if (($stopped -join ',') -ne '1,2,3') { throw "Unexpected processes stopped: $stopped" }
+}
+
 function Test-RunningUpgrade([string]$Directory, [scriptblock]$Upgrade) {
     # Only used in the temporary test tree or on a clean hosted worker.
     # The console binary holds the desktop file open without requiring a GPU.
@@ -122,6 +161,9 @@ switch ($Action) {
             Test-Payload $temp
             if ((Get-Item -LiteralPath $installer).VersionInfo.ProductVersion -ne $version) { throw 'Wrong installer version' }
             . "$PSScriptRoot\processes.ps1"
+            # Soft hyphen and composed vs. decomposed Japanese voiced kana.
+            Test-PeglaneProcessPaths "$temp\Peglane" "$temp\Peg$([char]0x00AD)lane"
+            Test-PeglaneProcessPaths "$temp\$([char]0x304C)" "$temp\$([char]0x304B)$([char]0x3099)"
             Test-RunningUpgrade $temp {
                 $blocked = $false
                 try { Get-PeglaneProcesses $temp -DaemonOnly | Out-Null }

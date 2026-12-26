@@ -1,12 +1,16 @@
 # Only the two executables in the validated per-user installation can block
 # replacement. Never terminate their parents, children or other copies by name.
+# PowerShell's linguistic comparisons can equate distinct Windows paths.
+$peglanePathComparer = [StringComparer]::OrdinalIgnoreCase
+
 function Get-PeglaneProcesses([string]$Directory, [switch]$DaemonOnly) {
     $cli = Join-Path $Directory 'peglane.exe'
     $desktop = Join-Path $Directory 'peglane-desktop.exe'
     $filter = "Name='peglane.exe' OR Name='peglane-desktop.exe'"
     foreach ($item in (Get-CimInstance Win32_Process -Filter $filter)) {
-        if ($item.ExecutablePath -notin @($desktop, $cli)) { continue }
-        if ($DaemonOnly -and ($item.ExecutablePath -ne $cli -or $item.CommandLine -ne ('"' + $cli + '" daemon'))) {
+        $isCli = $peglanePathComparer.Equals($item.ExecutablePath, $cli)
+        if (!$isCli -and !$peglanePathComparer.Equals($item.ExecutablePath, $desktop)) { continue }
+        if ($DaemonOnly -and (!$isCli -or !$peglanePathComparer.Equals($item.CommandLine, '"' + $cli + '" daemon'))) {
             throw 'Close Peglane and its MCP sessions before uninstalling'
         }
         $item
@@ -26,7 +30,7 @@ function Stop-PeglaneProcesses([string]$Directory, [switch]$DaemonOnly) {
                 # Hold a handle across the identity checks and termination. A
                 # PID captured before the scheduled task stopped may be stale.
                 $null = $process.Handle
-                if ($process.Path -ne $item.ExecutablePath -or
+                if (!$peglanePathComparer.Equals($process.Path, $item.ExecutablePath) -or
                     [Math]::Abs(($process.StartTime - $item.CreationDate).TotalMilliseconds) -ge 1) { continue }
                 $identity = Invoke-CimMethod -InputObject $item -MethodName GetOwnerSid
                 if ($identity.ReturnValue -ne 0 -or $identity.Sid -ne $owner) {
