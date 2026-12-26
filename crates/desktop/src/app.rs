@@ -136,6 +136,19 @@ pub fn run(login: bool) {
                                 open = true;
                                 app.navigate(Page::Board);
                             }
+                            tray::Action::Inbox => {
+                                open = true;
+                                // A previous board search must not hide the target of a tray alert.
+                                app.filters = CardFilters::default();
+                                app.search = None;
+                                app.collapsed.clear();
+                                app.group = Group::Flat;
+                                app.navigate(Page::Inbox);
+                            }
+                            tray::Action::Agents => {
+                                open = true;
+                                app.navigate(Page::Agents);
+                            }
                             tray::Action::New => {
                                 open = true;
                                 app.navigate(Page::New);
@@ -147,7 +160,7 @@ pub fn run(login: bool) {
                     app.tick(cx);
                     if let Ok(icon) = &mut tray
                         && let Err(e) = icon.refresh(
-                            app.status(),
+                            app.activity(),
                             app.data["paused"] == true,
                             app.data["settings"]["language"] == "ja",
                         )
@@ -489,18 +502,13 @@ impl Screen {
     fn toggle(&mut self) {
         self.submit("pause", json!({"paused": self.data["paused"] != true}));
     }
-    fn status(&self) -> tray::Status {
-        if self.disconnected.is_some()
-            || self.error.is_some()
-            || !list(&self.data, "warnings").is_empty()
-            || self.alerts.iter().any(|(kind, _)| *kind == "conflict")
-        {
-            tray::Status::Error
-        } else if !self.alerts.is_empty() {
-            tray::Status::Pending
-        } else {
-            tray::Status::Ready
-        }
+    fn activity(&self) -> tray::Activity {
+        tray::Activity::new(
+            &self.alerts,
+            self.disconnected.is_some()
+                || self.error.is_some()
+                || !list(&self.data, "warnings").is_empty(),
+        )
     }
     fn inform(&mut self, message: String) {
         self.flash = Some((message, Instant::now() + Duration::from_secs(4)));

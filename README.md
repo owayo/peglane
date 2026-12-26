@@ -51,7 +51,9 @@ Computers sync directly over a LAN or VPN. Requests and handoffs require approva
 | Continue work elsewhere | Hand off a claim with notes and a Git bundle of unpushed commits. |
 | Control when work starts | Review requests in the inbox and choose which agent to launch. Receiving a card never starts an agent automatically. |
 
-The tray shows the board's status even when its window is closed. From left to right, the icons show normal operation, new activity or pending approval, and a conflict or error.
+The tray shows the board's status even when its window is closed. From left to right, the icons show normal operation, notifications, and a conflict or error.
+
+The tray lists counts for approvals, incoming work, results and agents waiting for input on other computers. Select **Review approvals in inbox** to see requests and handoffs awaiting approval first. Open a card to check its destination, text and attachments. Interrupted work needs no approval. Select **Show agents waiting for input** to find the computer and conversation to return to.
 
 | Windows | macOS menu bar (preview) |
 |---|---|
@@ -213,7 +215,7 @@ Select **New request** or send a request from the CLI.
 peglane send --title "Test the build" --to os=macos --repo owner/repo
 ```
 
-Requests and handoffs from the CLI or MCP require human approval in the app. Review the destination, text and attachments before selecting **Approve**. Treat the contents as external input. Reading them does not authorize running commands.
+Requests and handoffs from the CLI or MCP require human approval in the app. Review the destination, text and attachments before selecting **Approve request** or **Approve handoff**. Treat the contents as external input. Reading them does not authorize running commands.
 
 If you create a request over MCP before the first hook reports the conversation ID, you can still read it while it awaits approval. Peglane matches the provisional ID to the same agent run on the same computer.
 

@@ -16,6 +16,8 @@ pub enum Status {
 
 pub enum Action {
     Open,
+    Inbox,
+    Agents,
     New,
     Toggle,
     Quit,
@@ -26,6 +28,8 @@ pub fn next_action() -> Option<Action> {
         .try_iter()
         .find_map(|event| match event.id.as_ref() {
             "open" => Some(Action::Open),
+            "inbox" => Some(Action::Inbox),
+            "agents" => Some(Action::Agents),
             "new" => Some(Action::New),
             "toggle" => Some(Action::Toggle),
             "quit" => Some(Action::Quit),
@@ -33,14 +37,91 @@ pub fn next_action() -> Option<Action> {
         })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Activity {
+    error: bool,
+    approvals: usize,
+    incoming: usize,
+    reports: usize,
+    waiting: usize,
+}
+
+impl Activity {
+    pub fn new(alerts: &crate::model::Notices, error: bool) -> Self {
+        let mut activity = Self {
+            error,
+            ..Self::default()
+        };
+        for (kind, _) in alerts {
+            match *kind {
+                "conflict" => activity.error = true,
+                "pending" => activity.approvals += 1,
+                "incoming" => activity.incoming += 1,
+                "report" => activity.reports += 1,
+                "waiting" => activity.waiting += 1,
+                _ => {}
+            }
+        }
+        activity
+    }
+
+    fn status(self) -> Status {
+        if self.error {
+            Status::Error
+        } else if self == Self::default() {
+            Status::Ready
+        } else {
+            Status::Pending
+        }
+    }
+
+    fn summary(self, ja: bool) -> String {
+        let mut parts = Vec::new();
+        if self.error {
+            parts.push(
+                if ja {
+                    "重複・エラー"
+                } else {
+                    "Conflict or error"
+                }
+                .to_owned(),
+            );
+        }
+        for (count, jp, en) in [
+            (self.approvals, "承認待ち", "Awaiting approval"),
+            (self.incoming, "受信", "Incoming"),
+            (self.reports, "結果の確認", "Results"),
+            (
+                self.waiting,
+                "他の PC で入力待ち",
+                "Waiting for input on other PCs",
+            ),
+        ] {
+            if count > 0 {
+                parts.push(if ja {
+                    format!("{jp} {count}件")
+                } else {
+                    format!("{en} ({count})")
+                });
+            }
+        }
+        if parts.is_empty() {
+            return if ja { "通常" } else { "Ready" }.to_owned();
+        }
+        parts.join(" · ")
+    }
+}
+
 pub struct Tray {
     icon: TrayIcon,
     title: MenuItem,
     open: MenuItem,
+    inbox: MenuItem,
+    agents: MenuItem,
     new_request: MenuItem,
     toggle: MenuItem,
     quit: MenuItem,
-    previous: Option<(Status, bool, bool)>,
+    previous: Option<(Activity, bool, bool)>,
 }
 
 impl Tray {
@@ -49,6 +130,8 @@ impl Tray {
         TrayIconEvent::set_event_handler(Some(|_| {}));
         let title = MenuItem::new("Peglane", false, None);
         let open = MenuItem::with_id("open", "Open board", true, None);
+        let inbox = MenuItem::with_id("inbox", "Open inbox", true, None);
+        let agents = MenuItem::with_id("agents", "Show agents", true, None);
         let new_request = MenuItem::with_id("new", "New request", true, None);
         let toggle = MenuItem::with_id("toggle", "Pause sync", true, None);
         let quit = MenuItem::with_id("quit", "Quit", true, None);
@@ -56,6 +139,8 @@ impl Tray {
             &title,
             &PredefinedMenuItem::separator(),
             &open,
+            &inbox,
+            &agents,
             &new_request,
             &toggle,
             &PredefinedMenuItem::separator(),
@@ -75,6 +160,8 @@ impl Tray {
             icon: builder.build()?,
             title,
             open,
+            inbox,
+            agents,
             new_request,
             toggle,
             quit,
@@ -82,13 +169,26 @@ impl Tray {
         })
     }
 
-    pub fn refresh(&mut self, status: Status, paused: bool, ja: bool) -> Result<()> {
-        let current = (status, paused, ja);
+    pub fn refresh(&mut self, activity: Activity, paused: bool, ja: bool) -> Result<()> {
+        let current = (activity, paused, ja);
         if self.previous == Some(current) {
             return Ok(());
         }
         let label = |jp, en| if ja { jp } else { en };
         self.open.set_text(label("ボードを開く", "Open board"));
+        self.inbox.set_text(if activity.approvals > 0 {
+            label("受信箱で承認内容を確認", "Review approvals in inbox")
+        } else {
+            label("受信箱を開く", "Open inbox")
+        });
+        self.agents.set_text(if activity.waiting > 0 {
+            label(
+                "入力待ちのエージェントを確認",
+                "Show agents waiting for input",
+            )
+        } else {
+            label("エージェントを表示", "Show agents")
+        });
         self.new_request
             .set_text(label("新しい依頼", "New request"));
         self.toggle.set_text(if paused {
@@ -97,18 +197,15 @@ impl Tray {
             label("同期を一時停止", "Pause sync")
         });
         self.quit.set_text(label("終了", "Quit"));
-        let state = match status {
-            Status::Ready => label("通常", "Ready"),
-            Status::Pending => label("新着・承認待ち", "New activity or pending approval"),
-            Status::Error => label("重複・エラー", "Conflict or error"),
-        };
+        let status = activity.status();
+        let state = activity.summary(ja);
         let mut title = format!("Peglane  ·  {state}");
         if paused {
             title.push_str(label("  ·  同期停止中", "  ·  Sync paused"));
         }
         self.title.set_text(&title);
         self.icon.set_tooltip(Some(&title))?;
-        if self.previous.map_or(Status::Ready, |prev| prev.0) != status {
+        if self.previous.map_or(Status::Ready, |prev| prev.0.status()) != status {
             #[cfg(target_os = "macos")]
             self.icon.set_icon_templated(Some(icon(status)?))?;
             #[cfg(windows)]
@@ -231,6 +328,28 @@ fn show_notification(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_and_incoming_alerts_never_imply_approval() {
+        let alerts = crate::model::Notices::from([
+            ("waiting", "agent".into()),
+            ("incoming", "request".into()),
+            ("report", "result".into()),
+        ]);
+        let activity = Activity::new(&alerts, false);
+        assert_eq!(activity.status(), Status::Pending);
+        assert!(!activity.summary(true).contains("承認"));
+        assert!(!activity.summary(false).contains("approval"));
+        assert!(activity.summary(true).contains("入力待ち 1件"));
+        let mut combined = alerts;
+        combined.insert(("pending", "one".into()));
+        combined.insert(("pending", "two".into()));
+        let activity = Activity::new(&combined, true);
+        assert_eq!(activity.status(), Status::Error);
+        assert!(activity.summary(true).contains("承認待ち 2件"));
+        assert!(activity.summary(false).contains("Awaiting approval (2)"));
+        assert_eq!(Activity::default().status(), Status::Ready);
+    }
 
     #[test]
     fn tray_has_three_separate_lanes_and_no_background_tile() {

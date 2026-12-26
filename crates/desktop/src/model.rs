@@ -131,7 +131,22 @@ pub fn event(card: &Value, settings: &Value) -> Option<&'static str> {
 }
 
 pub fn inbox(card: &Value, settings: &Value) -> bool {
-    event(card, settings).is_some() || card["holder"]["state"] == "interrupted"
+    inbox_action(card, settings).is_some()
+}
+
+pub fn inbox_action(card: &Value, settings: &Value) -> Option<&'static str> {
+    match event(card, settings) {
+        Some("pending") if card["handoff"]["approved"] == false => Some("approve_handoff"),
+        Some("pending") => Some("approve_request"),
+        Some("incoming") if card["handoff"]["approved"] == true => Some("accept_handoff"),
+        Some(action) => Some(action),
+        None if card["holder"]["state"] == "interrupted" => Some("interrupted"),
+        None => None,
+    }
+}
+
+pub fn waiting_elsewhere(agent: &Value, settings: &Value) -> bool {
+    agent["node_id"] != settings["node_id"] && agent["state"] == "waiting"
 }
 
 pub const FILTER_FIELDS: [&str; 4] = ["repo", "pc", "provider", "destination"];
@@ -317,7 +332,7 @@ pub fn notices(snapshot: &Value) -> Notices {
     }
     if settings["notify_waiting"] == true {
         for session in list(snapshot, "sessions") {
-            if session["node_id"] != settings["node_id"] && session["state"] == "waiting" {
+            if waiting_elsewhere(session, settings) {
                 result.insert(("waiting", s(session, "run_id").to_owned()));
             }
         }
@@ -428,6 +443,32 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbox_distinguishes_approvals_from_work_to_resume_or_review() {
+        let settings = json!({"node_id":"here","os":"windows"});
+        let action = |card: Value| inbox_action(&card, &settings);
+        let mut request = json!({"kind":"request","status":"todo","approved":false,
+            "creator":{"node_id":"here"},"to":{"node":"here"}});
+        assert_eq!(action(request.clone()), Some("approve_request"));
+        request["approved"] = json!(true);
+        assert_eq!(action(request.clone()), Some("incoming"));
+        request["status"] = json!("review");
+        assert_eq!(action(request), Some("report"));
+        let mut issue = json!({"kind":"issue","status":"doing","holder":{"state":"interrupted"}});
+        assert_eq!(action(issue.clone()), Some("interrupted"));
+        issue["handoff"] = json!({"approved":false,"to":{"node":"here"}});
+        assert_eq!(action(issue.clone()), Some("approve_handoff"));
+        issue["handoff"]["approved"] = json!(true);
+        assert_eq!(action(issue.clone()), Some("accept_handoff"));
+        issue["conflict"] = json!(true);
+        assert_eq!(action(issue), Some("conflict"));
+        let snapshot = json!({"settings":{"node_id":"here","notify_waiting":true},
+            "cards":[{"kind":"issue","holder":{"state":"interrupted"}}],
+            "sessions":[{"run_id":"a","node_id":"here","state":"waiting"},
+                        {"run_id":"b","node_id":"other","state":"waiting"}]});
+        assert_eq!(notices(&snapshot), Notices::from([("waiting", "b".into())]));
+    }
 
     #[test]
     fn only_the_submitted_folder_and_action_spin_until_success_or_failure() {
