@@ -126,6 +126,7 @@ pub fn visible(mut card: Value, actor: &Value) -> Option<Value> {
         card["handoff"] = Value::Null;
     }
     card.as_object_mut()?.remove("previous");
+    card.as_object_mut()?.remove("accepted_handoff");
     card["external_input"] = json!(true);
     Some(card)
 }
@@ -150,7 +151,7 @@ fn clear_claim(c: &mut Value) {
     if !c["holder"].is_null() {
         c["generation"] = json!(generation(c) + 1);
     }
-    for k in ["holder", "handoff", "stamp", "previous"] {
+    for k in ["holder", "handoff", "stamp", "previous", "accepted_handoff"] {
         c[k] = Value::Null;
     }
     c["conflict"] = json!(false);
@@ -206,6 +207,18 @@ fn merge_fields(card: &mut Value, fields: &Value) {
     }
 }
 
+// The first acceptance consumes the offer. Only a sibling claim from the same
+// approved offer can still compete after the original owner's stamp is gone.
+fn competing_handoff(card: &Value, proposal: &Value) -> bool {
+    let accepted = &card["accepted_handoff"];
+    proposal["handoff"] == true
+        && proposal["replace"] == true
+        && proposal["base"] == accepted["base"]
+        && proposal["owner"] == accepted["owner"]
+        && proposal["approval_hash"] == accepted["approval_hash"]
+        && addressed(&accepted["to"], &proposal["holder"])
+}
+
 /// Replay is pure: no local timestamps, database reads, or process state.
 pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
     let op = a["op"].as_str()?;
@@ -215,9 +228,13 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
     let mut c = previous.unwrap_or_else(|| blank(id));
     // Bind each write to the observed claim as well as its generation. Disconnected
     // machines can independently assign the same generation to different owners.
-    if (a["base"].is_number() && a["base"] != c["generation"] && op != "claim")
-        || (a["owner"].is_object() && a["owner"] != c["stamp"])
-    {
+    let owner_matches =
+        if op == "claim" && a["base"] != c["generation"] && c["accepted_handoff"].is_object() {
+            competing_handoff(&c, a)
+        } else {
+            !a["owner"].is_object() || a["owner"] == c["stamp"]
+        };
+    if !owner_matches || (a["base"].is_number() && a["base"] != c["generation"] && op != "claim") {
         return Some(c);
     }
     let old_hash = approval_hash(&c);
@@ -270,6 +287,11 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
             }
             if a["handoff"] == true {
                 c["to"] = c["handoff"]["to"].clone();
+                c["accepted_handoff"] = json!({
+                    "base":base, "owner":c["stamp"], "approval_hash":c["approval_hash"], "to":c["to"]
+                });
+            } else {
+                c.as_object_mut()?.remove("accepted_handoff");
             }
             c["holder"] = a["holder"].clone();
             c["generation"] = json!(base + 1);

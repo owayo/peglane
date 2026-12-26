@@ -149,6 +149,92 @@ fn old_owner_cannot_change_or_release_a_transferred_card() -> Result<()> {
 }
 
 #[test]
+fn concurrent_handoff_acceptances_notify_both_recipients() -> Result<()> {
+    let mut sender = node("win")?;
+    let old = sender.stamp();
+    sender.append(ISSUE, claim(&old))?;
+    sender.append(
+        ISSUE,
+        json!({
+            "op":"handoff", "base":1, "owner":old,
+            "handoff":{"approved":false, "to":{"os":"macos"}, "note":"Test a Mac build"}
+        }),
+    )?;
+    let hash = approval_hash(&sender.get(ISSUE)?.unwrap());
+    sender.append(ISSUE, json!({"op":"approve", "approval_hash":hash}))?;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("board.sqlite");
+    let mut left = Store::open(&path, "left")?;
+    let mut right = node("right")?;
+    sync(&mut sender, &mut left)?;
+    sync(&mut sender, &mut right)?;
+    let first = left.stamp();
+    right.observe(&first);
+    let second = right.stamp();
+    let accept = |stamp: &Stamp| {
+        let mut holder = actor(&stamp.node);
+        holder["state"] = json!("starting");
+        json!({
+            "op":"claim", "stamp":stamp, "base":1, "owner":old, "holder":holder,
+            "replace":true, "handoff":true, "approval_hash":hash
+        })
+    };
+    for (store, stamp) in [(&mut left, &first), (&mut right, &second)] {
+        store.append(ISSUE, accept(stamp))?;
+        let holder = actor(&stamp.node);
+        store.append(
+            ISSUE,
+            json!({"op":"rebind", "base":2, "owner":stamp, "holder":holder}),
+        )?;
+        let card = store.get(ISSUE)?.unwrap();
+        assert!(verify(&card, &holder, Some(2)));
+        assert_eq!(card["conflict"], false);
+    }
+
+    let single = left.get(ISSUE)?.unwrap();
+    for (key, value) in [
+        ("owner", Value::Null),
+        ("owner", json!(first)),
+        ("owner", json!(second)),
+        ("base", json!(0)),
+        ("approval_hash", json!("different")),
+        ("holder", actor("win")),
+        ("replace", json!(false)),
+        ("handoff", json!(false)),
+    ] {
+        let mut invalid = accept(&second);
+        invalid[key] = value;
+        assert_eq!(
+            peglane_core::reduce(ISSUE, Some(single.clone()), &invalid),
+            Some(single.clone())
+        );
+    }
+
+    let packet = right.delta(&left.summary()?)?;
+    sync(&mut left, &mut right)?;
+    let card = left.get(ISSUE)?.unwrap();
+    assert!(verify(&card, &actor("left"), Some(2)));
+    assert!(!verify(&card, &actor("right"), Some(2)));
+    assert!(peglane_core::in_conflict(&card, &actor("left")));
+    assert!(peglane_core::in_conflict(&card, &actor("right")));
+    assert!(!peglane_core::in_conflict(&card, &actor("win")));
+    assert_eq!(card["other_claimants"].as_array().unwrap().len(), 1);
+
+    sender.observe(&second);
+    sender.append(
+        ISSUE,
+        json!({"op":"patch", "base":1, "owner":old, "note":"Late"}),
+    )?;
+    sender.append(ISSUE, json!({"op":"release", "base":1, "owner":old}))?;
+    sync(&mut sender, &mut left)?;
+    left.apply(packet)?;
+    drop(left);
+    assert_eq!(Store::open(&path, "left")?.get(ISSUE)?, Some(card));
+    Ok(())
+}
+
+#[test]
 fn approval_cannot_be_replayed_after_editing_body_destination_or_attachment() -> Result<()> {
     let mut win = node("win")?;
     let mut mac = node("mac")?;
