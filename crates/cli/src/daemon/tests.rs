@@ -65,18 +65,22 @@ fn conflict_notifications_follow_a_conversation_bound_after_sync() -> Result<()>
         let delta = other.delta(&s.store.summary()?)?;
         s.store.apply(delta)?;
         assert!(peglane_core::in_conflict(&s.lookup(id)?, &provisional));
+        assert_eq!(s.store.rebind_candidates(&bound)?.len(), 1);
         s.observe_run(&bound)?;
+        assert!(s.store.rebind_candidates(&bound)?.is_empty());
         let cursor = s.store.summary()?;
         s.observe_run(&bound)?;
         assert_eq!(s.store.summary()?, cursor);
         assert!(peglane_core::verify(&s.lookup(id)?, &winner, Some(1)));
     }
-    let hook = json!({"event":"UserPromptSubmit"});
-    assert_eq!(app.snapshot("hook", &hook, &bound)?["conflict"], true);
-    assert_eq!(
-        app.snapshot("hook", &hook, &provisional)?["conflict"],
-        false
-    );
+    for event in ["SessionStart", "UserPromptSubmit"] {
+        let hook = json!({"event":event});
+        assert_eq!(app.snapshot("hook", &hook, &bound)?["conflict"], true);
+        assert_eq!(
+            app.snapshot("hook", &hook, &provisional)?["conflict"],
+            false
+        );
+    }
     let inbox = app.snapshot("inbox", &json!({}), &bound)?;
     assert_eq!(inbox["cards"][0]["id"], id);
     assert_eq!(inbox["cards"][0]["mine"], false);
@@ -406,6 +410,88 @@ fn ending_a_previous_run_does_not_interrupt_a_resumed_conversation() -> Result<(
     let sessions = app.shared.lock().sessions.list();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0]["run_id"], card["holder"]["run_id"]);
+    Ok(())
+}
+
+#[test]
+fn first_hook_rebinds_the_local_holder_by_run() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let params = json!({"card":"org/repo#2","github_state":{"assignee":"none","state":"open"}});
+    let mut holder = actor("run");
+    assert_eq!(app.claim(&params, &holder, false)?["result"], "granted");
+    holder["session"] = json!("chat");
+    let mut s = app.shared.lock();
+    assert!(s.store.rebind_candidates(&actor("other"))?.is_empty());
+    s.observe_run(&holder)?;
+    assert!(peglane_core::verify(&s.card(&params)?, &holder, Some(1)));
+    Ok(())
+}
+
+#[test]
+fn idle_session_skips_unrelated_cards() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    app.shared.lock().store.append_many((1..=1000).map(|n| {
+        (
+            format!("gh:org/repo#{n}"),
+            json!({
+                "op":"github","fields":sync::github_fields("org/repo", n, &authored(n))
+            }),
+        )
+    }))?;
+    let client = json!({"clientInfo":{"name":"codex"}, "thread_id":"idle"});
+    let status = app.dispatch(std::process::id(), "whoami", client)?;
+    assert_eq!(status["session"]["state"], "active");
+    assert!(
+        app.shared
+            .lock()
+            .store
+            .rebind_candidates(&status["session"])?
+            .is_empty()
+    );
+    assert_eq!(session_hook(&app, "Stop", "idle")?["requests"], json!([]));
+    assert_eq!(app.shared.lock().sessions.list()[0]["state"], "waiting");
+    assert_eq!(
+        session_hook(&app, "SessionEnd", "idle")?["requests"],
+        json!([])
+    );
+    assert!(app.shared.lock().sessions.list().is_empty());
+    Ok(())
+}
+
+#[test]
+fn quiet_hooks_keep_state_and_clear_only_the_ended_runs_history() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let request = app.create(&json!({"title":"Test"}), &actor("sender"), true)?;
+    let start = session_hook(&app, "SessionStart", "chat")?;
+    assert_eq!(start["requests"], json!([request["card"]]));
+    let run = app.shared.lock().sessions.list()[0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    {
+        let mut s = app.shared.lock();
+        for id in [run.as_str(), "other"] {
+            s.last_reply.insert((id.into(), "R1".into()), json!("seen"));
+        }
+        s.announced.insert("other".into(), HashSet::new());
+    }
+    assert_eq!(session_hook(&app, "Stop", "chat")?["requests"], json!([]));
+    assert_eq!(
+        session_hook(&app, "UserPromptSubmit", "chat")?["requests"],
+        json!([])
+    );
+    assert_eq!(app.shared.lock().last_reply.len(), 2);
+    let second = app.create(&json!({"title":"Second"}), &actor("sender"), true)?;
+    assert_eq!(
+        session_hook(&app, "UserPromptSubmit", "chat")?["requests"],
+        json!([second["card"]])
+    );
+    session_hook(&app, "SessionEnd", "chat")?;
+    let s = app.shared.lock();
+    assert!(!s.announced.contains_key(&run));
+    assert!(s.announced.contains_key("other"));
+    assert_eq!(s.last_reply.len(), 1);
+    assert!(s.last_reply.contains_key(&("other".into(), "R1".into())));
     Ok(())
 }
 

@@ -124,7 +124,7 @@ impl State {
             }
             return Ok(());
         }
-        for c in self.store.cards()? {
+        for c in self.store.rebind_candidates(h)? {
             if h["node_id"] == self.settings["node_id"] && peglane_core::can_rebind_creator(&c, h) {
                 self.store.append(
                     c["id"].as_str().context("Missing card ID")?,
@@ -239,6 +239,19 @@ impl App {
                 json!({"ok":true,"session":actor,"peers":peers,"port":net.port(),"warnings":warnings,"paused":s.paused}),
             );
         }
+        if method == "hook"
+            && !matches!(
+                p["event"].as_str(),
+                Some("SessionStart" | "UserPromptSubmit")
+            )
+        {
+            let run = actor["run_id"].as_str().context("Missing run")?;
+            if p["event"] == "SessionEnd" {
+                s.announced.remove(run);
+                s.last_reply.retain(|(r, _), _| r != run);
+            }
+            return Ok(json!({"ok":true,"requests":[]}));
+        }
         let desktop = method == "snapshot";
         let mut cards = vec![];
         let stored = s.store.cards()?;
@@ -318,16 +331,6 @@ impl App {
         }
         if method == "hook" {
             let run = actor["run_id"].as_str().context("Missing run")?;
-            if p["event"] == "SessionEnd" {
-                s.announced.remove(run);
-                s.last_reply.retain(|(r, _), _| r != run);
-            }
-            if !matches!(
-                p["event"].as_str(),
-                Some("SessionStart" | "UserPromptSubmit")
-            ) {
-                return Ok(json!({"ok":true,"requests":[]}));
-            }
             let seen = s.announced.entry(run.into()).or_default();
             if p["event"] == "SessionStart" {
                 seen.clear();
