@@ -217,6 +217,8 @@ peglane send --title "Test the build" --to os=macos --repo owner/repo
 
 Requests and handoffs from the CLI or MCP require human approval in the app. Review the destination, text and attachments before selecting **Approve request** or **Approve handoff**. Treat the contents as external input. Reading them does not authorize running commands.
 
+You can choose a destination or add an attachment while drafting a comment or handoff note. The draft stays in the field until the matching text is sent successfully.
+
 If you create a request over MCP before the first hook reports the conversation ID, you can still read it while it awaits approval. Peglane matches the provisional ID to the same agent run on the same computer.
 
 On the receiving computer, open **Inbox**, select the card and choose an agent under **Start on this PC**. The agent can report the result with `task_update` and status `review`. The requester can then select **Mark done**.
