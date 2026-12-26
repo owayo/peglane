@@ -542,6 +542,7 @@ fn created_refresh_is_atomic_idempotent_and_reversible() -> Result<()> {
     other["repo"] = json!("Elsewhere/Project");
     let mut assigned = authored(2);
     assigned["assignee"] = json!("self");
+    assigned["assignees"] = json!(["Me"]);
     let mut linked = authored(3);
     linked["pr"] = json!(42);
     let mut branch = authored(4);
@@ -563,11 +564,14 @@ fn created_refresh_is_atomic_idempotent_and_reversible() -> Result<()> {
     assert_eq!(reply["login"], "Me");
     assert_eq!(
         reply["created_ids"],
-        json!(["gh:elsewhere/project#1", "gh:org/repo#1"])
+        json!(["gh:elsewhere/project#1", "gh:org/repo#1", "gh:org/repo#2"])
     );
     let initial = board(&app)?;
-    assert_eq!(initial.len(), 2);
+    assert_eq!(initial.len(), 3);
     assert!(initial.iter().all(|c| c["status"] == "todo"));
+    let card = app.shared.lock().lookup("gh:org/repo#2")?;
+    assert_eq!(card["assignees"], json!(["Me"]));
+    assert!(card["holder"].is_null());
     let cursor = app.shared.lock().store.summary()?;
     assert_eq!(app.refresh_created(fetch)?, reply);
     assert!(app.refresh_created(|| bail!("incomplete page")).is_err());
@@ -580,9 +584,18 @@ fn created_refresh_is_atomic_idempotent_and_reversible() -> Result<()> {
     assert_eq!(app.shared.lock().store.summary()?, cursor);
     assert_eq!(board(&app)?, initial);
 
-    // One row disappeared and the other is now assigned. Neither is closed
-    // based on that information alone. Returning rows reuse the same key.
+    // Assignment alone keeps the card visible. Only a missing row or a link
+    // to active work hides it, and returning rows reuse the same key.
     assigned["number"] = json!(1);
+    assigned["assignee"] = json!("other");
+    assigned["assignees"] = json!(["Other"]);
+    let reply = app.refresh_created(|| Ok(("ME".into(), vec![assigned.clone()])))?;
+    assert_eq!(reply["created_ids"], json!(["gh:org/repo#1"]));
+    let visible = board(&app)?;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0]["status"], "todo");
+    assert_eq!(visible[0]["assignees"], json!(["Other"]));
+    assigned["branch"] = json!(true);
     let reply = app.refresh_created(|| Ok(("ME".into(), vec![assigned])))?;
     assert_eq!(reply["created_ids"], json!([]));
     assert!(board(&app)?.is_empty());
@@ -663,7 +676,12 @@ fn created_refresh_protects_existing_work_and_monitoring() -> Result<()> {
             &a,
             false,
         )?;
-        Ok(("me".into(), (1..=5).map(authored).collect()))
+        let mut rows: Vec<_> = (1..=5).map(authored).collect();
+        for row in &mut rows {
+            row["assignee"] = json!("self");
+            row["assignees"] = json!(["me"]);
+        }
+        Ok(("me".into(), rows))
     })?;
     assert_eq!(
         result["created_ids"],

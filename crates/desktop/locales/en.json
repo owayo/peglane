@@ -48,7 +48,7 @@
   "github_disconnected": "GitHub disconnected on this PC",
   "github_disconnect": "Disconnect",
   "github_failed": "Could not change the GitHub connection. %{reason}",
-  "refresh_hint": "Fetch unstarted issues created by your connected GitHub account, including repositories you do not watch.",
+  "refresh_hint": "Fetch unstarted issues you created, including assigned issues and those in repositories you do not watch.",
   "refresh_result": "Issues created by @%{login} in To do · %{n}",
   "refresh_empty": "No unstarted issues created by @%{login}.",
   "refresh_hidden": "Hidden by filters · %{n}",

@@ -389,9 +389,9 @@ pub fn is_complete(kind: &str, state: &str) -> bool {
 }
 
 pub fn unstarted(row: &Value) -> bool {
+    // Assignment is metadata. The daemon checks the current Peglane claim after the fetch.
     row["kind"] == "issue"
         && row["state"] == "open"
-        && row["assignee"] == "none"
         && row["branch"] == false
         && row.get("pr").is_some_and(Value::is_null)
 }
@@ -595,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn created_keeps_busy_rows_but_excludes_them_from_unstarted() {
+    fn created_accepts_assignees_but_skips_linked_branches_and_open_prs() {
         let mut nodes: Vec<_> = (1..=5).map(|n| authored("Org/Repo", n, "Me")).collect();
         nodes[0]["assignees"]["nodes"] = json!([{"login":"Me"}]);
         nodes[1]["assignees"]["nodes"] = json!([{"login":"other"}]);
@@ -610,7 +610,7 @@ mod tests {
         assert_eq!(rows[3]["pr_repo"], "org/fork");
         assert_eq!(
             rows.iter().map(unstarted).collect::<Vec<_>>(),
-            [false, false, false, false, true]
+            [true, true, false, false, true]
         );
         let mut closed = rows[4].clone();
         closed["state"] = json!("closed");

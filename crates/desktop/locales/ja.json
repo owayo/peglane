@@ -48,7 +48,7 @@
   "github_disconnected": "この PC の GitHub 連携を解除しました",
   "github_disconnect": "連携を解除",
   "github_failed": "GitHub との連携を変更できませんでした。%{reason}",
-  "refresh_hint": "連携中の GitHub アカウントで作成した未着手の Issue を取得します。リポジトリの登録は不要です。",
+  "refresh_hint": "自分が作成した未着手の Issue を、GitHub の担当者の有無にかかわらず取得します。リポジトリの登録は不要です。",
   "refresh_result": "@%{login} が作成した未着手の Issue を %{n} 件取得しました。",
   "refresh_empty": "@%{login} が作成した未着手の Issue はありません。",
   "refresh_hidden": "うち %{n} 件は絞り込みで非表示です。",
