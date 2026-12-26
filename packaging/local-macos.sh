@@ -29,8 +29,9 @@ check_local_app() {
 if [[ -e $app || -L $app ]]; then
     check_local_app "$app"
     if [[ $action == run ]]; then exec open "$app"; fi
-    if ps -U "$UID" -ww -o comm= | awk -v exe="$cli-desktop" '$0 == exe { found=1 } END { exit !found }'; then
-        fail "Quit Peglane from the menu bar before updating or removing it."
+    if [[ $action == uninstall ]] &&
+        ps -U "$UID" -ww -o comm= | awk -v exe="$cli-desktop" '$0 == exe { found=1 } END { exit !found }'; then
+        fail "Quit Peglane from the menu bar before removing it."
     fi
 elif [[ $action == uninstall ]]; then
     exit 0
@@ -90,9 +91,14 @@ rollback() {
 }
 
 linked=false
+stop_helper=${3:?Missing process helper}
+[[ -x $stop_helper ]] || fail "Missing process helper."
 if $loaded; then launchctl bootout "$domain/$label"; fi
 trap rollback EXIT
-if [[ -d $app ]]; then mv "$app" "$stage/previous.app"; fi
+if [[ -d $app ]]; then
+    "$stop_helper" "$app/Contents/MacOS"
+    mv "$app" "$stage/previous.app"
+fi
 mv "$stage/Peglane.app" "$directory/"
 if [[ ! -L $link ]]; then
     ln -s "$cli" "$link"

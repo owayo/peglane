@@ -25,6 +25,7 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "Peglane contributors"
 
+!define MUI_WELCOMEPAGE_TEXT "$(UpgradeNotice)"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\peglane-desktop.exe"
@@ -34,8 +35,10 @@ VIAddVersionKey "LegalCopyright" "Peglane contributors"
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "Japanese"
 
-LangString Failed ${LANG_ENGLISH} "Close Peglane and its MCP sessions, then retry. Check the details for task or PATH errors."
-LangString Failed ${LANG_JAPANESE} "Peglane と MCP セッションを終了してから再試行してください。タスクと PATH のエラーは詳細画面で確認できます。"
+LangString UpgradeNotice ${LANG_ENGLISH} "Save your work before continuing. Setup will close this installation of Peglane, including the tray, daemon, CLI and MCP sessions. Reconnect MCP after the update."
+LangString UpgradeNotice ${LANG_JAPANESE} "先に編集中の内容を保存してください。更新先の Peglane 本体、トレイ、デーモン、CLI、MCP セッションを自動終了します。更新後に MCP を再接続してください。"
+LangString Failed ${LANG_ENGLISH} "Could not update Peglane. Check the details for running processes, task or PATH errors. Close Peglane and its MCP sessions before uninstalling."
+LangString Failed ${LANG_JAPANESE} "Peglane の変更に失敗しました。実行中のプロセス、タスク、PATH のエラーを詳細画面で確認してください。削除前には Peglane と MCP セッションを終了してください。"
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -55,6 +58,7 @@ FunctionEnd
 
 !macro UserIntegration action
   InitPluginsDir
+  File /oname=$PLUGINSDIR\processes.ps1 "processes.ps1"
   File /oname=$PLUGINSDIR\session.ps1 "session.ps1"
   nsExec::ExecToLog '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\session.ps1" "${action}" "$INSTDIR"'
   Pop $0

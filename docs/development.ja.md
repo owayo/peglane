@@ -35,7 +35,9 @@ PowerShell では `$env:PEGLANE_HOME = Join-Path $HOME ".peglane-demo"`、macOS 
 
 `mise exec -- make test-install` で `target/dist/` にインストーラーとアーカイブを作り、中身を検査します。macOS では一時ホームと模擬の LaunchAgent を使い、ローカルへの導入、更新、失敗時の復旧、削除も試します。PATH やログイン時の設定は変わりません。
 
-インストール、更新、削除の前に Peglane と MCP セッションを終了してください。macOS ではリポジトリ直下で次を実行します。
+更新前に編集中の内容を保存してください。EXE、PKG、`make install` は更新先で現在のユーザーが起動した Peglane 本体、デーモン、CLI（MCP サーバーを含む）を自動終了します。更新後に MCP を再接続してください。削除前には手動で Peglane と MCP セッションを終了します。
+
+macOS ではリポジトリ直下で次を実行します。
 
 ```bash
 make install
@@ -51,7 +53,7 @@ Windows では `mise exec -- make install` を実行します。インストー�
 
 ## CI とリリース
 
-[CI](../.github/workflows/ci.yml) は Windows x64 と Apple Silicon Mac でコードを検査し、配布物を作ります。GitHub のランナーでは初回インストール、停止したデーモンの CLI からの再起動、上書き、削除を確認します。
+[CI](../.github/workflows/ci.yml) は Windows x64 と Apple Silicon Mac でコードを検査し、配布物を作ります。GitHub のランナーでは初回インストール、停止したデーモンの CLI からの再起動、MCP 接続中の上書き、削除を確認します。更新中も別のフォルダのポータブル版が動き続けることを確認します。
 
 既定ブランチから [Release](../.github/workflows/release.yml) を手動で実行します。**既定では公開します。** 試すときは `dry_run` を選択してください。コミットやタグを push せず、リリースも公開せずに配布物を検査できます。
 

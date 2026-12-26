@@ -241,7 +241,9 @@ jobs:
           overwrite_files: false
           files: release/*
           body: |
-            Run the Windows x64 setup EXE or the Apple Silicon PKG to install the desktop app and CLI and start the daemon at login. Quit Peglane and any active MCP clients before upgrading.
+            Run the Windows x64 setup EXE or the Apple Silicon PKG to install the desktop app and CLI and start the daemon at login.
+
+            Save edits before upgrading. Setup and `make install` automatically close your running copy at the destination, including the tray, daemon, CLI and MCP servers. Reconnect MCP after the update.
 
             The installers are unsigned. The macOS app is ad-hoc signed and has not been notarized.
 

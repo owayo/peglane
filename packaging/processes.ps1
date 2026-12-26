@@ -1,0 +1,48 @@
+# Only the two executables in the validated per-user installation can block
+# replacement. Never terminate their parents, children or other copies by name.
+function Get-PeglaneProcesses([string]$Directory, [switch]$DaemonOnly) {
+    $cli = Join-Path $Directory 'peglane.exe'
+    $desktop = Join-Path $Directory 'peglane-desktop.exe'
+    $filter = "Name='peglane.exe' OR Name='peglane-desktop.exe'"
+    foreach ($item in (Get-CimInstance Win32_Process -Filter $filter)) {
+        if ($item.ExecutablePath -notin @($desktop, $cli)) { continue }
+        if ($DaemonOnly -and ($item.ExecutablePath -ne $cli -or $item.CommandLine -ne ('"' + $cli + '" daemon'))) {
+            throw 'Close Peglane and its MCP sessions before uninstalling'
+        }
+        $item
+    }
+}
+
+function Stop-PeglaneProcesses([string]$Directory, [switch]$DaemonOnly) {
+    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $running = @(Get-PeglaneProcesses $Directory -DaemonOnly:$DaemonOnly)
+        if (!$running.Count) { return }
+        foreach ($item in $running) {
+            $process = Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue
+            if (!$process) { continue }
+            try {
+                # Hold a handle across the identity checks and termination. A
+                # PID captured before the scheduled task stopped may be stale.
+                $null = $process.Handle
+                if ($process.Path -ne $item.ExecutablePath -or
+                    [Math]::Abs(($process.StartTime - $item.CreationDate).TotalMilliseconds) -ge 1) { continue }
+                $identity = Invoke-CimMethod -InputObject $item -MethodName GetOwnerSid
+                if ($identity.ReturnValue -ne 0 -or $identity.Sid -ne $owner) {
+                    throw "Cannot verify the owner of Peglane process $($process.Id)"
+                }
+                $process.Kill()
+            } catch {
+                if (!$process.HasExited) { throw }
+            } finally {
+                $process.Dispose()
+            }
+        }
+        # Include MCP clients restarted by their host during shutdown.
+        Start-Sleep -Milliseconds 100
+    } while ($timer.Elapsed.TotalSeconds -lt 8)
+    if (Get-PeglaneProcesses $Directory -DaemonOnly:$DaemonOnly) {
+        throw 'The installed Peglane executables are still in use'
+    }
+}

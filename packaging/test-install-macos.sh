@@ -36,7 +36,7 @@ export PATH="$root/bin:$HOME/.local/bin:$PATH"
 expect_failure() {
     local message=$1
     shift
-    if bash packaging/local-macos.sh "$@" 2>"$root/error" ||
+    if bash packaging/local-macos.sh "$@" "$root/check/Scripts/stop-peglane" 2>"$root/error" ||
         [[ $(cat "$root/error") != *"$message"* ]]; then
         cat "$root/error" >&2
         echo "Expected $1 to fail with '$message'." >&2
@@ -59,7 +59,7 @@ touch "$HOME/fail"
 expect_failure "Restoring" install "$root/local.app"
 [[ -f $HOME/loaded && -x $link && $(stat -f %i "$cli") == "$old" ]]
 cmp "$agent" "$root/saved.plist"
-bash packaging/local-macos.sh install "$root/local.app"
+bash packaging/test-running-upgrade.sh "$link" "${local_make[@]}" install
 [[ -f $HOME/loaded && $(stat -f %i "$cli") != "$old" ]]
 codesign --verify --deep --strict "$app"
 touch "$INSTALL_DIR/keep"

@@ -80,6 +80,8 @@ PC 同士は LAN または VPN で直接同期します。依頼や引き継ぎ�
 
 Windows ではセットアップ用の EXE を実行し、スタートメニューから Peglane を開きます。macOS では PKG を実行し、「アプリケーション」から開きます。タイトルバーに `Peglane v0.1.0` のように、起動中のバージョンが表示されます。
 
+**更新前に編集中の内容を保存してください。** EXE、PKG、`make install` は、更新先で起動中の自分の Peglane（本体、トレイ、デーモン、CLI、MCP セッション）を自動終了します。未保存の入力は失われることがあります。Claude Code、Codex や別のフォルダにある Peglane は動いたままです。更新後に MCP を再接続してください。
+
 各 PC でインストーラーを実行すると、PATH に `peglane` が加わり、ログイン時にデーモンが起動するようになります。Windows では現在のユーザーのタスク、macOS では LaunchAgent に登録します。新しい端末を開き、`peglane status --json` で確認してください。
 
 両 OS のインストーラーは未署名です。macOS アプリにはアドホック署名を施していますが、Apple の公証は受けていません。アーカイブ版では PATH と自動起動を設定しません。2 つの実行ファイルを同じフォルダに置き、アプリを開く前に展開先でデーモンを起動してください。Windows（ZIP）では PowerShell で `.\peglane.exe daemon`、macOS（tar.gz）ではターミナルで `./Peglane.app/Contents/MacOS/peglane daemon` を実行します。

@@ -59,35 +59,12 @@ if ($Action -eq 'register') {
     return
 }
 
-# Do not kill the GUI or interrupt active MCP clients during an upgrade.
-$daemons = @()
-Get-CimInstance Win32_Process -Filter "Name='peglane.exe' OR Name='peglane-desktop.exe'" | ForEach-Object {
-    if ($_.ExecutablePath -eq "$Root\peglane-desktop.exe" -or
-        ($_.ExecutablePath -eq "$Root\peglane.exe" -and $_.CommandLine -notmatch ' daemon$')) {
-        throw 'Close the Peglane desktop and MCP clients first'
-    }
-    if ($_.ExecutablePath -eq "$Root\peglane.exe" -and $_.CommandLine -eq ('"' + $Root + '\peglane.exe" daemon')) {
-        $daemons += $_
-    }
-}
-if ($task) {
-    Stop-ScheduledTask -InputObject $task
-    # Task Scheduler can stop the hidden PowerShell launcher while leaving
-    # its child alive. Only stop the same installed daemon seen above.
-    foreach ($daemon in $daemons) {
-        $process = Get-Process -Id $daemon.ProcessId -ErrorAction SilentlyContinue
-        if ($process -and $process.Path -eq $daemon.ExecutablePath -and
-            [Math]::Abs(($process.StartTime - $daemon.CreationDate).TotalMilliseconds) -lt 1) {
-            Stop-Process -InputObject $process -ErrorAction SilentlyContinue
-        }
-    }
-}
-for ($i = 0; $i -lt 50; $i++) {
-    $busy = Get-Process -Name peglane -ErrorAction SilentlyContinue | Where-Object Path -eq "$Root\peglane.exe"
-    if (-not $busy) { break }
-    Start-Sleep -Milliseconds 100
-}
-if ($busy) { throw 'A Peglane process is still running' }
+. "$PSScriptRoot\processes.ps1"
+$removing = $Action -eq 'unregister'
+if ($removing) { Get-PeglaneProcesses $Root -DaemonOnly | Out-Null }
+if ($task) { Stop-ScheduledTask -InputObject $task }
+# The launcher can exit before its daemon. Wait for both binaries to be free.
+Stop-PeglaneProcesses $Root -DaemonOnly:$removing
 if ($Action -eq 'unregister') {
     if ($task) { Unregister-ScheduledTask -InputObject $task -Confirm:$false }
     Update-UserPath

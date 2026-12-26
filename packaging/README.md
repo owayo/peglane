@@ -10,7 +10,9 @@ mise exec -- make ci
 mise exec -- make test-install
 ```
 
-`make test-install` は `target/dist` にインストーラーとアーカイブを作り、中身を検査します。ログイン設定とユーザーの PATH は変更しません。インストールする場合は、起動中の Peglane と MCP セッションを終了してから `mise exec -- make install` を実行します。インストール直後に画面も開くには `make run` が使えます。
+`make test-install` は `target/dist` にインストーラーとアーカイブを作り、中身を検査します。ログイン設定とユーザーの PATH は変更しません。インストールには `mise exec -- make install`、インストール直後に画面も開くには `make run` が使えます。
+
+**更新前に編集中の内容を保存してください。** Windows の EXE、macOS の PKG、両 OS の `make install` は、更新先で現在のユーザーが起動した本体、トレイ、デーモン、CLI、MCP サーバーを終了します。Claude Code、Codex、別のフォルダの Peglane は対象外です。更新後に MCP を再接続してください。削除時には手動で Peglane と MCP セッションを終了してください。
 
 ## Windows x64
 

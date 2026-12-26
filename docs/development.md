@@ -35,7 +35,9 @@ Use the two executables from the same build directory. Check [how the daemon ide
 
 Run `mise exec -- make test-install` to build and inspect the installer and archive in `target/dist/`. On macOS this also tests local installation, upgrade, rollback and removal in a temporary home with a simulated LaunchAgent. These checks leave PATH and login settings unchanged.
 
-Quit Peglane and close its MCP sessions before installing, upgrading or removing it. On macOS, run this at the repository root.
+Save edits before upgrading. The EXE, PKG and `make install` stop the current user's desktop app, daemon and CLI processes at the destination, including MCP servers. Reconnect MCP after the upgrade. Before uninstalling, quit the app and close MCP sessions yourself.
+
+On macOS, run this at the repository root.
 
 ```bash
 make install
@@ -51,7 +53,7 @@ Both installers are unsigned. The macOS app has an ad hoc signature and has not 
 
 ## CI and releases
 
-[CI](../.github/workflows/ci.yml) checks the workspace and builds packages on Windows x64 and Apple Silicon macOS. The hosted runners test installation, restarting the stopped daemon from the CLI, upgrading and uninstalling.
+[CI](../.github/workflows/ci.yml) checks the workspace and builds packages on Windows x64 and Apple Silicon macOS. The hosted runners test installation, restarting the stopped daemon from the CLI, upgrading during an MCP session and uninstalling. A separate portable copy must survive the upgrade.
 
 Start [Release](../.github/workflows/release.yml) manually from the default branch. **The default run publishes.** Select `dry_run` to check artifacts without pushing a commit or tag or publishing a release.
 

@@ -80,6 +80,8 @@ Download the file for your system from **Assets** on the [latest GitHub release]
 
 On Windows, run the setup EXE and open Peglane from the Start menu. On macOS, run the PKG and open Peglane from Applications. The title bar shows the version you're running, for example `Peglane v0.1.0`.
 
+**Save your work before updating.** The EXE, PKG and `make install` close your running copy of Peglane at the destination, including the tray, daemon, CLI and MCP sessions. Unsaved edits can be lost. Claude Code, Codex and copies in other folders stay open. Reconnect MCP after the update.
+
 Each installer adds `peglane` to PATH and starts the daemon at login. Windows registers a scheduled task for the current user. macOS registers a LaunchAgent. Open a new terminal and run `peglane status --json`.
 
 Both installers are unsigned. The macOS app is ad hoc signed and has not been notarized. The archives skip PATH and login setup. Keep the two executables together. Before opening the desktop app, start the daemon from the extracted folder with `.\peglane.exe daemon` in Windows PowerShell (ZIP) or `./Peglane.app/Contents/MacOS/peglane daemon` in macOS Terminal (tar.gz).

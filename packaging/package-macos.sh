@@ -52,8 +52,10 @@ case "$1" in
         codesign --force --sign - "$app/Contents/MacOS/peglane"
         codesign --force --sign - "$app"
         verify_app "$app"
+        xcrun clang -Wall -Wextra -Werror -Os packaging/macos/stop-peglane.c -o "$stage/scripts/stop-peglane"
+        codesign --force --sign - "$stage/scripts/stop-peglane"
         if [[ $1 == install ]]; then
-            bash packaging/local-macos.sh install "$app"
+            bash packaging/local-macos.sh install "$app" "$stage/scripts/stop-peglane"
             exit
         fi
         mkdir -p "$dist"
@@ -77,6 +79,8 @@ case "$1" in
             test -x "$stage/check/Scripts/$name"
             cmp "packaging/macos/$name" "$stage/check/Scripts/$name"
         done
+        test -x "$stage/check/Scripts/stop-peglane"
+        codesign --verify --strict "$stage/check/Scripts/stop-peglane"
         bash packaging/test-install-macos.sh "$stage"
         ;;
     uninstall|run) bash packaging/local-macos.sh "$1" ;;
@@ -87,7 +91,11 @@ case "$1" in
         [[ ! -e "$agent" ]]
         for pass in 1 2; do
             echo "Testing installation $pass"
-            sudo installer -pkg "$pkg" -target /
+            if [[ $pass == 2 ]]; then
+                bash packaging/test-running-upgrade.sh /usr/local/bin/peglane sudo installer -pkg "$pkg" -target /
+            else
+                sudo installer -pkg "$pkg" -target /
+            fi
             verify_app "$installed"
             test -f "$agent"
             /usr/local/bin/peglane status --json

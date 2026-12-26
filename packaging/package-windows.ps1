@@ -56,6 +56,41 @@ function Test-Payload([string]$Directory) {
     }
 }
 
+function Test-RunningUpgrade([string]$Directory, [scriptblock]$Upgrade) {
+    # Only used in the temporary test tree or on a clean hosted worker.
+    # The console binary holds the desktop file open without requiring a GPU.
+    $cli = "$Directory\peglane.exe"
+    $desktop = "$Directory\peglane-desktop.exe"
+    Copy-Item -LiteralPath $cli -Destination $desktop -Force
+    $clients = @()
+    try {
+        foreach ($path in @($cli, $desktop, "$bin\peglane.exe")) {
+            $start = New-Object System.Diagnostics.ProcessStartInfo
+            $start.FileName = $path
+            $start.Arguments = 'mcp'
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardInput = $true
+            $start.EnvironmentVariables['PEGLANE_HOME'] = "$Directory\test-home"
+            $clients += [Diagnostics.Process]::Start($start)
+        }
+        Start-Sleep -Milliseconds 300
+        if ($clients | Where-Object HasExited) { throw 'Test client exited before upgrade' }
+        & $Upgrade
+        if (!$clients[0].WaitForExit(2000) -or !$clients[1].WaitForExit(2000)) {
+            throw 'Upgrade did not close both installed executables'
+        }
+        if ($clients[2].HasExited) { throw 'Upgrade stopped a different copy' }
+        Write-Output 'Verified upgrade with both files in use and a separate copy running.'
+    } finally {
+        foreach ($client in $clients) {
+            $client.StandardInput.Close()
+            if (!$client.WaitForExit(2000)) { $client.Kill() }
+            $client.Dispose()
+        }
+    }
+}
+
 switch ($Action) {
     'bundle' {
         $compiler = (Get-Command makensis.exe -CommandType Application | Select-Object -First 1).Source
@@ -86,6 +121,14 @@ switch ($Action) {
             [IO.Compression.ZipFile]::ExtractToDirectory($archive, $temp)
             Test-Payload $temp
             if ((Get-Item -LiteralPath $installer).VersionInfo.ProductVersion -ne $version) { throw 'Wrong installer version' }
+            . "$PSScriptRoot\processes.ps1"
+            Test-RunningUpgrade $temp {
+                $blocked = $false
+                try { Get-PeglaneProcesses $temp -DaemonOnly | Out-Null }
+                catch { if ($_.Exception.Message -notlike 'Close Peglane*') { throw }; $blocked = $true }
+                if (!$blocked) { throw 'Uninstall should refuse active clients' }
+                Stop-PeglaneProcesses $temp
+            }
         } finally {
             if ((Split-Path -Parent $temp) -eq $dist -and (Test-Path -LiteralPath $temp)) {
                 Remove-Item -LiteralPath $temp -Recurse -Force
@@ -104,7 +147,11 @@ switch ($Action) {
             (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) { throw 'Expected a clean hosted runner' }
         $oldPath = [Environment]::GetEnvironmentVariable('Path','User')
         foreach ($pass in 1..2) {
-            Invoke-PeglaneInstaller $installer '/S'
+            if ($pass -eq 2) {
+                Test-RunningUpgrade $root { Invoke-PeglaneInstaller $installer '/S' }
+            } else {
+                Invoke-PeglaneInstaller $installer '/S'
+            }
             Test-Payload $root
             $path = [Environment]::GetEnvironmentVariable('Path','User')
             if (@($path.Split(';') | Where-Object { $_ -eq $root }).Count -ne 1) { throw 'Wrong user PATH' }
