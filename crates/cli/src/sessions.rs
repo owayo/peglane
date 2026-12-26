@@ -136,6 +136,7 @@ impl Caller {
 #[derive(Default)]
 pub struct Sessions {
     live: BTreeMap<String, Value>,
+    pending_worktrees: BTreeMap<String, Uuid>,
     checked: Option<Instant>,
 }
 
@@ -149,11 +150,33 @@ fn new_holder(settings: &Value, provider: &str) -> Value {
     })
 }
 
-fn update_worktree(holder: &mut Value, cwd: &Path) {
+#[derive(Default)]
+pub struct Worktree {
+    pub repo: Option<String>,
+    pub branch: String,
+}
+
+impl Worktree {
+    pub fn read(cwd: &Path) -> Self {
+        Self {
+            repo: launch::origin(cwd),
+            branch: launch::git(cwd, &["symbolic-ref", "--short", "-q", "HEAD"])
+                .unwrap_or_default(),
+        }
+    }
+
+    fn apply(self, holder: &mut Value) {
+        holder["repo"] = json!(self.repo);
+        holder["branch"] = Value::String(self.branch);
+    }
+}
+
+pub fn reservation(settings: &Value, provider: &str, cwd: &Path) -> Value {
+    let worktree = Worktree::read(cwd);
+    let mut holder = new_holder(settings, provider);
     holder["cwd"] = json!(cwd);
-    holder["repo"] = json!(launch::origin(cwd));
-    holder["branch"] =
-        json!(launch::git(cwd, &["symbolic-ref", "--short", "-q", "HEAD"]).unwrap_or_default());
+    worktree.apply(&mut holder);
+    holder
 }
 
 fn nonempty(value: &Value) -> Option<&str> {
@@ -161,15 +184,52 @@ fn nonempty(value: &Value) -> Option<&str> {
 }
 
 impl Sessions {
-    pub fn reserve(&mut self, settings: &Value, provider: &str, cwd: &Path) -> Value {
-        let mut holder = new_holder(settings, provider);
-        update_worktree(&mut holder, cwd);
-        self.restore(&holder);
-        holder
+    pub fn resolve(
+        &mut self,
+        peer: u32,
+        settings: &Value,
+        params: &Value,
+        hook: bool,
+    ) -> (Value, Option<Uuid>) {
+        let mut actor = self.bind(Caller::identify(peer, params, hook), settings, params, hook);
+        let request = self.request_worktree(&mut actor, params, hook);
+        (actor, request)
     }
 
-    pub fn resolve(&mut self, peer: u32, settings: &Value, params: &Value, hook: bool) -> Value {
-        self.bind(Caller::identify(peer, params, hook), settings, params, hook)
+    fn request_worktree(&mut self, actor: &mut Value, params: &Value, hook: bool) -> Option<Uuid> {
+        let cwd = nonempty(&params["cwd"])?;
+        let run = actor["run_id"].as_str()?;
+        let live = self.live.get_mut(run)?;
+        if live["cwd"] != cwd {
+            // Do not display the previous folder's branch while Git is running.
+            live["cwd"] = json!(cwd);
+            Worktree::default().apply(live);
+        } else if !hook || params["event"] != "Stop" {
+            return None;
+        }
+        // Two consecutive Stop hooks may inspect different branches in the same cwd.
+        let request = Uuid::new_v4();
+        self.pending_worktrees.insert(run.to_owned(), request);
+        *actor = live.clone();
+        Some(request)
+    }
+
+    pub fn finish_worktree(
+        &mut self,
+        actor: &Value,
+        request: Uuid,
+        worktree: Worktree,
+    ) -> Option<Value> {
+        let run = actor["run_id"].as_str()?;
+        let live = self.live.get_mut(run)?;
+        if live["cwd"] != actor["cwd"] {
+            return None;
+        }
+        if self.pending_worktrees.get(run) == Some(&request) {
+            self.pending_worktrees.remove(run);
+            worktree.apply(live);
+        }
+        (live["session"] == actor["session"]).then(|| live.clone())
     }
 
     fn occupied(&mut self, caller: Caller, id: &str, run: Option<&str>) -> bool {
@@ -193,9 +253,8 @@ impl Sessions {
 
     fn bind(&mut self, caller: Caller, settings: &Value, params: &Value, hook: bool) -> Value {
         let event = if hook { params["event"].as_str() } else { None };
-        let thread = (caller.provider == "codex")
-            .then(|| nonempty(&params["thread_id"]))
-            .flatten();
+        let is_codex = caller.provider == "codex";
+        let thread = is_codex.then(|| nonempty(&params["thread_id"])).flatten();
         let session = if hook {
             nonempty(&params["session_id"]).or(thread)
         } else {
@@ -217,9 +276,9 @@ impl Sessions {
             .or(current)
             .or_else(|| {
                 existing.find(|h| {
-                    // Codex app-server can multiplex several threads in a single
-                    // process. Do not silently switch a different live thread.
-                    thread.is_none() || h["session"] == h["run_id"]
+                    // Codex can host multiple conversations in one process.
+                    // A hook's session_id identifies one even without thread_id.
+                    !is_codex || session.is_none() || h["session"] == h["run_id"]
                 })
             })
             .cloned()
@@ -229,11 +288,6 @@ impl Sessions {
         holder["started"] = json!(caller.started);
         if let Some(id) = session {
             holder["session"] = json!(id);
-        }
-        if let Some(cwd) = nonempty(&params["cwd"])
-            && (holder["cwd"] != cwd || event == Some("Stop"))
-        {
-            update_worktree(&mut holder, Path::new(cwd));
         }
         if hook {
             for field in ["display_name", "subagent"] {
@@ -262,6 +316,7 @@ impl Sessions {
     }
 
     pub fn remove(&mut self, run_id: &str) {
+        self.pending_worktrees.remove(run_id);
         self.live.remove(run_id);
     }
 
@@ -311,7 +366,7 @@ impl Sessions {
             })
             .flatten();
         let mut expired = Vec::new();
-        self.live.retain(|_, holder| {
+        self.live.retain(|run, holder| {
             let keep = if holder["state"] == "starting" {
                 nonempty(&holder["since"])
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -322,6 +377,7 @@ impl Sessions {
                 true
             };
             if !keep {
+                self.pending_worktrees.remove(run);
                 holder["state"] = json!("interrupted");
                 expired.push(holder.clone());
             }
@@ -390,6 +446,58 @@ mod tests {
         let resumed = hook(&mut sessions, "SessionStart");
         assert_ne!(resumed["run_id"], first["run_id"]);
         assert_eq!(resumed["session"], "chat");
+    }
+
+    #[test]
+    fn codex_hooks_keep_sessions_in_one_process_separate_with_or_without_thread_id() {
+        for with_thread_id in [false, true] {
+            let mut sessions = Sessions::default();
+            let provisional = sessions.bind(AGENT, &Value::Null, &Value::Null, false);
+            let hook = |s: &mut Sessions, event: &str, id: &str| {
+                let mut params = json!({"event": event, "session_id": id});
+                if with_thread_id {
+                    params["thread_id"] = json!(id);
+                }
+                s.bind(AGENT, &Value::Null, &params, true)
+            };
+
+            let first = hook(&mut sessions, "SessionStart", "A");
+            assert_eq!(first["run_id"], provisional["run_id"]);
+            assert_eq!(first["session"], "A");
+            let second = hook(&mut sessions, "SessionStart", "B");
+            assert_eq!(second["session"], "B");
+            assert_ne!(first["run_id"], second["run_id"]);
+            assert_eq!(hook(&mut sessions, "SessionStart", "A"), first);
+            assert_eq!(sessions.list().len(), 2);
+
+            let ended = hook(&mut sessions, "SessionEnd", "A");
+            assert_eq!(ended["run_id"], first["run_id"]);
+            assert_eq!(sessions.list(), std::slice::from_ref(&second));
+            hook(&mut sessions, "SessionEnd", "A");
+            assert_eq!(sessions.list(), [second]);
+        }
+    }
+
+    #[test]
+    fn claude_hooks_reuse_the_run_when_the_session_id_changes() {
+        let mut sessions = Sessions::default();
+        let caller = Caller {
+            provider: "claude-code",
+            ..AGENT
+        };
+        let mut start = |id: &str| {
+            sessions.bind(
+                caller,
+                &Value::Null,
+                &json!({"event":"SessionStart","session_id":id}),
+                true,
+            )
+        };
+        let first = start("A");
+        let second = start("B");
+        assert_eq!(first["run_id"], second["run_id"]);
+        assert_eq!(second["session"], "B");
+        assert_eq!(sessions.list(), [second]);
     }
 
     #[test]
@@ -480,7 +588,7 @@ mod tests {
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
-            let result = sessions.resolve(client.id(), &Value::Null, &Value::Null, false);
+            let (result, _) = sessions.resolve(client.id(), &Value::Null, &Value::Null, false);
             assert!(client.wait().unwrap().success());
             result
         };

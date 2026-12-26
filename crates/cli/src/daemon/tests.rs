@@ -146,6 +146,96 @@ fn github_credentials_are_desktop_only_and_optional() -> Result<()> {
     Ok(())
 }
 
+fn while_git_waits(app: &App, hook: Value, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    use std::sync::mpsc;
+    let pid = std::process::id();
+    let (started, waiting) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    thread::scope(|scope| -> Result<()> {
+        let slow = scope.spawn(move || {
+            app.dispatch_with_worktree(pid, "hook", hook, &StatusTrace::default(), move |_| {
+                started.send(()).unwrap();
+                resume
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("board and hooks should finish before Git is released");
+                sessions::Worktree {
+                    repo: Some("sample/old".into()),
+                    branch: "old".into(),
+                }
+            })
+        });
+        waiting.recv_timeout(Duration::from_secs(10))?;
+        check()?;
+        release.send(())?;
+        assert_eq!(slow.join().unwrap()?["ok"], true);
+        Ok(())
+    })
+}
+
+#[test]
+fn delayed_stop_allows_board_reads_and_preserves_the_newer_branch() -> Result<()> {
+    let (app, dir) = sandbox()?;
+    let pid = std::process::id();
+    let stop = json!({"session_id":"chat","event":"Stop","cwd":dir.path()});
+    while_git_waits(&app, stop.clone(), || {
+        let board = app.snapshot("board_list", &json!({}), &actor("other"))?;
+        assert_eq!(board["cards"], json!([]));
+        assert_eq!(app.shared.lock().sessions.list()[0]["state"], "waiting");
+        app.dispatch_with_worktree(pid, "hook", stop.clone(), &StatusTrace::default(), |_| {
+            sessions::Worktree {
+                repo: Some("sample/new".into()),
+                branch: "new".into(),
+            }
+        })?;
+        app.dispatch_with_worktree(
+            pid,
+            "hook",
+            json!({"session_id":"chat","event":"UserPromptSubmit","cwd":dir.path()}),
+            &StatusTrace::default(),
+            |_| panic!("unchanged worktree should be reused"),
+        )?;
+        Ok(())
+    })?;
+    let live = app.shared.lock().sessions.list();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0]["repo"], "sample/new");
+    assert_eq!(live[0]["branch"], "new");
+    assert_eq!(live[0]["state"], "active");
+    Ok(())
+}
+
+#[test]
+fn delayed_worktree_cannot_restore_an_ended_session() -> Result<()> {
+    let (app, dir) = sandbox()?;
+    let start = json!({"session_id":"chat","event":"SessionStart","cwd":dir.path()});
+    while_git_waits(&app, start, || {
+        let end = json!({"session_id":"chat","event":"SessionEnd"});
+        app.dispatch(std::process::id(), "hook", end)?;
+        Ok(())
+    })?;
+    assert!(app.shared.lock().sessions.list().is_empty());
+    Ok(())
+}
+
+#[test]
+fn delayed_worktree_cannot_overwrite_a_failed_lookup_in_a_new_folder() -> Result<()> {
+    let (app, dir) = sandbox()?;
+    let start = json!({"session_id":"chat","event":"SessionStart","cwd":dir.path()});
+    let missing = dir.path().join("missing");
+    while_git_waits(&app, start, || {
+        let stop = json!({"session_id":"chat","event":"Stop","cwd":missing});
+        app.dispatch(std::process::id(), "hook", stop)?;
+        Ok(())
+    })?;
+    let live = app.shared.lock().sessions.list();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0]["cwd"], json!(missing));
+    assert_eq!(live[0]["state"], "waiting");
+    assert_eq!(live[0]["branch"], "");
+    assert!(live[0]["repo"].is_null());
+    Ok(())
+}
+
 fn actor(session: &str) -> Value {
     json!({"node":"Desk","node_id":"one","os":"windows","session":session,"provider":"codex",
         "run_id":session,"cwd":"C:/sample","state":"active","since":now()})
@@ -816,6 +906,83 @@ fn approval_covers_exact_version_and_hook_only_announces_new_ids() -> Result<()>
     assert!(app.task("approve", &approval, &a, true).is_err());
     assert!(app.task("task_get", &card, &b, false).is_err());
     assert_eq!(app.snapshot("inbox", &json!({}), &b)?["cards"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn inbox_delivers_replies_once_even_when_session_prefixes_match() -> Result<()> {
+    for session in ["019a-B", "019b-B"] {
+        let (app, _dir) = sandbox()?;
+        let (creator, mut holder) = (actor("019a-A"), actor(session));
+        let request = app.create(&json!({"title":"test"}), &creator, false)?;
+        let card = app.shared.lock().card(&request)?;
+        let approval = json!({"card":card["id"],"approval_hash":card["approval_hash"]});
+        app.task("approve", &approval, &creator, true)?;
+        assert_eq!(app.claim(&request, &holder, false)?["ok"], true);
+        let reply = json!({"card":card["id"],"status":"review","note":"ready"});
+        app.task("task_update", &reply, &holder, false)?;
+
+        let inbox = |who: &Value| -> Result<Value> {
+            Ok(app.snapshot("inbox", &json!({}), who)?["cards"].take())
+        };
+        let first = inbox(&creator)?;
+        assert_eq!(first.as_array().unwrap().len(), 1, "{session}");
+        assert_eq!(first[0]["id"], card["id"]);
+        let entry = first[0]["thread"].as_array().unwrap().last().unwrap();
+        assert_eq!(entry["note"], "ready");
+        assert_eq!(entry["author"], display(&holder));
+        assert_eq!(
+            entry["author_id"],
+            json!({"node_id":"one","provider":"codex","session":session})
+        );
+        assert_eq!(inbox(&creator)?, json!([]));
+        holder["node"] = json!("Renamed");
+        holder["run_id"] = json!("resumed");
+        assert_eq!(inbox(&holder)?, json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn inbox_reads_legacy_comments_alongside_new_replies() -> Result<()> {
+    let (app, dir) = sandbox()?;
+    let me = actor("first");
+    let request = app.create(&json!({"title":"test"}), &me, true)?;
+    assert_eq!(app.claim(&request, &me, false)?["ok"], true);
+    let id = request["card"].as_str().unwrap();
+    let legacy = |author: &Value| {
+        app.shared.lock().store.append(
+            id,
+            json!({"op":"comment","note":"legacy","at":now(),"author":display(author)}),
+        )
+    };
+    let inbox = || -> Result<Value> { Ok(app.snapshot("inbox", &json!({}), &me)?["cards"].take()) };
+    legacy(&me)?;
+    assert_eq!(inbox()?, json!([]));
+    legacy(&actor("second"))?;
+    assert_eq!(inbox()?[0]["id"], id);
+    assert_eq!(inbox()?, json!([]));
+
+    let comment = json!({"card":id,"note":"new"});
+    for (field, value) in [("node_id", "two"), ("provider", "claude-code")] {
+        let mut other = me.clone();
+        other[field] = json!(value);
+        app.task("comment", &comment, &other, true)?;
+        assert_eq!(inbox()?[0]["id"], id);
+        assert_eq!(inbox()?, json!([]));
+    }
+
+    // Replay the last reply twice before its predecessors arrive.
+    let mut events = app.shared.lock().store.delta(&json!({}))?;
+    let last = events.as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(
+        last["action"]["author_id"],
+        json!({"node_id":"one","provider":"claude-code","session":"first"})
+    );
+    let mut peer = Store::open(&dir.path().join("peer.sqlite"), "peer")?;
+    peer.apply(json!([last, last]))?;
+    peer.apply(events)?;
+    assert_eq!(peer.get(id)?, app.shared.lock().store.get(id)?);
     Ok(())
 }
 

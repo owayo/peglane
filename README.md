@@ -168,6 +168,8 @@ The result shows the account and the number of matches, including cards already 
 
 Open **Agents** to see sessions grouped by computer. Peglane registers the session on MCP connection, even before the first tool call. A session hook or a CLI call from the agent can also register it. The hook supplies the conversation ID so that a resumed conversation can recover its claims. You do not need to add each session by hand.
 
+Each Codex conversation with its own ID appears separately, even when several conversations share a process. Ending one leaves the others connected.
+
 MCP can list tools and answer `ping` while it registers the session. The first tool that needs the daemon waits for registration to finish.
 
 To diagnose a slow `peglane status`, start the daemon with `PEGLANE_TRACE_STATUS=1` in its environment. For `whoami` requests, including MCP registration, the daemon writes a local sequence number, elapsed microseconds and stage names to standard error. Follow the same `seq` from `Received` through `WaitingForState`, `ResolvingSession` and `WritingReply` to `ReplyWritten` or `WriteFailed`. Tracing omits request contents and drops entries if its queue fills. Restart the daemon without the variable to turn it off.
@@ -224,6 +226,8 @@ You can choose a destination or add an attachment while drafting a comment or ha
 If you create a request over MCP before the first hook reports the conversation ID, you can still read it while it awaits approval. Peglane matches the provisional ID to the same agent run on the same computer.
 
 On the receiving computer, open **Inbox**, select the card and choose an agent under **Start on this PC**. The agent can report the result with `task_update` and status `review`. The requester can then select **Mark done**.
+
+The requester’s `inbox` reports new replies once. Conversations with the same four-character prefix have separate identities. For replies saved by older versions, Peglane can only compare the short names.
 
 <p align="center"><img src="docs/images/card-windows.jpg" width="800" alt="A request showing the current session, destination controls, comments and handoff actions"></p>
 

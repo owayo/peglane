@@ -59,6 +59,13 @@ struct App {
     refresh_lock: Mutex<()>,
 }
 
+fn is_reply(entry: &Value) -> bool {
+    matches!(entry["op"].as_str(), Some("patch" | "comment"))
+        && entry["note"]
+            .as_str()
+            .is_some_and(|note| !note.trim().is_empty())
+}
+
 impl State {
     fn lookup(&self, id: &str) -> Result<Value> {
         if let Some(c) = self.store.get(id)? {
@@ -85,6 +92,9 @@ impl State {
         let id = c["id"].as_str().context("Missing card ID")?;
         a["at"] = json!(now());
         a["author"] = json!(display(actor));
+        if is_reply(&a) {
+            a["author_id"] = peglane_core::session_identity(actor);
+        }
         a["base"] = json!(generation(c));
         a["owner"] = c["stamp"].clone();
         self.store.append(id, a)?;
@@ -317,11 +327,14 @@ impl App {
                     c["handoff"]["approved"] == true && addressed(&c["handoff"]["to"], actor);
                 let mut unread = false;
                 if mine || same(actor, &c["creator"]) {
-                    let me = display(actor);
+                    let legacy_name = display(actor);
                     if let Some(entry) = c["thread"].as_array().and_then(|t| {
                         t.iter().rev().find(|v| {
-                            matches!(v["op"].as_str(), Some("patch" | "comment"))
-                                && v["author"] != me
+                            is_reply(v)
+                                && match v.get("author_id") {
+                                    Some(id) => !same(actor, id),
+                                    None => v["author"] != legacy_name,
+                                }
                         })
                     }) {
                         let key = (
@@ -399,6 +412,17 @@ impl App {
         method: &str,
         p: Value,
         trace: &StatusTrace,
+    ) -> Result<Value> {
+        self.dispatch_with_worktree(pid, method, p, trace, sessions::Worktree::read)
+    }
+
+    fn dispatch_with_worktree(
+        &self,
+        pid: u32,
+        method: &str,
+        p: Value,
+        trace: &StatusTrace,
+        read: impl FnOnce(&std::path::Path) -> sessions::Worktree,
     ) -> Result<Value> {
         ensure!(p.is_object(), "Expected named parameters");
         trace.mark(StatusStage::CheckingCaller);
@@ -489,12 +513,26 @@ impl App {
                     return Ok(json!({"ok":true}));
                 }
                 trace.mark(StatusStage::ResolvingSession);
-                let actor = s.sessions.resolve(pid, &settings, &p, method == "hook");
+                let (mut actor, request) = s.sessions.resolve(pid, &settings, &p, method == "hook");
                 trace.mark(StatusStage::SessionResolved);
                 ensure!(
                     actor["session_conflict"] != true,
                     "Session is active in another process"
                 );
+                if let Some(request) = request {
+                    let cwd = actor["cwd"].as_str().context("Missing working directory")?;
+                    drop(s);
+                    let worktree = read(std::path::Path::new(cwd));
+                    s = self.shared.lock();
+                    let Some(current) = s.sessions.finish_worktree(&actor, request, worktree)
+                    else {
+                        if method == "hook" {
+                            return Ok(json!({"ok":true,"requests":[]}));
+                        }
+                        bail!("Session changed while reading the working directory");
+                    };
+                    actor = current;
+                }
                 trace.mark(StatusStage::ObservingRun);
                 s.observe_run(&actor)?;
                 trace.mark(StatusStage::RunObserved);
