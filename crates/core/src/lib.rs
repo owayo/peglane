@@ -286,6 +286,18 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
                 c["previous"] = json!({"holder":c["holder"],"handoff":c["handoff"],"to":c["to"]});
             }
             if a["handoff"] == true {
+                // Only an accepted, approved offer can publish its note. A
+                // cancelled launch puts the offer back, including that note.
+                if let Some(note) = c["handoff"]["note"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let entry = json!({"op":"handoff","note":note,"author":display(&c["holder"]),"at":a["at"]});
+                    if c["previous"].is_object() {
+                        c["previous"]["note_index"] = json!(c["thread"].as_array()?.len());
+                    }
+                    c["thread"].as_array_mut()?.push(entry);
+                }
                 c["to"] = c["handoff"]["to"].clone();
                 c["accepted_handoff"] = json!({
                     "base":base, "owner":c["stamp"], "approval_hash":c["approval_hash"], "to":c["to"]
@@ -308,6 +320,9 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
             let prev = c["previous"].take();
             clear_claim(&mut c);
             if prev.is_object() {
+                if let Some(index) = prev["note_index"].as_u64() {
+                    c["thread"].as_array_mut()?.remove(index as usize);
+                }
                 c["to"] = prev["to"].clone();
                 c["holder"] = prev["holder"].clone();
                 c["handoff"] = prev["handoff"].clone();

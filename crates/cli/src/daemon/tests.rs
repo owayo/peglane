@@ -367,23 +367,41 @@ fn handoff_transfers_once_and_timeout_restores_the_original_owner() -> Result<()
     let grant = app.claim(&p, &a, false)?;
     assert_eq!(grant["result"], "granted");
     assert_eq!(app.claim(&p, &b, false)?["result"], "denied");
-    let handoff = json!({"card":grant["card"],"note":"not approved yet","to":{"os":"windows"}});
+    let handoff = json!({"card":grant["card"],"note":"Check the build log","to":{"os":"windows"}});
     app.task("task_handoff", &handoff, &a, false)?;
-    let show = app.task("task_get", &p, &b, false)?;
-    assert!(!show.to_string().contains("not approved yet"));
+    let copies = || -> Result<usize> {
+        let response = app.task("task_get", &p, &b, false)?;
+        Ok(response.to_string().matches("Check the build log").count())
+    };
+    assert_eq!(copies()?, 0);
     let c = app.shared.lock().card(&p)?;
     let params =
         json!({"card":grant["card"],"owner":c["stamp"],"approval_hash":c["approval_hash"]});
     app.task("approve", &params, &a, true)?;
+    assert_eq!(copies()?, 1);
     let mut starting = b.clone();
     starting["state"] = json!("starting");
     assert_eq!(app.claim(&params, &starting, true)?["result"], "granted");
+    assert_eq!(copies()?, 1);
     app.shared.lock().expire(&starting)?;
+    assert_eq!(copies()?, 1);
     let c = app.shared.lock().card(&p)?;
     assert!(same(&a, &c["holder"]));
+    assert_eq!(c["handoff"]["note"], "Check the build log");
     let params =
         json!({"card":grant["card"],"owner":c["stamp"],"approval_hash":c["approval_hash"]});
-    assert_eq!(app.claim(&params, &b, true)?["result"], "granted");
+    assert_eq!(app.claim(&params, &starting, true)?["result"], "granted");
+    app.shared.lock().observe_run(&b)?;
+    let accepted = app.task("task_get", &p, &b, false)?;
+    assert_eq!(copies()?, 1);
+    assert!(accepted["card"]["handoff"].is_null());
+    assert!(
+        accepted["card"]["thread"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["note"] == "Check the build log" && entry["op"] == "handoff" })
+    );
     for method in ["task_release", "task_update", "task_verify"] {
         let response = app.task(
             method,
