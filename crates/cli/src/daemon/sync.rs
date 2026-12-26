@@ -68,6 +68,195 @@ pub(super) fn created_feeds(cards: &[Value], node: &str) -> HashSet<String> {
     accounts
 }
 
+#[derive(Default)]
+struct AttachmentPrefetch {
+    revision: Value,
+    pc: Value,
+    pending: HashSet<(String, u64)>,
+    fetched: HashSet<String>,
+}
+
+impl AttachmentPrefetch {
+    fn changes(&mut self, store: &Store, settings: &Value) -> Result<Option<Vec<Value>>> {
+        // The per-node cursors advance when a contiguous batch becomes visible.
+        let revision = store.summary()?;
+        let pc = json!({"node":settings["name"],"os":settings["os"],"node_id":settings["node_id"]});
+        if self.revision == revision && self.pc == pc {
+            return Ok(None);
+        }
+        let cards = store.cards()?;
+        self.revision = revision;
+        self.pc = pc;
+        Ok(Some(cards))
+    }
+
+    fn update(&mut self, cards: Vec<Value>) {
+        self.pending.clear();
+        for card in cards {
+            let handoff = &card["handoff"];
+            if card["approved"] != true
+                || card["status"] == "done"
+                || handoff.is_object() && handoff["approved"] != true
+            {
+                continue;
+            }
+            let mut to = if handoff.is_object() {
+                handoff["to"].clone()
+            } else {
+                card["to"].clone()
+            };
+            if let Some(obj) = to.as_object_mut() {
+                obj.remove("provider");
+            }
+            if !addressed(&to, &self.pc) {
+                continue;
+            }
+            for a in card["attachments"].as_array().into_iter().flatten() {
+                if let (Some(hash), Some(size)) = (a["hash"].as_str(), a["size"].as_u64())
+                    && !self.fetched.contains(hash)
+                {
+                    self.pending.insert((hash.to_owned(), size));
+                }
+            }
+        }
+    }
+
+    fn retry(&mut self, mut fetch: impl FnMut(&str, u64) -> Result<()>) {
+        self.pending.retain(|(hash, size)| {
+            if self.fetched.contains(hash) {
+                return false;
+            }
+            if fetch(hash, *size).is_err() {
+                return true;
+            }
+            self.fetched.insert(hash.clone());
+            false
+        });
+    }
+}
+
+#[test]
+fn idle_prefetch_skips_card_reads() -> Result<()> {
+    let mut store = Store::open(std::path::Path::new(":memory:"), "one")?;
+    let mut prefetch = AttachmentPrefetch::default();
+    let mut settings = json!({"name":"Desk","node_id":"one","os":"windows"});
+    let mut scans = 0;
+    let mut poll = |store: &Store, settings: &Value| -> Result<()> {
+        if let Some(cards) = prefetch.changes(store, settings)? {
+            scans += 1;
+            prefetch.update(cards);
+        }
+        prefetch.retry(|_, _| panic!("no attachments"));
+        Ok(())
+    };
+    poll(&store, &settings)?;
+    store.append("R1", json!({"op":"create","fields":{"kind":"request"}}))?;
+    poll(&store, &settings)?;
+    settings["language"] = json!("ja");
+    for _ in 0..12 {
+        poll(&store, &settings)?;
+    }
+    assert_eq!(scans, 2);
+    Ok(())
+}
+
+#[test]
+fn prefetch_retries_after_reconnect_without_reloading_cards() -> Result<()> {
+    let mut store = Store::open(std::path::Path::new(":memory:"), "one")?;
+    let mut peer = Store::open(std::path::Path::new(":memory:"), "two")?;
+    let settings = json!({"name":"Desk","node_id":"one","os":"macos"});
+    let mut prefetch = AttachmentPrefetch::default();
+    let cards = prefetch.changes(&store, &settings)?.unwrap();
+    prefetch.update(cards);
+    peer.append(
+        "R1",
+        json!({"op":"create","fields":{
+            "kind":"request","to":{"node":"one","provider":"codex"},
+            "attachments":[{"hash":"file","size":4}]
+        }}),
+    )?;
+    let delta = peer.delta(&store.summary()?)?;
+    store.apply(delta.clone())?;
+    let cards = prefetch.changes(&store, &settings)?.unwrap();
+    prefetch.update(cards);
+    let mut attempts = 0;
+    prefetch.retry(|_, _| {
+        attempts += 1;
+        anyhow::bail!("offline")
+    });
+    store.apply(delta)?;
+    assert!(prefetch.changes(&store, &settings)?.is_none());
+    prefetch.retry(|hash, size| {
+        assert_eq!((hash, size), ("file", 4));
+        attempts += 1;
+        Ok(())
+    });
+    assert_eq!(attempts, 2);
+    assert!(prefetch.pending.is_empty());
+    store.append("R2", json!({"op":"create","fields":{"kind":"request"}}))?;
+    let cards = prefetch.changes(&store, &settings)?.unwrap();
+    prefetch.update(cards);
+    prefetch.retry(|_, _| panic!("already fetched"));
+    Ok(())
+}
+
+#[test]
+fn prefetch_tracks_destination_approval_handoff_and_completion() -> Result<()> {
+    let mut store = Store::open(std::path::Path::new(":memory:"), "one")?;
+    let mut settings = json!({"name":"Desk","node_id":"one","os":"macos"});
+    let mut prefetch = AttachmentPrefetch::default();
+    let mut eligible = |store: &Store, settings: &Value| -> Result<bool> {
+        if let Some(cards) = prefetch.changes(store, settings)? {
+            prefetch.update(cards);
+        }
+        Ok(!prefetch.pending.is_empty())
+    };
+    let approve = |store: &mut Store| -> Result<()> {
+        let card = store.get("R1")?.unwrap();
+        store.append(
+            "R1",
+            json!({"op":"approve","approval_hash":card["approval_hash"]}),
+        )
+    };
+    store.append(
+        "R1",
+        json!({"op":"create","fields":{
+            "kind":"request","to":{"node":"Home","os":"macos"},
+            "attachments":[{"hash":"file","size":4}]
+        }}),
+    )?;
+    assert!(!eligible(&store, &settings)?);
+    settings["name"] = json!("Home");
+    assert!(eligible(&store, &settings)?);
+    settings["os"] = json!("windows");
+    assert!(!eligible(&store, &settings)?);
+    settings["os"] = json!("macos");
+    assert!(eligible(&store, &settings)?);
+    store.append("R1", json!({"op":"patch","fields":{"to":{"node":"one"}}}))?;
+    assert!(!eligible(&store, &settings)?);
+    approve(&mut store)?;
+    assert!(eligible(&store, &settings)?);
+    store.append(
+        "R1",
+        json!({"op":"handoff","handoff":{"to":{"node":"two"},"approved":true}}),
+    )?;
+    assert!(!eligible(&store, &settings)?);
+    store.append(
+        "R1",
+        json!({"op":"handoff","handoff":{"to":{"node":"one"},"approved":false}}),
+    )?;
+    assert!(!eligible(&store, &settings)?);
+    approve(&mut store)?;
+    assert!(eligible(&store, &settings)?);
+    store.append("R1", json!({"op":"patch","fields":{"body":"changed"}}))?;
+    assert!(!eligible(&store, &settings)?);
+    approve(&mut store)?;
+    assert!(eligible(&store, &settings)?);
+    store.append("R1", json!({"op":"patch","fields":{"status":"done"}}))?;
+    assert!(!eligible(&store, &settings)?);
+    Ok(())
+}
+
 impl App {
     pub(super) fn background(self: &Arc<Self>) {
         let app = self.clone();
@@ -97,39 +286,17 @@ impl App {
         });
         let app = self.clone();
         thread::spawn(move || {
-            let mut fetched = HashSet::new();
+            let mut prefetch = AttachmentPrefetch::default();
             loop {
-                let (settings, cards) = {
+                let changes = {
                     let s = app.shared.lock();
-                    (s.settings.clone(), s.store.cards().unwrap_or_default())
+                    prefetch.changes(&s.store, &s.settings)
                 };
-                let pc = json!({"node":settings["name"],"os":settings["os"],"node_id":settings["node_id"]});
-                for c in cards {
-                    if c["approved"] != true
-                        || c["status"] == "done"
-                        || c["handoff"].is_object() && c["handoff"]["approved"] != true
-                    {
-                        continue;
+                if let Ok(cards) = changes {
+                    if let Some(cards) = cards {
+                        prefetch.update(cards);
                     }
-                    let mut to = if c["handoff"].is_object() {
-                        c["handoff"]["to"].clone()
-                    } else {
-                        c["to"].clone()
-                    };
-                    if let Some(obj) = to.as_object_mut() {
-                        obj.remove("provider");
-                    }
-                    if !addressed(&to, &pc) {
-                        continue;
-                    }
-                    for a in c["attachments"].as_array().into_iter().flatten() {
-                        let Some(hash) = a["hash"].as_str() else {
-                            continue;
-                        };
-                        if !fetched.contains(hash) && app.fetch(a).is_ok() {
-                            fetched.insert(hash.to_owned());
-                        }
-                    }
+                    prefetch.retry(|hash, size| app.net().fetch(hash, size));
                 }
                 thread::sleep(Duration::from_secs(4));
             }
