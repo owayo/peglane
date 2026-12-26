@@ -1,6 +1,6 @@
 # 0003. Keep authored issue refresh separate from repository sync
 
-**Accepted · 2026-12-26** · [0004](0004-github-credentials.md) supersedes the account source.
+**Accepted · 2026-12-26** · [0004](0004-github-credentials.md) supersedes the account source. [0009](0009-assigned-issues.md) supersedes the assignment filter.
 
 ## Context
 

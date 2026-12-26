@@ -219,6 +219,7 @@ fn merge_fields(card: &mut Value, fields: &Value) {
                     | "url"
                     | "pr"
                     | "pr_repo"
+                    | "merged"
                     | "to"
                     | "creator"
                     | "approved"
@@ -436,7 +437,18 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
                 if let Some(login) = a["created_feed"].as_str() {
                     // A late author search from another PC must never replace
                     // an independently tracked card or overwrite ongoing work.
-                    if a["fields"]["kind"] != "sync"
+                    if let Some(completed_at) = a.get("reopen") {
+                        if c["kind"] != "issue"
+                            || c["created_feed"] != login
+                            || c["status"] != "done"
+                            || !c["holder"].is_null()
+                            || !completed_at.is_string()
+                            || *completed_at != c["updated_at"]
+                            || a["base"] != c["generation"]
+                        {
+                            return Some(c);
+                        }
+                    } else if a["fields"]["kind"] != "sync"
                         && c["kind"].is_string()
                         && (c["created_feed"] != login || c["status"] != "todo")
                     {
@@ -502,6 +514,34 @@ mod tests {
                 "fields":{"title":"fallback title","pr":37,"pr_repo":"owner/fork"}
             }),
         )
+    }
+
+    #[test]
+    fn authored_reopen_is_bound_to_the_observed_completion() {
+        let mut card = claimed_issue();
+        card["created_feed"] = json!("me");
+        let done = apply(
+            card.clone(),
+            json!({"op":"release","owner":card["stamp"],"base":card["generation"],
+                "completed":true,"at":"2026-12-01T09:00:00Z"}),
+        );
+        let reopen = json!({"op":"github","created_feed":"me","fields":{"kind":"issue",
+            "status":"todo","pr":null},"base":done["generation"],"reopen":done["updated_at"],
+            "at":"2026-12-01T10:00:00Z"});
+        let open = apply(done.clone(), reopen.clone());
+        assert_eq!(open["status"], "todo");
+        assert_eq!(apply(open.clone(), reopen.clone()), open);
+        assert_eq!(apply(card.clone(), reopen.clone()), card);
+        for (key, value) in [
+            ("updated_at", json!("2026-12-01T11:00:00Z")),
+            ("generation", json!(generation(&done) + 1)),
+            ("created_feed", Value::Null),
+            ("created_feed", json!("another")),
+        ] {
+            let mut newer = done.clone();
+            newer[key] = value;
+            assert_eq!(apply(newer.clone(), reopen.clone()), newer);
+        }
     }
 
     #[test]

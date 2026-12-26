@@ -542,6 +542,7 @@ fn created_refresh_is_atomic_idempotent_and_reversible() -> Result<()> {
     other["repo"] = json!("Elsewhere/Project");
     let mut assigned = authored(2);
     assigned["assignee"] = json!("self");
+    assigned["assignees"] = json!(["Me"]);
     let mut linked = authored(3);
     linked["pr"] = json!(42);
     let mut branch = authored(4);
@@ -563,11 +564,14 @@ fn created_refresh_is_atomic_idempotent_and_reversible() -> Result<()> {
     assert_eq!(reply["login"], "Me");
     assert_eq!(
         reply["created_ids"],
-        json!(["gh:elsewhere/project#1", "gh:org/repo#1"])
+        json!(["gh:elsewhere/project#1", "gh:org/repo#1", "gh:org/repo#2"])
     );
     let initial = board(&app)?;
-    assert_eq!(initial.len(), 2);
+    assert_eq!(initial.len(), 3);
     assert!(initial.iter().all(|c| c["status"] == "todo"));
+    let card = app.shared.lock().lookup("gh:org/repo#2")?;
+    assert_eq!(card["assignees"], json!(["Me"]));
+    assert!(card["holder"].is_null());
     let cursor = app.shared.lock().store.summary()?;
     assert_eq!(app.refresh_created(fetch)?, reply);
     assert!(app.refresh_created(|| bail!("incomplete page")).is_err());
@@ -580,9 +584,18 @@ fn created_refresh_is_atomic_idempotent_and_reversible() -> Result<()> {
     assert_eq!(app.shared.lock().store.summary()?, cursor);
     assert_eq!(board(&app)?, initial);
 
-    // One row disappeared and the other is now assigned. Neither is closed
-    // based on that information alone. Returning rows reuse the same key.
+    // Assignment alone keeps the card visible. Only a missing row or a link
+    // to active work hides it, and returning rows reuse the same key.
     assigned["number"] = json!(1);
+    assigned["assignee"] = json!("other");
+    assigned["assignees"] = json!(["Other"]);
+    let reply = app.refresh_created(|| Ok(("ME".into(), vec![assigned.clone()])))?;
+    assert_eq!(reply["created_ids"], json!(["gh:org/repo#1"]));
+    let visible = board(&app)?;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0]["status"], "todo");
+    assert_eq!(visible[0]["assignees"], json!(["Other"]));
+    assigned["branch"] = json!(true);
     let reply = app.refresh_created(|| Ok(("ME".into(), vec![assigned])))?;
     assert_eq!(reply["created_ids"], json!([]));
     assert!(board(&app)?.is_empty());
@@ -595,6 +608,38 @@ fn created_refresh_is_atomic_idempotent_and_reversible() -> Result<()> {
     assert_eq!(reappeared.len(), 1);
     assert_eq!(reappeared[0]["title"], "Renamed");
     assert_eq!(reappeared[0]["id"], hidden["id"]);
+    Ok(())
+}
+
+#[test]
+fn created_refresh_reopens_only_the_same_accounts_completed_issue() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let a = actor("first");
+    let fetch = || Ok(("Me".into(), vec![authored(2)]));
+    let imported = app.refresh_created(fetch)?;
+    let p = json!({"card":"org/repo#2", "github_state":authored(2)});
+    let mut release = app.claim(&p, &a, false)?;
+    release["completed"] = json!(true);
+    release["github_state"] = json!({"kind":"issue", "state":"closed"});
+    // A response already in flight at completion is too old to reopen this card.
+    let stale = app.refresh_created(|| {
+        assert_eq!(app.task("task_release", &release, &a, false)?["ok"], true);
+        fetch()
+    })?;
+    assert_eq!(stale["created_ids"], json!([]));
+    let done = app.shared.lock().card(&p)?;
+    assert_eq!(done["status"], "done");
+    let other = app.refresh_created(|| Ok(("Other".into(), vec![authored(2)])))?;
+    assert_eq!(other["created_ids"], json!([]));
+    assert_eq!(app.shared.lock().card(&p)?, done);
+
+    assert_eq!(app.refresh_created(fetch)?, imported);
+    let reopened = app.shared.lock().card(&p)?;
+    assert_eq!(reopened["status"], "todo");
+    for key in ["id", "thread", "generation", "created_feed"] {
+        assert_eq!(reopened[key], done[key]);
+    }
+    assert_eq!(app.claim(&p, &a, false)?["result"], "granted");
     Ok(())
 }
 
@@ -631,7 +676,12 @@ fn created_refresh_protects_existing_work_and_monitoring() -> Result<()> {
             &a,
             false,
         )?;
-        Ok(("me".into(), (1..=5).map(authored).collect()))
+        let mut rows: Vec<_> = (1..=5).map(authored).collect();
+        for row in &mut rows {
+            row["assignee"] = json!("self");
+            row["assignees"] = json!(["me"]);
+        }
+        Ok(("me".into(), rows))
     })?;
     assert_eq!(
         result["created_ids"],
@@ -958,6 +1008,87 @@ fn only_merged_pr_can_complete_a_standalone_pr_claim() -> Result<()> {
     p["github_state"] = json!({"state":"closed"});
     assert_eq!(app.task("task_release", &p, &a, false)?["result"], "denied");
     assert_eq!(app.task("task_verify", &p, &a, false)?["ok"], true);
+    Ok(())
+}
+
+fn standalone_pr(state: &str) -> Value {
+    json!({"kind":"pr","number":27,"assignee":"none","state":state})
+}
+
+// Expire the repository cursor between polls without waiting for the background timer.
+fn poll_repo(app: &App, expected: &[u64], rows: Vec<Value>) -> Result<()> {
+    app.shared.lock().store.append(
+        "sync:org/repo",
+        json!({"op":"github","fields":{"kind":"sync","last_sync":null},"at":now()}),
+    )?;
+    app.refresh_repo("org/repo", |numbers| {
+        let mut numbers = numbers.to_vec();
+        numbers.sort_unstable();
+        assert_eq!(numbers, expected);
+        Ok(rows)
+    })
+}
+
+#[test]
+fn standalone_pr_sync_preserves_claim_across_close_and_reopen_until_merge() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let a = actor("first");
+    let p = json!({"card":"org/repo#27","github_state":standalone_pr("open")});
+    let grant = app.claim(&p, &a, false)?;
+    for state in ["open", "closed", "open"] {
+        poll_repo(&app, &[27], vec![standalone_pr(state)])?;
+        let card = app.shared.lock().card(&p)?;
+        assert_eq!(card["status"], "doing");
+        assert_eq!(card["holder"], grant["holder"]);
+        assert_eq!(card["generation"], grant["generation"]);
+        assert_eq!(app.claim(&p, &actor("other"), false)?["result"], "denied");
+    }
+    assert_eq!(app.claim(&p, &a, false)?["result"], "granted");
+    let mut issue = authored(14);
+    let claim = json!({"card":"org/repo#14","github_state":issue});
+    assert_eq!(app.claim(&claim, &a, false)?["result"], "granted");
+    issue["state"] = json!("closed");
+    poll_repo(&app, &[14, 27], vec![standalone_pr("merged"), issue])?;
+    for id in ["gh:org/repo#27", "gh:org/repo#14"] {
+        let card = app.shared.lock().lookup(id)?;
+        assert_eq!(card["status"], "done");
+        assert!(card["holder"].is_null());
+    }
+    poll_repo(&app, &[], vec![])?;
+    Ok(())
+}
+
+#[test]
+fn standalone_pr_sync_rechecks_legacy_completions_before_allowing_a_new_claim() -> Result<()> {
+    for state in ["closed", "open", "merged"] {
+        let (app, _dir) = sandbox()?;
+        let a = actor("first");
+        let p = json!({"card":"org/repo#27","github_state":standalone_pr("open")});
+        let grant = app.claim(&p, &a, false)?;
+        app.shared.lock().store.append(
+            "gh:org/repo#27",
+            json!({"op":"github","at":now(),"fields":{"status":"done"}}),
+        )?;
+        poll_repo(&app, &[27], vec![])?;
+        assert_eq!(app.shared.lock().card(&p)?["status"], "done");
+        poll_repo(&app, &[27], vec![standalone_pr(state)])?;
+        let card = app.shared.lock().card(&p)?;
+        if state == "merged" {
+            assert_eq!(card["status"], "done");
+            poll_repo(&app, &[], vec![])?;
+            continue;
+        }
+        assert_eq!(card["status"], "todo");
+        assert!(card["holder"].is_null());
+        if state == "closed" {
+            let closed = json!({"card":p["card"],"github_state":standalone_pr("closed")});
+            assert_eq!(app.claim(&closed, &a, false)?["result"], "denied");
+            poll_repo(&app, &[27], vec![standalone_pr("open")])?;
+        }
+        let renewed = app.claim(&p, &a, false)?;
+        assert_eq!(renewed["result"], "granted");
+        assert_ne!(renewed["generation"], grant["generation"]);
+    }
     Ok(())
 }
 

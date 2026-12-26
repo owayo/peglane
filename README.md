@@ -154,7 +154,9 @@ Choose another method and select **Switch connection** to verify it before repla
 
 ### Find issues you opened
 
-On the board, select **Refresh issues**. Peglane checks the [issues you created](https://github.com/issues/created) under the account connected on this computer across repositories accessible through the selected method. An open issue appears in **To do** if it has no assignee, linked branch, open pull request or Peglane claim.
+On the board, select **Refresh issues**. Peglane checks the [issues you created](https://github.com/issues/created) under the account connected on this computer across repositories accessible through the selected method. Open issues without a Peglane claim appear in **To do** even if someone is assigned on GitHub. A linked branch or an open linked pull request still excludes an issue from this refresh. GitHub assignments and the checks when claiming work stay the same.
+
+If you reopen an issue you previously imported this way, refresh with the same account. Once the issue meets the conditions above, its original card returns to **To do** with its history intact.
 
 The result shows the account and the number of matches, including cards already on the board. If filters hide any matches, select **Clear filters**. Refreshing leaves the watch list and its automatic sync unchanged.
 
@@ -191,7 +193,7 @@ A single session can link the same PR to several issues with `update --pr`. If a
 
 When you reclaim a released issue, Peglane checks a previously linked PR if GitHub no longer lists it on the issue. It removes the link only after confirming the PR was closed or merged and the card stayed unchanged during the check.
 
-`--completed` requires the generation and checks GitHub before marking the card **Done**. For an issue card, the issue must be closed, even if a linked PR has merged. For a standalone PR, the PR must be merged. Omit `--completed` to give up a claim on unfinished work.
+`--completed` requires the generation and checks GitHub before marking the card **Done**. For an issue card, the issue must be closed, even if a linked PR has merged. For a standalone PR, the PR must be merged. These rules also apply during automatic sync. Closing a standalone PR without merging it keeps the claim in place. Omit `--completed` to give up a claim on unfinished work.
 
 Stop if verification fails. A claim survives an agent exit. Resume the conversation, or use `peglane claim "owner/repo#12" --resume` in the same folder on the same computer for an interrupted claim.
 

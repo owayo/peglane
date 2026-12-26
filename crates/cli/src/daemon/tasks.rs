@@ -51,10 +51,8 @@ fn github_state(account: &github::Account, p: &Value, repo: &str, number: u64) -
 fn completed_on_github(account: &github::Account, card: &Value, p: &Value) -> Result<bool> {
     // A merged PR may have addressed just part of its linked Issue. Always
     // verify the canonical card, even if the caller supplied its PR alias.
-    let required = match card["kind"].as_str() {
-        Some("issue") => "closed",
-        Some("pr") => "merged",
-        _ => return Ok(false),
+    let Some(kind @ ("issue" | "pr")) = card["kind"].as_str() else {
+        return Ok(false);
     };
     let data = github_state(
         account,
@@ -63,7 +61,7 @@ fn completed_on_github(account: &github::Account, card: &Value, p: &Value) -> Re
         card["number"].as_u64().context("Missing card number")?,
     )?;
     Ok(data.get("kind").is_none_or(|k| *k == card["kind"])
-        && text(&data, "state")?.eq_ignore_ascii_case(required))
+        && github::is_complete(kind, text(&data, "state")?))
 }
 
 // A PR can close several Issues. A claim for one must not borrow another
