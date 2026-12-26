@@ -59,6 +59,13 @@ struct App {
     refresh_lock: Mutex<()>,
 }
 
+fn is_reply(entry: &Value) -> bool {
+    matches!(entry["op"].as_str(), Some("patch" | "comment"))
+        && entry["note"]
+            .as_str()
+            .is_some_and(|note| !note.trim().is_empty())
+}
+
 impl State {
     fn lookup(&self, id: &str) -> Result<Value> {
         if let Some(c) = self.store.get(id)? {
@@ -85,6 +92,9 @@ impl State {
         let id = c["id"].as_str().context("Missing card ID")?;
         a["at"] = json!(now());
         a["author"] = json!(display(actor));
+        if is_reply(&a) {
+            a["author_id"] = peglane_core::session_identity(actor);
+        }
         a["base"] = json!(generation(c));
         a["owner"] = c["stamp"].clone();
         self.store.append(id, a)?;
@@ -317,11 +327,14 @@ impl App {
                     c["handoff"]["approved"] == true && addressed(&c["handoff"]["to"], actor);
                 let mut unread = false;
                 if mine || same(actor, &c["creator"]) {
-                    let me = display(actor);
+                    let legacy_name = display(actor);
                     if let Some(entry) = c["thread"].as_array().and_then(|t| {
                         t.iter().rev().find(|v| {
-                            matches!(v["op"].as_str(), Some("patch" | "comment"))
-                                && v["author"] != me
+                            is_reply(v)
+                                && match v.get("author_id") {
+                                    Some(id) => !same(actor, id),
+                                    None => v["author"] != legacy_name,
+                                }
                         })
                     }) {
                         let key = (

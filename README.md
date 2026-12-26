@@ -225,6 +225,8 @@ If you create a request over MCP before the first hook reports the conversation 
 
 On the receiving computer, open **Inbox**, select the card and choose an agent under **Start on this PC**. The agent can report the result with `task_update` and status `review`. The requester can then select **Mark done**.
 
+The requester’s `inbox` reports new replies once. Conversations with the same four-character prefix have separate identities. For replies saved by older versions, Peglane can only compare the short names.
+
 <p align="center"><img src="docs/images/card-windows.jpg" width="800" alt="A request showing the current session, destination controls, comments and handoff actions"></p>
 
 ### Hand off a claim

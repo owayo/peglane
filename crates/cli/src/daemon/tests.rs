@@ -820,6 +820,83 @@ fn approval_covers_exact_version_and_hook_only_announces_new_ids() -> Result<()>
 }
 
 #[test]
+fn inbox_delivers_replies_once_even_when_session_prefixes_match() -> Result<()> {
+    for session in ["019a-B", "019b-B"] {
+        let (app, _dir) = sandbox()?;
+        let (creator, mut holder) = (actor("019a-A"), actor(session));
+        let request = app.create(&json!({"title":"test"}), &creator, false)?;
+        let card = app.shared.lock().card(&request)?;
+        let approval = json!({"card":card["id"],"approval_hash":card["approval_hash"]});
+        app.task("approve", &approval, &creator, true)?;
+        assert_eq!(app.claim(&request, &holder, false)?["ok"], true);
+        let reply = json!({"card":card["id"],"status":"review","note":"ready"});
+        app.task("task_update", &reply, &holder, false)?;
+
+        let inbox = |who: &Value| -> Result<Value> {
+            Ok(app.snapshot("inbox", &json!({}), who)?["cards"].take())
+        };
+        let first = inbox(&creator)?;
+        assert_eq!(first.as_array().unwrap().len(), 1, "{session}");
+        assert_eq!(first[0]["id"], card["id"]);
+        let entry = first[0]["thread"].as_array().unwrap().last().unwrap();
+        assert_eq!(entry["note"], "ready");
+        assert_eq!(entry["author"], display(&holder));
+        assert_eq!(
+            entry["author_id"],
+            json!({"node_id":"one","provider":"codex","session":session})
+        );
+        assert_eq!(inbox(&creator)?, json!([]));
+        holder["node"] = json!("Renamed");
+        holder["run_id"] = json!("resumed");
+        assert_eq!(inbox(&holder)?, json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn inbox_reads_legacy_comments_alongside_new_replies() -> Result<()> {
+    let (app, dir) = sandbox()?;
+    let me = actor("first");
+    let request = app.create(&json!({"title":"test"}), &me, true)?;
+    assert_eq!(app.claim(&request, &me, false)?["ok"], true);
+    let id = request["card"].as_str().unwrap();
+    let legacy = |author: &Value| {
+        app.shared.lock().store.append(
+            id,
+            json!({"op":"comment","note":"legacy","at":now(),"author":display(author)}),
+        )
+    };
+    let inbox = || -> Result<Value> { Ok(app.snapshot("inbox", &json!({}), &me)?["cards"].take()) };
+    legacy(&me)?;
+    assert_eq!(inbox()?, json!([]));
+    legacy(&actor("second"))?;
+    assert_eq!(inbox()?[0]["id"], id);
+    assert_eq!(inbox()?, json!([]));
+
+    let comment = json!({"card":id,"note":"new"});
+    for (field, value) in [("node_id", "two"), ("provider", "claude-code")] {
+        let mut other = me.clone();
+        other[field] = json!(value);
+        app.task("comment", &comment, &other, true)?;
+        assert_eq!(inbox()?[0]["id"], id);
+        assert_eq!(inbox()?, json!([]));
+    }
+
+    // Replay the last reply twice before its predecessors arrive.
+    let mut events = app.shared.lock().store.delta(&json!({}))?;
+    let last = events.as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(
+        last["action"]["author_id"],
+        json!({"node_id":"one","provider":"claude-code","session":"first"})
+    );
+    let mut peer = Store::open(&dir.path().join("peer.sqlite"), "peer")?;
+    peer.apply(json!([last, last]))?;
+    peer.apply(events)?;
+    assert_eq!(peer.get(id)?, app.shared.lock().store.get(id)?);
+    Ok(())
+}
+
+#[test]
 fn handoff_transfers_once_and_timeout_restores_the_original_owner() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let (a, b) = (actor("first"), actor("second"));

@@ -43,6 +43,11 @@ pub fn validate_repo(repo: &str) -> Result<()> {
     Ok(())
 }
 
+/// Keep only the stable identity used by `same`, without run or machine details.
+pub fn session_identity(actor: &Value) -> Value {
+    json!({"node_id":actor["node_id"],"provider":actor["provider"],"session":actor["session"]})
+}
+
 pub fn same(a: &Value, b: &Value) -> bool {
     a["session"].is_string()
         && ["node_id", "provider", "session"]
@@ -477,9 +482,11 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
         }
     }
     if let Some(note) = a["note"].as_str().filter(|n| !n.trim().is_empty()) {
-        c["thread"]
-            .as_array_mut()?
-            .push(json!({"note":note,"at":a["at"],"author":a["author"],"op":op}));
+        let mut entry = json!({"note":note,"at":a["at"],"author":a["author"],"op":op});
+        if let Some(author) = a.get("author_id") {
+            entry["author_id"] = session_identity(author);
+        }
+        c["thread"].as_array_mut()?.push(entry);
     }
     c["updated_at"] = a["at"].clone();
     mark_status(&mut c);
