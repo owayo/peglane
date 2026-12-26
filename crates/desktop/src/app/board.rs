@@ -189,6 +189,7 @@ impl Screen {
                 board = board.child(lane);
                 continue;
             }
+            let has_issues = cards.iter().any(|card| card["kind"] == "issue");
             let mut columns = div().flex().gap_3().w_full();
             for (state, icon, color) in COLUMNS {
                 if state == "done" && !self.filters.show_done {
@@ -198,6 +199,20 @@ impl Screen {
                     .iter()
                     .filter(|card| card["status"] == state)
                     .collect();
+                let heading = row()
+                    .child(div().text_size(px(17.)).text_color(rgb(color)).child(icon))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!(state).into_owned()),
+                    )
+                    .child(
+                        small(items.len().to_string())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .rounded_full()
+                            .px_2()
+                            .bg(rgb(WHITE)),
+                    );
                 let mut column = col()
                     .id((state, index))
                     .flex_1()
@@ -208,22 +223,15 @@ impl Screen {
                     .gap(px(10.))
                     .p_2()
                     .child(
-                        row()
+                        col()
+                            .gap_0()
                             .px_1()
                             .py_1()
-                            .child(div().text_size(px(17.)).text_color(rgb(color)).child(icon))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(t!(state).into_owned()),
-                            )
-                            .child(
-                                small(items.len().to_string())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .rounded_full()
-                                    .px_2()
-                                    .bg(rgb(WHITE)),
-                            ),
+                            .child(heading)
+                            .when(has_issues, |el| {
+                                let key = format!("issue_hint.{state}");
+                                el.child(small(t!(&key).into_owned()).line_height(px(18.)))
+                            }),
                     );
                 if state == "todo" {
                     column = column

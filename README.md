@@ -120,6 +120,17 @@ The `resolve-github-issues` skill checks claims automatically when `peglane` is 
 
 The board starts with **To do**, **In progress** and **In review**. Turn on **Show done** to add a fourth column and search completed cards updated in the last 30 days. Switch between **Together**, **By PC** and **By repository**. Click a row heading to collapse or expand it.
 
+In rows with issues, the hint below each column heading explains how Peglane groups issues. Both **In progress** and **In review** correspond to open GitHub issues. The difference is whether the card has a linked PR.
+
+| Column | GitHub issue | What Peglane tracks |
+|---|---|---|
+| To do | Open | No session has claimed the issue and no PR is linked. |
+| In progress | Open | A session has claimed the issue and no PR is linked yet. |
+| In review | Open | Peglane has synced a PR that would close the issue, or a session has linked a PR to the card. No review request is required. |
+| Done | Closed | Peglane has confirmed that the issue is closed. |
+
+Assigning an issue on GitHub alone doesn't move it to **In progress**. A request card moves to **In review** when the session reports its result.
+
 Press `Ctrl+F` (`⌘F` on macOS) to search. Enter `studio #124` to find cards matching both terms. Search by title, repository, issue or PR number, computer name, emoji or agent. Combine the search with filters in the sidebar.
 
 ### Connect GitHub
