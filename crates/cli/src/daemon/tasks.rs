@@ -380,11 +380,8 @@ impl App {
             self.fetch(bundle)?;
             attachments::fetch_git(&self.home, &cwd, text(&card, "id")?, bundle, self.limit())?;
         }
-        let actor = self
-            .shared
-            .lock()
-            .sessions
-            .reserve(&settings, provider, &cwd);
+        let actor = sessions::reservation(&settings, provider, &cwd);
+        self.shared.lock().sessions.restore(&actor);
         let run = text(&actor, "run_id")?;
         let claim = self.claim(
             &json!({"card":card["id"],"approval_hash":card["approval_hash"],"owner":card["stamp"]}),

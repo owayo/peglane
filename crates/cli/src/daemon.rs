@@ -413,6 +413,17 @@ impl App {
         p: Value,
         trace: &StatusTrace,
     ) -> Result<Value> {
+        self.dispatch_with_worktree(pid, method, p, trace, sessions::Worktree::read)
+    }
+
+    fn dispatch_with_worktree(
+        &self,
+        pid: u32,
+        method: &str,
+        p: Value,
+        trace: &StatusTrace,
+        read: impl FnOnce(&std::path::Path) -> sessions::Worktree,
+    ) -> Result<Value> {
         ensure!(p.is_object(), "Expected named parameters");
         trace.mark(StatusStage::CheckingCaller);
         let gui = sessions::is_desktop(pid);
@@ -502,12 +513,26 @@ impl App {
                     return Ok(json!({"ok":true}));
                 }
                 trace.mark(StatusStage::ResolvingSession);
-                let actor = s.sessions.resolve(pid, &settings, &p, method == "hook");
+                let (mut actor, request) = s.sessions.resolve(pid, &settings, &p, method == "hook");
                 trace.mark(StatusStage::SessionResolved);
                 ensure!(
                     actor["session_conflict"] != true,
                     "Session is active in another process"
                 );
+                if let Some(request) = request {
+                    let cwd = actor["cwd"].as_str().context("Missing working directory")?;
+                    drop(s);
+                    let worktree = read(std::path::Path::new(cwd));
+                    s = self.shared.lock();
+                    let Some(current) = s.sessions.finish_worktree(&actor, request, worktree)
+                    else {
+                        if method == "hook" {
+                            return Ok(json!({"ok":true,"requests":[]}));
+                        }
+                        bail!("Session changed while reading the working directory");
+                    };
+                    actor = current;
+                }
                 trace.mark(StatusStage::ObservingRun);
                 s.observe_run(&actor)?;
                 trace.mark(StatusStage::RunObserved);
