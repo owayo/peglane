@@ -293,10 +293,48 @@ enum Group {
     Repo,
 }
 
+#[derive(Default)]
+struct SetupReport {
+    verify_claude_mcp: BTreeSet<String>,
+}
+
+impl SetupReport {
+    fn from_reply(reply: &Value) -> Self {
+        Self {
+            verify_claude_mcp: list(reply, "verify_claude_mcp")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    fn summary(&self) -> String {
+        if self.verify_claude_mcp.is_empty() {
+            return t!("success").into_owned();
+        }
+        forms::tr(
+            "該当フォルダの既存 MCP サーバーを確認してください。",
+            "Check the existing MCP server in each marked folder.",
+        )
+        .to_owned()
+    }
+
+    fn notice(&self, provider: &str, folder: &str) -> Option<&'static str> {
+        (provider == "claude-code" && self.verify_claude_mcp.contains(folder)).then(|| {
+            forms::tr(
+                "既存の MCP サーバーを保持しました。このフォルダを CLAUDE_CONFIG_DIR に指定して claude mcp get peglane で確認し、Claude Code を再起動してください。",
+                "Kept the existing MCP server. Set CLAUDE_CONFIG_DIR to this folder, run claude mcp get peglane, then restart Claude Code.",
+            )
+        })
+    }
+}
+
 struct Screen {
     worker: Worker,
     data: Value,
     installed: Vec<String>,
+    setup: SetupReport,
     alerts: Notices,
     page: Page,
     settings_tab: forms::SettingsTab,
@@ -387,6 +425,7 @@ impl Screen {
             data: Value::Null,
             alerts: Notices::new(),
             installed: Vec::new(),
+            setup: SetupReport::default(),
             page: Page::Board,
             settings_tab: forms::SettingsTab::General,
             group: Group::Flat,
@@ -435,6 +474,10 @@ impl Screen {
         self.error = None;
         if method == "install_skill" {
             self.installed.clear();
+        }
+        if method == "setup" {
+            self.setup = SetupReport::default();
+            self.flash = None;
         }
         if method == "refresh" {
             self.refreshed = None;
@@ -490,6 +533,7 @@ impl Screen {
                         }
                         if self.data["local_agents"] != snapshot["local_agents"] {
                             self.installed.clear();
+                            self.setup = SetupReport::default();
                         }
                         if self.page == Page::Settings
                             && self.data["settings"] != snapshot["settings"]
@@ -517,6 +561,10 @@ impl Screen {
                 }
             } else {
                 match reply {
+                    Ok(reply) if method == "setup" => {
+                        self.setup = SetupReport::from_reply(&reply);
+                        self.inform(self.setup.summary());
+                    }
                     Ok(reply) if method == "refresh" => {
                         if self.page == Page::Board {
                             self.refreshed = IssueRefresh::from_reply(&reply);
@@ -647,5 +695,28 @@ impl Render for Screen {
                 .child(workspace)
                 .when(has_detail, |view| view.child(self.detail(cx))),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_notice_marks_only_the_claude_folders_that_need_verification() {
+        let ordinary = SetupReport::from_reply(&json!({"ok":true,"claude":"Restart Claude Code"}));
+        assert_eq!(ordinary.summary(), t!("success"));
+        assert!(ordinary.notice("claude-code", "work").is_none());
+
+        for folders in [vec!["work"], vec!["work", "個人 用"]] {
+            let report = SetupReport::from_reply(&json!({"ok":true,"verify_claude_mcp":folders}));
+            assert_ne!(report.summary(), t!("success"));
+            for folder in folders {
+                let notice = report.notice("claude-code", folder).unwrap();
+                assert!(notice.contains("claude mcp get peglane"));
+                assert!(report.notice("codex", folder).is_none());
+            }
+            assert!(report.notice("claude-code", "elsewhere").is_none());
+        }
     }
 }

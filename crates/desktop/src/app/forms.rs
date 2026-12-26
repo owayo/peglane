@@ -22,7 +22,7 @@ fn hint(label: &'static str) -> Div {
     small(label).text_size(px(13.)).line_height(px(20.))
 }
 
-fn tr(ja: &'static str, en: &'static str) -> &'static str {
+pub(super) fn tr(ja: &'static str, en: &'static str) -> &'static str {
     if &*rust_i18n::locale() == "ja" {
         ja
     } else {
@@ -824,7 +824,11 @@ impl Screen {
                     .disabled(busy || unknown),
                 );
             }
-            area = area.child(col().gap_2().child(label).child(actions));
+            let mut row = col().gap_2().child(label);
+            if let Some(notice) = self.setup.notice(provider, s(folder, "folder")) {
+                row = row.child(hint(notice).text_color(rgb(AMBER)));
+            }
+            area = area.child(row.child(actions));
         }
         area
     }

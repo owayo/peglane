@@ -82,6 +82,8 @@ Windows ではセットアップ用の EXE を実行し、スタートメニュ�
 
 **更新前に編集中の内容を保存してください。** EXE、PKG、`make install` は、更新先で起動中の自分の Peglane（本体、トレイ、デーモン、CLI、MCP セッション）を自動終了します。未保存の入力は失われることがあります。Claude Code、Codex や別のフォルダにある Peglane は動いたままです。更新後に MCP を再接続してください。
 
+Windows のインストーラーは実行ファイルのパスを大文字と小文字を区別せずに照合します。ソフトハイフンの有無や文字の Unicode 表現が異なる別フォルダのコピーは停止しません。
+
 各 PC でインストーラーを実行すると、PATH に `peglane` が加わり、ログイン時にデーモンが起動するようになります。Windows では現在のユーザーのタスク、macOS では LaunchAgent に登録します。新しい端末を開き、`peglane status --json` で確認してください。
 
 両 OS のインストーラーは未署名です。macOS アプリにはアドホック署名を施していますが、Apple の公証は受けていません。アーカイブ版では PATH と自動起動を設定しません。2 つの実行ファイルを同じフォルダに置き、アプリを開く前に展開先でデーモンを起動してください。Windows（ZIP）では PowerShell で `.\peglane.exe daemon`、macOS（tar.gz）ではターミナルで `./Peglane.app/Contents/MacOS/peglane daemon` を実行します。
@@ -112,6 +114,8 @@ Windows ではセットアップ用の EXE を実行し、スタートメニュ�
 
 端末から MCP とフックを登録するには、`peglane setup claude` か `peglane setup codex` を実行します。AI 名を省くと、PATH で見つかった各 AI が対象になります。保存先は各一覧の先頭の 1 件です。端末で `CLAUDE_CONFIG_DIR` や `CODEX_HOME` を指定した場合はその値を優先します。
 
+Claude Code に `peglane` の MCP サーバーがすでにあれば、登録内容を維持し、設定画面の該当フォルダに案内を表示します。各フォルダを `CLAUDE_CONFIG_DIR` に指定して `claude mcp get peglane` で確認し、Claude Code を再起動してください。JSON 応答では `verify_claude_mcp` に対象フォルダが並びます。
+
 PATH に `peglane` があれば、`resolve-github-issues` が着手状況を自動で確認します。この連携機能がない場合だけ、[連携パッチ](integrations/README.md)を使ってください。
 
 ## 使い方
@@ -132,6 +136,8 @@ Issue がある行では、列名の下に Issue の振り分け条件を表示�
 GitHub で担当者を設定しただけでは「着手中」に移りません。依頼カードは、作業結果が届くと「確認待ち」に移ります。
 
 `Ctrl+F`（macOS では `⌘F`）で検索欄に移ります。たとえば `studio #124` と入力すると、両方を含むカードだけが残ります。タイトル、リポジトリ、Issue や PR の番号、PC 名、絵文字、AI 名などで検索し、左側の絞り込みを組み合わせられます。
+
+同名の PC には、宛先フィルターで絵文字を見て個別に絞り込めます。選択中に PC 名や絵文字を変更しても、同じ PC の選択が続きます。
 
 ### GitHub と連携する
 

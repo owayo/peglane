@@ -34,11 +34,17 @@ pub fn run(target: Option<&str>) -> Result<Value> {
 
 pub fn register(targets: &[Target]) -> Result<Value> {
     let mut result = json!({"ok": true});
+    let mut verify_claude_mcp = Vec::new();
     for target in targets {
         let message = match target.agent {
             Agent::Codex => codex(&target.folder)
                 .map(|()| "Restart Codex and review the Peglane commands in /hooks."),
-            Agent::Claude => claude(target),
+            Agent::Claude => claude(target).map(|server| {
+                if let ClaudeMcp::Kept = server {
+                    verify_claude_mcp.push(target.folder.to_string_lossy());
+                }
+                "Restart Claude Code to load the MCP server and hooks."
+            }),
         }
         .with_context(|| {
             format!(
@@ -48,10 +54,22 @@ pub fn register(targets: &[Target]) -> Result<Value> {
         })?;
         result[target.agent.command()] = json!(message);
     }
+    if !verify_claude_mcp.is_empty() {
+        // 単独 CLI の案内は一括登録でも後続の成功で上書きしない。
+        result["claude"] = json!(
+            "Kept the existing peglane server. Verify it with claude mcp get peglane and restart Claude Code."
+        );
+        result["verify_claude_mcp"] = json!(verify_claude_mcp);
+    }
     Ok(result)
 }
 
-fn claude(target: &Target) -> Result<&'static str> {
+enum ClaudeMcp {
+    Added,
+    Kept,
+}
+
+fn claude(target: &Target) -> Result<ClaudeMcp> {
     let home = &target.folder;
     let path = home.join("settings.json");
     let settings = Config::read(&path)?;
@@ -91,14 +109,14 @@ fn claude(target: &Target) -> Result<&'static str> {
         .stdin(Stdio::null())
         .output()
         .context("Could not run claude mcp add. Check that Claude Code is on PATH")?;
-    let message = if output.status.success() {
-        "Restart Claude Code to load the MCP server and hooks."
+    let server = if output.status.success() {
+        ClaudeMcp::Added
     } else if [&output.stdout, &output.stderr].iter().any(|bytes| {
         String::from_utf8_lossy(bytes)
             .to_ascii_lowercase()
             .contains("peglane already exists")
     }) {
-        "Kept the existing peglane server. Verify it with claude mcp get peglane and restart Claude Code."
+        ClaudeMcp::Kept
     } else {
         bail!(
             "claude mcp add failed ({}). Check claude mcp get peglane.",
@@ -106,7 +124,7 @@ fn claude(target: &Target) -> Result<&'static str> {
         );
     };
     settings.save(&hooks)?;
-    Ok(message)
+    Ok(server)
 }
 
 fn codex(home: &Path) -> Result<()> {
@@ -263,6 +281,86 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_setup_reports_existing_servers_by_folder_in_either_order() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        #[cfg(windows)]
+        let (stub, script) = (
+            root.path().join("claude.cmd"),
+            r#"@echo off
+if exist "%CLAUDE_CONFIG_DIR%\fail" exit /b 2
+if not exist "%CLAUDE_CONFIG_DIR%\existing" exit /b 0
+echo MCP server peglane already exists in user config 1>&2
+exit /b 1
+"#,
+        );
+        #[cfg(unix)]
+        let (stub, script) = (
+            root.path().join("claude"),
+            r#"#!/bin/sh
+[ -f "$CLAUDE_CONFIG_DIR/fail" ] && exit 2
+[ -f "$CLAUDE_CONFIG_DIR/existing" ] || exit 0
+echo 'MCP server peglane already exists in user config' >&2
+exit 1
+"#,
+        );
+        fs::write(&stub, script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o700))?;
+        }
+
+        let mut targets = ["work", "個人 用"].map(|name| Target {
+            agent: Agent::Claude,
+            folder: root.path().join(name),
+            executable: stub.clone(),
+            custom: true,
+        });
+        let kept = targets[0].folder.clone();
+        let added = targets[1].folder.clone();
+        fs::create_dir(&kept)?;
+        fs::create_dir(&added)?;
+        fs::write(kept.join("existing"), "preserve")?;
+        let single = register(&targets[..1])?;
+        assert_eq!(
+            single["claude"],
+            "Kept the existing peglane server. Verify it with claude mcp get peglane and restart Claude Code."
+        );
+        for _ in 0..2 {
+            let result = register(&targets)?;
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["verify_claude_mcp"], json!([kept]));
+            assert_eq!(result["claude"], single["claude"]);
+            targets.reverse();
+        }
+        assert_eq!(single["verify_claude_mcp"], json!([kept]));
+        assert_eq!(fs::read_to_string(kept.join("existing"))?, "preserve");
+        assert!(fs::read_to_string(kept.join("settings.json"))?.contains("peglane hook"));
+        let normal = register(&targets[1..])?;
+        assert_eq!(
+            normal["claude"],
+            "Restart Claude Code to load the MCP server and hooks."
+        );
+        assert!(normal.get("verify_claude_mcp").is_none());
+
+        fs::write(added.join("existing"), "")?;
+        assert_eq!(
+            register(&targets)?["verify_claude_mcp"],
+            json!([kept, added])
+        );
+        fs::write(added.join("fail"), "")?;
+        let error = register(&targets).unwrap_err();
+        assert!(error.to_string().contains(&added.display().to_string()));
+        assert!(
+            error
+                .root_cause()
+                .to_string()
+                .contains("claude mcp add failed")
+        );
+        Ok(())
+    }
 
     #[test]
     fn keeps_other_toml_entries_and_runs_once() -> Result<()> {

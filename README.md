@@ -82,6 +82,8 @@ On Windows, run the setup EXE and open Peglane from the Start menu. On macOS, ru
 
 **Save your work before updating.** The EXE, PKG and `make install` close your running copy of Peglane at the destination, including the tray, daemon, CLI and MCP sessions. Unsaved edits can be lost. Claude Code, Codex and copies in other folders stay open. Reconnect MCP after the update.
 
+On Windows, the installer ignores differences in letter case when matching executable paths. Copies in separate folders whose names differ by a soft hyphen or by the Unicode representation of a character keep running.
+
 Each installer adds `peglane` to PATH and starts the daemon at login. Windows registers a scheduled task for the current user. macOS registers a LaunchAgent. Open a new terminal and run `peglane status --json`.
 
 Both installers are unsigned. The macOS app is ad hoc signed and has not been notarized. The archives skip PATH and login setup. Keep the two executables together. Before opening the desktop app, start the daemon from the extracted folder with `.\peglane.exe daemon` in Windows PowerShell (ZIP) or `./Peglane.app/Contents/MacOS/peglane daemon` in macOS Terminal (tar.gz).
@@ -112,6 +114,8 @@ Peglane saves each list on this computer. **Remove from list** keeps the files a
 
 To register MCP and hooks from a terminal, run `peglane setup claude` or `peglane setup codex`. Running `peglane setup` configures each agent found on PATH. The CLI uses the first folder in each list unless you override it with `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in the terminal.
 
+If Claude Code already has a `peglane` MCP server, setup keeps it and marks the affected folder in Settings. Set `CLAUDE_CONFIG_DIR` to each marked folder and run `claude mcp get peglane` before restarting Claude Code. The JSON reply lists those folders in `verify_claude_mcp`.
+
 The `resolve-github-issues` skill checks claims automatically when `peglane` is on PATH. Use the [optional patch](integrations/README.md) only if your copy lacks that integration.
 
 ## Usage
@@ -132,6 +136,8 @@ In rows with issues, the hint below each column heading explains how Peglane gro
 Assigning an issue on GitHub alone doesn't move it to **In progress**. A request card moves to **In review** when the session reports its result.
 
 Press `Ctrl+F` (`⌘F` on macOS) to search. Enter `studio #124` to find cards matching both terms. Search by title, repository, issue or PR number, computer name, emoji or agent. Combine the search with filters in the sidebar.
+
+Use the destination filter to select one of several computers with the same name. The sidebar shows each computer’s emoji and keeps the selection when its name or emoji changes.
 
 ### Connect GitHub
 
