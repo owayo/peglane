@@ -164,6 +164,8 @@ peglane claim "owner/repo#12" --json
 | 作成した PR 34 を登録 | `peglane update "owner/repo#12" --pr 34 --generation 3` |
 | マージで Issue が閉じたら完了にする | `peglane release "owner/repo#12" --reason merged --completed --generation 3` |
 
+同じセッションなら、`update --pr` で複数の Issue に同じ PR を登録できます。別のセッションがその PR に着手済みの場合や、この PC で着手の投票中の場合は、カードを変更せずに更新を拒否します。
+
 `--completed` には世代番号が必要です。Peglane は GitHub の状態を確認してからカードを「完了」に移します。Issue のカードは、関連する PR がマージされても Issue が開いている間は完了にできません。単独の PR はマージ後に完了にできます。作業の途中で着手だけを解除する場合は `--completed` を付けません。
 
 着手者の確認に失敗したら作業を止めます。AI を終了しても着手は残ります。同じ会話を再開するか、中断した PC の同じフォルダで `peglane claim "owner/repo#12" --resume` を使います。

@@ -468,3 +468,53 @@ fn pr_claim_by_same_session_stays_on_the_existing_issue() -> Result<()> {
     assert_eq!(cards[0]["status"], "review");
     Ok(())
 }
+
+#[test]
+fn linking_a_pr_respects_the_holder_of_each_closing_issue() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let (a, b) = (actor("first"), actor("second"));
+    let issue = |n| json!({"card":format!("Org/Repo#{n}"), "github_state":authored(n)});
+    for (n, holder) in [(14, &a), (15, &b), (16, &a)] {
+        assert_eq!(app.claim(&issue(n), holder, false)?["result"], "granted");
+    }
+    let link = |n| json!({"card":format!("org/repo#{n}"),"generation":1,"pr":27,"note":"Linked"});
+    assert_eq!(app.task("task_update", &link(14), &a, false)?["ok"], true);
+    let before = app.shared.lock().card(&link(15))?;
+    let pr = json!({"card":"Org/Repo#27","github_state":{"kind":"pr","issue":15,"assignee":"none","state":"open"}});
+    let denied = app.claim(&pr, &b, false)?;
+    assert_eq!(denied["result"], "denied");
+    assert_eq!(app.task("task_update", &link(15), &b, false)?, denied);
+    assert_eq!(app.shared.lock().card(&link(15))?, before);
+    assert_eq!(app.task("task_update", &link(16), &a, false)?["ok"], true);
+    for n in [14, 16] {
+        assert_eq!(app.shared.lock().card(&link(n))?["pr"], 27);
+    }
+    Ok(())
+}
+
+#[test]
+fn linking_a_pr_respects_pending_votes_in_the_same_repository() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let (a, b) = (actor("first"), actor("second"));
+    let issue = json!({"card":"Org/Repo#15","github_state":authored(15)});
+    let mut link = app.claim(&issue, &b, false)?;
+    link["pr"] = json!(27);
+    let proposal = |repo, holder: &Value| {
+        json!({
+            "card":format!("gh:{repo}#14"),"pr_id":format!("gh:{repo}#27"),"holder":holder
+        })
+    };
+    let pending = proposal("org/repo", &a);
+    assert!(app.shared.lock().ballots.begin(&pending)?.is_none());
+    let before = app.shared.lock().card(&link)?;
+    let blocked = app.task("task_update", &link, &b, false)?;
+    assert_eq!(blocked["result"], "denied");
+    assert_eq!(blocked["holder"], a);
+    assert_eq!(app.shared.lock().card(&link)?, before);
+    app.shared.lock().ballots.finish("gh:org/repo#14");
+    for other in [proposal("org/other", &a), proposal("org/repo", &b)] {
+        assert!(app.shared.lock().ballots.begin(&other)?.is_none());
+    }
+    assert_eq!(app.task("task_update", &link, &b, false)?["ok"], true);
+    Ok(())
+}

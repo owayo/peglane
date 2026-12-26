@@ -536,6 +536,19 @@ impl App {
                 && current["approval_hash"] == card["approval_hash"],
             "Card changed, retry"
         );
+        if let Some(number) = action["fields"]["pr"].as_u64() {
+            let pr = github_id(&action["fields"], number);
+            if let Some(reply) = pr_blocker(&s, &pr, &id, actor)? {
+                return Ok(reply);
+            }
+            if let Some(proposal) = s.ballots.pr_contender(&pr, actor) {
+                return Ok(denied(
+                    &pr,
+                    &proposal["holder"],
+                    "A local claim is in progress",
+                ));
+            }
+        }
         let updated = s.write(&current, actor, action)?;
         Ok(
             json!({"ok":true,"card":id,"generation":updated["generation"],"attachment":attachment,"warning":attachment["warning"]}),

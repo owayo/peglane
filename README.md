@@ -164,6 +164,8 @@ If the result is `needs_confirmation`, ask the user about the existing self-assi
 | After opening PR 34 | `peglane update "owner/repo#12" --pr 34 --generation 3` |
 | After the merge closes the issue | `peglane release "owner/repo#12" --reason merged --completed --generation 3` |
 
+A single session can link the same PR to several issues with `update --pr`. If another session holds the PR or has a pending claim for it on this computer, Peglane rejects the update and leaves the card unchanged.
+
 `--completed` requires the generation and checks GitHub before marking the card **Done**. For an issue card, the issue must be closed, even if a linked PR has merged. For a standalone PR, the PR must be merged. Omit `--completed` to give up a claim on unfinished work.
 
 Stop if verification fails. A claim survives an agent exit. Resume the conversation, or use `peglane claim "owner/repo#12" --resume` in the same folder on the same computer for an interrupted claim.
