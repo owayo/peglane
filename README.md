@@ -233,6 +233,8 @@ peglane attach-git "owner/repo#12"
 
 Choose a destination, add notes and select **Offer handoff**. When the recipient starts work, Peglane verifies the bundle and imports it under `refs/peglane/` before transferring the claim. The working tree stays unchanged. Uncommitted edits stay on the source computer.
 
+For repositories such as `.github`, Peglane replaces dots with `+` in the imported reference when Git would reject the name. The repository name stays the same.
+
 After acceptance, the receiving agent can read the approved note in the card’s thread with `task_get`. If launch fails, the note returns to the handoff offer.
 
 If two computers accept the same approved handoff while offline, both recipients see a duplicate claim after sync. Check who should continue before resuming work.

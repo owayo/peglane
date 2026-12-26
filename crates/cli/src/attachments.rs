@@ -212,8 +212,16 @@ pub fn fetch_git(
         matches!(tip.len(), 40 | 64) && tip.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid commit ID"
     );
-    let reference = format!("refs/peglane/{}/{tip}", card.replace(':', "-"));
-    git(cwd, &["check-ref-format", &reference])?;
+    let mut reference = format!("refs/peglane/{}/{tip}", card.replace(':', "-"));
+    if git(cwd, &["check-ref-format", &reference]).is_err() {
+        // Git rejects leading dots and "..". Canonical card IDs never contain '+',
+        // so escaping each dot keeps the ref distinct without lengthening it.
+        let id = peglane_core::canonical(card)?
+            .replace(':', "-")
+            .replace('.', "+");
+        reference = format!("refs/peglane/{id}/{tip}");
+        git(cwd, &["check-ref-format", &reference])?;
+    }
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("handoff.bundle");
     save(home, attachment, &path, limit)?;
@@ -306,8 +314,17 @@ mod tests {
         assert!(fetch_git(home, &empty, "R1", &data, 1024 * 1024).is_err());
         assert_eq!(git(&empty, &["for-each-ref", "refs/peglane"])?, "");
         let reference = fetch_git(home, &dst, "gh:org/repo#8", &data, 1024 * 1024)?;
-        assert!(reference.starts_with("refs/peglane/"));
-        assert_eq!(commit(&dst, &reference)?, tip);
+        assert_eq!(reference, format!("refs/peglane/gh-org/repo#8/{tip}"));
+        let dotted = fetch_git(home, &dst, "gh:org/repo.name#8", &data, 1024 * 1024)?;
+        assert_eq!(dotted, format!("refs/peglane/gh-org/repo.name#8/{tip}"));
+        let dot = fetch_git(home, &dst, "gh:org/.github#8", &data, 1024 * 1024)?;
+        let dots = fetch_git(home, &dst, "gh:org/..github#8", &data, 1024 * 1024)?;
+        assert_ne!(reference, dot);
+        assert_ne!(dot, dots);
+        for name in [&reference, &dotted, &dot, &dots] {
+            assert!(name.starts_with("refs/peglane/"));
+            assert_eq!(commit(&dst, name)?, tip);
+        }
         assert_eq!(commit(&dst, "HEAD")?, base);
         assert_eq!(fs::read_to_string(dst.join("file"))?, "base");
         assert_eq!(git(&dst, &["status", "--porcelain"])?, "");
