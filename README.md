@@ -172,6 +172,8 @@ Stop if verification fails. A claim survives an agent exit. Resume the conversat
 
 **Offline computers can claim the same work.** Check `unconfirmed` even on success. If the board shows **Duplicate claim** after a reconnect, stop and confirm who should continue before publishing. Agents that skip Peglane can still modify the repository.
 
+If two sessions claim different issues for the same PR while offline, both cards show a duplicate claim after sync. Verification fails for both until one session releases its claim or links a different PR.
+
 ### Request work
 
 Select **New request** or send a request from the CLI.

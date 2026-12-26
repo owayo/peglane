@@ -415,6 +415,11 @@ impl App {
         }
         let mut attachment = Value::Null;
         let action = match method {
+            "task_verify" if mine && card["pr_conflict"] == true => {
+                let mut reply = denied(&id, &card["holder"], "Another session holds the same PR");
+                reply["conflict"] = json!(true);
+                return Ok(reply);
+            }
             "task_verify" if mine => return Ok(granted(&card, &[])),
             "task_release" if mine => {
                 let completed = p["completed"] == true;
