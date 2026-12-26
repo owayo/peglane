@@ -114,6 +114,8 @@ Windows のインストーラーは実行ファイルのパスを大文字と小
 
 端末から MCP とフックを登録するには、`peglane setup claude` か `peglane setup codex` を実行します。AI 名を省くと、PATH で見つかった各 AI が対象になります。保存先は各一覧の先頭の 1 件です。端末で `CLAUDE_CONFIG_DIR` や `CODEX_HOME` を指定した場合はその値を優先します。
 
+Claude Code に `peglane` の MCP サーバーがすでにあれば、登録内容を維持し、設定画面の該当フォルダに案内を表示します。各フォルダを `CLAUDE_CONFIG_DIR` に指定して `claude mcp get peglane` で確認し、Claude Code を再起動してください。JSON 応答では `verify_claude_mcp` に対象フォルダが並びます。
+
 PATH に `peglane` があれば、`resolve-github-issues` が着手状況を自動で確認します。この連携機能がない場合だけ、[連携パッチ](integrations/README.md)を使ってください。
 
 ## 使い方
