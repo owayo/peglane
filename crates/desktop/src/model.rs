@@ -355,6 +355,33 @@ pub fn notices(snapshot: &Value) -> Notices {
 
 type Reply = (&'static str, Result<Value, String>);
 
+fn snapshot_version(previous: Option<&str>, snapshot: &Value) -> Result<Option<String>, String> {
+    let version = snapshot["cards_version"].as_str();
+    // An old daemon always sends an array. An omitted array is valid only
+    // when the daemon confirms the version we sent on this request.
+    if !snapshot["cards"].is_array()
+        && (snapshot.get("cards").is_some() || version.is_none() || previous != version)
+    {
+        return Err(t!("worker_error").into_owned());
+    }
+    Ok(version.map(str::to_owned))
+}
+
+pub fn snapshot_update(current: &mut Value, mut next: Value, reconnected: bool) -> Option<Value> {
+    if next.get("cards").is_none() {
+        // Compare only the metadata and move the existing array without copying it.
+        let cards = current.as_object_mut()?.remove("cards")?;
+        if !reconnected && *current == next {
+            current["cards"] = cards;
+            return None;
+        }
+        next["cards"] = cards;
+    } else if !reconnected && !next["cards_version"].is_string() && *current == next {
+        return None;
+    }
+    Some(next)
+}
+
 enum Pending {
     Integration(&'static str, Value),
     Other,
@@ -412,8 +439,9 @@ impl Worker {
         let (reply, replies) = mpsc::channel();
         thread::spawn(move || {
             let mut next = Some(("snapshot", json!({})));
+            let mut version: Option<String> = None;
             loop {
-                let (method, args) = match next
+                let (method, mut args) = match next
                     .take()
                     .map(Ok)
                     .unwrap_or_else(|| requests.recv_timeout(Duration::from_secs(2)))
@@ -422,6 +450,11 @@ impl Worker {
                     Err(mpsc::RecvTimeoutError::Timeout) => ("snapshot", json!({})),
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
+                if method == "snapshot"
+                    && let Some(id) = &version
+                {
+                    args["cards_version"] = json!(id);
+                }
                 let result = peglane_cli::desktop_call(method, args)
                     .map_err(|e| format!("{e:#}"))
                     .and_then(|result| {
@@ -437,6 +470,15 @@ impl Worker {
                             Ok(result)
                         }
                     });
+                let result = if method == "snapshot" {
+                    let previous = version.take();
+                    result.and_then(|snapshot| {
+                        version = snapshot_version(previous.as_deref(), &snapshot)?;
+                        Ok(snapshot)
+                    })
+                } else {
+                    result
+                };
                 if reply.send((method, result)).is_err() {
                     break;
                 }
@@ -456,6 +498,51 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_reuse_requires_a_matching_version_and_keeps_live_metadata() {
+        let mut current = json!({"cards_version":"one","settings":{"os":"macos"},
+            "cards":[{"kind":"request","id":"R1","status":"todo","to":{"os":"windows"}}]});
+        let mut metadata = json!({"cards_version":"one","settings":{"os":"macos"}});
+        assert_eq!(
+            snapshot_version(None, &current).unwrap().as_deref(),
+            Some("one")
+        );
+        assert!(snapshot_version(None, &metadata).is_err());
+        assert!(snapshot_version(Some("other"), &metadata).is_err());
+        assert!(snapshot_version(Some("one"), &metadata).is_ok());
+        let cards = list(&current, "cards").as_ptr();
+        assert!(snapshot_update(&mut current, metadata.clone(), false).is_none());
+        assert_eq!(list(&current, "cards").as_ptr(), cards);
+        assert!(notices(&current).is_empty());
+        metadata["settings"]["os"] = json!("windows");
+        metadata["settings"]["notify_waiting"] = json!(true);
+        metadata["sessions"] = json!([{"node_id":"two","run_id":"run","state":"waiting"}]);
+        let update = snapshot_update(&mut current, metadata, false).unwrap();
+        assert_eq!(list(&update, "cards").as_ptr(), cards);
+        assert_eq!(
+            notices(&update),
+            Notices::from([("incoming", "R1".into()), ("waiting", "run".into())])
+        );
+    }
+
+    #[test]
+    fn old_daemons_and_full_empty_boards_replace_the_previous_cards() {
+        let mut current = json!({"cards_version":"one","cards":[{"id":"R1"}]});
+        let empty = json!({"cards_version":"two","cards":[]});
+        assert_eq!(
+            snapshot_update(&mut current, empty.clone(), false),
+            Some(empty)
+        );
+        let legacy = json!({"cards":[]});
+        assert_eq!(snapshot_version(Some("one"), &legacy), Ok(None));
+        current = snapshot_update(&mut current, legacy.clone(), false).unwrap();
+        assert!(snapshot_update(&mut current, legacy.clone(), false).is_none());
+        assert_eq!(
+            snapshot_update(&mut current, legacy.clone(), true),
+            Some(legacy)
+        );
+    }
 
     #[test]
     fn inbox_distinguishes_approvals_from_work_to_resume_or_review() {

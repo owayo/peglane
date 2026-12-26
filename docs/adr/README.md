@@ -11,5 +11,6 @@
 | 0007 | [Stop only the copy being upgraded](0007-stop-running-installation.md) | Accepted |
 | 0008 | [Remember ended runs on the computer that observed them](0008-remember-ended-runs.md) | Accepted |
 | 0009 | [Show assigned issues without a Peglane claim](0009-assigned-issues.md) | Accepted |
+| 0010 | [Reuse the desktop’s copy of unchanged cards](0010-version-desktop-snapshots.md) | Accepted |
 
 [Development guide](../development.md)

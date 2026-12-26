@@ -12,6 +12,7 @@ use crate::{
     setup, skill,
 };
 use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Utc};
 use peglane_core::{
     Arbiter, Ballots, Stamp, Store, addressed, canonical, display, generation, github_id, now,
     same, visible,
@@ -32,8 +33,23 @@ pub(crate) fn saved_agent_folders() -> Result<Value> {
     Ok(config::read(&home()?)?["agent_folders"].take())
 }
 
+// Store::summary covers local writes and replicated events. Presence and the
+// 30-day retention boundary can change visible cards without a write.
+struct CardVersion {
+    id: String,
+    cursor: Value,
+    node_id: Value,
+    sessions: Value,
+    online: HashSet<String>,
+    created: DateTime<Utc>,
+    expires: DateTime<Utc>,
+}
+
 struct State {
     store: Store,
+    card_version: Option<CardVersion>,
+    #[cfg(test)]
+    snapshot_reads: usize,
     ballots: Ballots,
     sessions: Sessions,
     remote: HashMap<String, Vec<Value>>,
@@ -276,10 +292,86 @@ impl App {
             }
             return Ok(json!({"ok":true,"requests":[]}));
         }
+        let mut result = s.snapshot(method, p, actor, &peers, Utc::now())?;
+        if method == "snapshot" {
+            result["settings"] = s.settings.clone();
+            result["github"] = self.github.status();
+            result["peers"] = json!(peers);
+            result["paused"] = json!(s.paused);
+            result["warnings"] = json!(warnings);
+            drop(s);
+            let folders = result["settings"]
+                .as_object_mut()
+                .unwrap()
+                .remove("agent_folders")
+                .unwrap_or_default();
+            result["local_agents"] = agents::snapshot(&folders);
+        }
+        Ok(result)
+    }
+}
+
+impl State {
+    fn snapshot(
+        &mut self,
+        method: &str,
+        p: &Value,
+        actor: &Value,
+        peers: &[Peer],
+        now: DateTime<Utc>,
+    ) -> Result<Value> {
         let desktop = method == "snapshot";
+        let mut result = json!({"ok":true,"external_input":true});
+        let mut next_version = None;
+        if desktop {
+            let mut sessions = self.sessions.list();
+            let mut online = HashSet::new();
+            for peer in peers.iter().filter(|p| p.online) {
+                online.insert(peer.node_id.clone());
+                if let Some(live) = self.remote.get(&peer.node_id) {
+                    sessions.extend_from_slice(live);
+                }
+            }
+            result["sessions"] = Value::Array(sessions);
+            // Filtered requests must never populate or hit the unfiltered cache.
+            if p.as_object()
+                .is_some_and(|args| args.keys().all(|k| k == "cards_version"))
+            {
+                let cursor = self.store.summary()?;
+                let previous = self.card_version.as_ref().filter(|v| {
+                    v.cursor == cursor
+                        && v.node_id == self.settings["node_id"]
+                        && v.sessions == result["sessions"]
+                        && v.online == online
+                        && (v.created..=v.expires).contains(&now)
+                });
+                if let Some(v) = previous {
+                    result["cards_version"] = json!(v.id);
+                    if p["cards_version"] == v.id {
+                        return Ok(result);
+                    }
+                } else {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    result["cards_version"] = json!(id);
+                    next_version = Some(CardVersion {
+                        id,
+                        cursor,
+                        node_id: self.settings["node_id"].clone(),
+                        sessions: result["sessions"].clone(),
+                        online,
+                        created: now,
+                        expires: DateTime::<Utc>::MAX_UTC,
+                    });
+                }
+            }
+        }
         let mut cards = vec![];
-        let stored = s.store.cards()?;
-        let feeds = sync::created_feeds(&stored, s.settings["node_id"].as_str().unwrap());
+        #[cfg(test)]
+        {
+            self.snapshot_reads += 1;
+        }
+        let stored = self.store.cards()?;
+        let feeds = sync::created_feeds(&stored, self.settings["node_id"].as_str().unwrap());
         for mut c in stored {
             if c["kind"] == "sync"
                 || c["status"] == "todo"
@@ -290,12 +382,17 @@ impl App {
                 continue;
             }
             if c["status"] == "done"
-                && c["updated_at"]
+                && let Some(expires) = c["updated_at"]
                     .as_str()
-                    .and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok())
-                    .is_some_and(|t| chrono::Utc::now() - t > chrono::Duration::days(30))
+                    .and_then(|t| t.parse::<DateTime<Utc>>().ok())
+                    .and_then(|t| t.checked_add_signed(chrono::Duration::days(30)))
             {
-                continue;
+                if now > expires {
+                    continue;
+                }
+                if let Some(version) = &mut next_version {
+                    version.expires = version.expires.min(expires);
+                }
             }
             if !desktop {
                 let Some(filtered) = visible(c, actor) else {
@@ -341,9 +438,9 @@ impl App {
                             actor["run_id"].as_str().unwrap_or_default().to_string(),
                             c["id"].to_string(),
                         );
-                        unread = s.last_reply.get(&key) != Some(entry);
+                        unread = self.last_reply.get(&key) != Some(entry);
                         if unread {
-                            s.last_reply.insert(key, entry.clone());
+                            self.last_reply.insert(key, entry.clone());
                         }
                     }
                 }
@@ -351,14 +448,14 @@ impl App {
                     continue;
                 }
             }
-            s.decorate(&mut c, &peers);
+            self.decorate(&mut c, peers);
             c["mine"] = json!(mine);
             c.as_object_mut().unwrap().remove("previous");
             cards.push(c);
         }
         if method == "hook" {
             let run = actor["run_id"].as_str().context("Missing run")?;
-            let seen = s.announced.entry(run.into()).or_default();
+            let seen = self.announced.entry(run.into()).or_default();
             if p["event"] == "SessionStart" {
                 seen.clear();
             }
@@ -376,31 +473,15 @@ impl App {
             let conflict = cards.iter().any(|c| peglane_core::in_conflict(c, actor));
             return Ok(json!({"ok":true,"requests":ids,"conflict":conflict}));
         }
-        let mut result = json!({"ok":true,"cards":cards,"external_input":true});
-        if desktop {
-            let mut sessions = s.sessions.list();
-            for peer in peers.iter().filter(|p| p.online) {
-                if let Some(live) = s.remote.get(&peer.node_id) {
-                    sessions.extend_from_slice(live);
-                }
-            }
-            result["sessions"] = json!(sessions);
-            result["settings"] = s.settings.clone();
-            result["github"] = self.github.status();
-            result["peers"] = json!(peers);
-            result["paused"] = json!(s.paused);
-            result["warnings"] = json!(warnings);
-            drop(s);
-            let folders = result["settings"]
-                .as_object_mut()
-                .unwrap()
-                .remove("agent_folders")
-                .unwrap_or_default();
-            result["local_agents"] = agents::snapshot(&folders);
+        result["cards"] = Value::Array(cards);
+        if next_version.is_some() {
+            self.card_version = next_version;
         }
         Ok(result)
     }
+}
 
+impl App {
     #[cfg(test)]
     fn dispatch(&self, pid: u32, method: &str, p: Value) -> Result<Value> {
         self.dispatch_traced(pid, method, p, &StatusTrace::default())
@@ -579,6 +660,9 @@ pub fn run() -> Result<()> {
     let sessions = Sessions::restore_claims(&store, &cfg.node_id)?;
     let shared = Arc::new(Shared(Mutex::new(State {
         store,
+        card_version: None,
+        #[cfg(test)]
+        snapshot_reads: 0,
         sessions,
         ballots: Ballots::default(),
         remote: HashMap::new(),
