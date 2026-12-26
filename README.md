@@ -137,6 +137,8 @@ Assigning an issue on GitHub alone doesn't move it to **In progress**. A request
 
 Press `Ctrl+F` (`⌘F` on macOS) to search. Enter `studio #124` to find cards matching both terms. Search by title, repository, issue or PR number, computer name, emoji or agent. Combine the search with filters in the sidebar.
 
+Use the destination filter to select one of several computers with the same name. The sidebar shows each computer’s emoji and keeps the selection when its name or emoji changes.
+
 ### Connect GitHub
 
 Select **Connect GitHub** on the board or open **Settings → GitHub**. Choose a method and select **Connect GitHub**. Peglane uses that account for read-only GitHub queries on this computer.

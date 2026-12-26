@@ -62,17 +62,12 @@ pub fn person(holder: &Value, snapshot: &Value) -> String {
 }
 
 pub fn address(value: &Value, snapshot: &Value) -> String {
-    address_text(value, snapshot, true)
-}
-
-fn address_text(value: &Value, snapshot: &Value, show_emoji: bool) -> String {
     if !value.is_object() {
         return String::new();
     }
     let id = s(value, "node");
     let node = match device(id, snapshot) {
-        Some(p) if show_emoji => device_label(p),
-        Some(p) => s(p, "name").to_owned(),
+        Some(p) => device_label(p),
         None => id.to_owned(),
     };
     let os = match s(value, "os") {
@@ -153,16 +148,33 @@ pub struct CardResults<'a> {
     pub total: usize,
     pub options: BTreeMap<&'static str, BTreeMap<String, usize>>,
     pub pc_labels: BTreeMap<String, String>,
+    destination_labels: BTreeMap<String, String>,
 }
 
 impl CardResults<'_> {
-    pub fn label(&self, field: &str, value: &str) -> String {
-        if field == "pc"
-            && let Some(label) = self.pc_labels.get(value)
-        {
-            return label.clone();
+    fn destination_key(&mut self, to: &Value, data: &Value) -> String {
+        let node = s(to, "node");
+        if matches!(node, "" | "any") {
+            return address(to, data);
         }
-        value.to_owned()
+        // Keep the three fields distinct even when an ID contains punctuation.
+        let parts = [node, s(to, "os"), s(to, "provider")].map(|v| if v == "any" { "" } else { v });
+        let key = serde_json::to_string(&parts).unwrap();
+        if !self.destination_labels.contains_key(&key) {
+            self.destination_labels
+                .insert(key.clone(), address(to, data));
+        }
+        key
+    }
+
+    pub fn label(&self, field: &str, value: &str) -> String {
+        match field {
+            "pc" => self.pc_labels.get(value),
+            "destination" => self.destination_labels.get(value),
+            _ => None,
+        }
+        .cloned()
+        .unwrap_or_else(|| value.to_owned())
     }
 }
 
@@ -184,6 +196,7 @@ impl CardFilters {
             total: 0,
             options: BTreeMap::new(),
             pc_labels: BTreeMap::new(),
+            destination_labels: BTreeMap::new(),
         };
         for card in list(data, "cards") {
             if !self.includes(card) || (inbox_only && !inbox(card, &data["settings"])) {
@@ -191,21 +204,18 @@ impl CardFilters {
             }
             results.total += 1;
             let holder = &card["holder"];
-            let destination = address_text(&card["to"], data, false);
+            let destination = results.destination_key(&card["to"], data);
             let pc = holder["node_id"].as_str().unwrap_or(s(holder, "node"));
             if !pc.is_empty() && !results.pc_labels.contains_key(pc) {
                 results
                     .pc_labels
                     .insert(pc.to_owned(), holder_label(holder, data));
             }
-            let fields = [
-                s(card, "repo"),
-                pc,
-                provider_name(s(holder, "provider")),
-                destination.as_str(),
-            ];
+            // Search the displayed address in matches_query, never the serialized key.
+            let fields = [s(card, "repo"), pc, provider_name(s(holder, "provider"))];
+            let values = fields.into_iter().chain([destination.as_str()]);
             let mut matches = true;
-            for (field, value) in FILTER_FIELDS.into_iter().zip(fields) {
+            for (field, value) in FILTER_FIELDS.into_iter().zip(values) {
                 if !value.is_empty() {
                     let values = results.options.entry(field).or_default();
                     if let Some(count) = values.get_mut(value) {
@@ -490,6 +500,52 @@ mod tests {
             1
         );
         assert_eq!(report.hidden(&snapshot, &[]), 2);
+    }
+
+    #[test]
+    fn destination_filters_track_devices_across_renames() {
+        let mut data = json!({
+            "settings":{"node_id":"a","name":"Desk","emoji":"🐱"},
+            "peers":[{"node_id":"b","name":"Desk","emoji":"🦊"}],
+            "cards":[
+                {"id":"R1","to":{"node":"a"}},
+                {"id":"R2","to":{"node":"b"}},
+                {"id":"R3","to":{"os":"windows"}},
+                {"id":"R4","to":{"provider":"codex"}},
+                {"id":"R5","to":{"node":"a","os":"macos","provider":"codex"}}
+            ]
+        });
+        let mut filters = CardFilters::default();
+        let results = filters.results(&data, false);
+        let options = &results.options["destination"];
+        assert_eq!(options.len(), 5);
+        for (index, label) in [
+            "🐱 Desk",
+            "🦊 Desk",
+            "Windows",
+            "Codex",
+            "🐱 Desk · macOS · Codex",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (key, count) = options
+                .iter()
+                .find(|(key, _)| results.label("destination", key) == label)
+                .unwrap();
+            assert_eq!(*count, 1);
+            filters.values.insert("destination", key.clone());
+            assert_eq!(filters.results(&data, false).cards, [&data["cards"][index]]);
+        }
+        data["settings"]["name"] = json!("Laptop");
+        data["settings"]["emoji"] = json!("🍎");
+        filters.query = "🍎 laptop".into();
+        let renamed = filters.results(&data, false);
+        assert_eq!(renamed.cards, [&data["cards"][4]]);
+        assert_eq!(
+            renamed.label("destination", &filters.values["destination"]),
+            "🍎 Laptop · macOS · Codex"
+        );
     }
 
     #[test]
