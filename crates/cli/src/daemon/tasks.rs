@@ -160,6 +160,18 @@ impl App {
     }
 
     pub(super) fn claim(&self, p: &Value, actor: &Value, transfer: bool) -> Result<Value> {
+        self.claim_with_pr_lookup(p, actor, transfer, |repo, number| {
+            self.github.with_client(|client| client.state(repo, number))
+        })
+    }
+
+    pub(super) fn claim_with_pr_lookup(
+        &self,
+        p: &Value,
+        actor: &Value,
+        transfer: bool,
+        lookup_pr: impl FnOnce(&str, u64) -> Result<Value>,
+    ) -> Result<Value> {
         let requested = canonical(text(p, "card")?)?;
         let mut id = requested.clone();
         let resume = p["resume"] == true;
@@ -219,12 +231,49 @@ impl App {
             id = key.to_owned();
         }
         let pr = fields["pr"].is_number() || fields["kind"] == "pr";
+        // A manually linked PR may be missing from the Issue's closing
+        // references even while open. Check that PR itself outside the lock.
+        let unlink = if !pr
+            && id == requested
+            && current["kind"] == "issue"
+            && current["holder"].is_null()
+            && let Some(number) = current["pr"].as_u64()
+        {
+            let repo = if current["pr_repo"].is_null() {
+                text(&current, "repo")?
+            } else {
+                text(&current, "pr_repo")?
+            };
+            let linked = lookup_pr(repo, number)?;
+            linked["kind"] == "pr"
+                && linked["number"] == number
+                && linked["repo"]
+                    .as_str()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+                && matches!(linked["state"].as_str(), Some("closed" | "merged"))
+        } else {
+            false
+        };
         let proposal = {
             let mut s = self.shared.lock();
             if pr && let Some(reply) = pr_blocker(&s, &requested, &id, actor)? {
                 return Ok(reply);
             }
             let mut c = s.lookup(&id)?;
+            if unlink {
+                if c != current {
+                    return Ok(denied(
+                        &id,
+                        &c["holder"],
+                        "Card changed while checking the PR",
+                    ));
+                }
+                c = s.write(
+                    &c,
+                    actor,
+                    json!({"op":"patch","fields":{"pr":null,"pr_repo":null}}),
+                )?;
+            }
             s.decorate(&mut c, &peers);
             if c["kind"] == "issue"
                 && let Some(link) = c["pr"].as_u64()
@@ -288,6 +337,7 @@ impl App {
         if generation(&c) != proposal["base"].as_u64().unwrap()
             || c["stamp"] != proposal["owner"]
             || c["approval_hash"] != proposal["approval_hash"]
+            || (unlink && c["pr"].is_number())
             || c["status"] == "done"
         {
             return Ok(denied(&id, &c["holder"], "Card changed during vote"));
