@@ -1,0 +1,19 @@
+[package]
+name = "peglane-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+emojis = "0.9.1"
+getrandom = { version = "0.4.4", features = ["std"] }
+if-addrs = "0.16"
+serde.workspace = true
+serde_json.workspace = true
+snow = "0.10.3"
+tempfile.workspace = true

@@ -1,0 +1,4 @@
+crates/cli
+crates/core
+crates/desktop
+crates/net

@@ -1,0 +1,501 @@
+mod config;
+mod sync;
+mod tasks;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    agents::{self, Agent},
+    github, home, ipc,
+    sessions::{self, Sessions},
+    setup, skill,
+};
+use anyhow::{Context, Result, bail, ensure};
+use peglane_core::{
+    Arbiter, Ballots, Stamp, Store, addressed, canonical, display, generation, github_id, now,
+    same, visible,
+};
+use peglane_net::{Handler, Network, Peer};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    io::Write,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, RwLock},
+    thread,
+    time::Duration,
+};
+
+pub(crate) fn saved_agent_folders() -> Result<Value> {
+    Ok(config::read(&home()?)?["agent_folders"].take())
+}
+
+struct State {
+    store: Store,
+    ballots: Ballots,
+    sessions: Sessions,
+    remote: HashMap<String, Vec<Value>>,
+    announced: HashMap<String, HashSet<String>>,
+    last_reply: HashMap<(String, String), Value>,
+    settings: Value,
+    paused: bool,
+    errors: HashMap<String, String>,
+}
+
+struct Shared(Mutex<State>);
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct App {
+    home: PathBuf,
+    github: github::Account,
+    shared: Arc<Shared>,
+    network: RwLock<Arc<Network>>,
+    refresh_lock: Mutex<()>,
+}
+
+impl State {
+    fn lookup(&self, id: &str) -> Result<Value> {
+        if let Some(c) = self.store.get(id)? {
+            return Ok(c);
+        }
+        if id.starts_with("gh:") {
+            for c in self.store.cards()? {
+                if c["pr"].as_u64().is_some_and(|pr| github_id(&c, pr) == id) {
+                    return Ok(c);
+                }
+            }
+        }
+        Ok(Value::Null)
+    }
+
+    fn card(&self, p: &Value) -> Result<Value> {
+        let id = canonical(p["card"].as_str().context("Expected card ID")?)?;
+        let c = self.lookup(&id)?;
+        ensure!(!c.is_null(), "Card not found");
+        Ok(c)
+    }
+
+    fn write(&mut self, c: &Value, actor: &Value, mut a: Value) -> Result<Value> {
+        let id = c["id"].as_str().context("Missing card ID")?;
+        a["at"] = json!(now());
+        a["author"] = json!(display(actor));
+        a["base"] = json!(generation(c));
+        a["owner"] = c["stamp"].clone();
+        self.store.append(id, a)?;
+        self.store.get(id)?.context("Card not found")
+    }
+
+    /// Use ephemeral presence for activity, and durable events only for run
+    /// transitions. An offline peer is not evidence that a process has exited.
+    fn decorate(&self, c: &mut Value, peers: &[Peer]) {
+        if !c["holder"].is_object() {
+            return;
+        }
+        let h = &mut c["holder"];
+        let id = h["node_id"].as_str().unwrap_or_default();
+        let sessions = if self.settings["node_id"] == id {
+            self.sessions.list()
+        } else if peers.iter().any(|p| p.online && p.node_id == id) {
+            self.remote.get(id).cloned().unwrap_or_default()
+        } else {
+            h["state"] = json!("offline");
+            return;
+        };
+        if let Some(current) = sessions.iter().find(|s| same(s, h)) {
+            for field in ["state", "node", "branch", "account", "display_name"] {
+                h[field] = current[field].clone();
+            }
+        } else {
+            h["state"] = json!("interrupted");
+        }
+    }
+
+    fn observe_run(&mut self, h: &Value) -> Result<()> {
+        if h["state"] == "interrupted" {
+            return Ok(());
+        }
+        for c in self.store.cards()? {
+            let old = &c["holder"];
+            if old["node_id"] != self.settings["node_id"] || old.is_null() {
+                continue;
+            }
+            let provisional = old["session"] == old["run_id"] || old["state"] == "starting";
+            if (same(h, old) && h["run_id"] != old["run_id"] && h["state"] != "interrupted")
+                || (h["run_id"] == old["run_id"]
+                    && provisional
+                    && (old["session"] != h["session"] || old["state"] == "starting"))
+            {
+                self.write(&c, h, json!({"op":"rebind","holder":h}))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn expire(&mut self, h: &Value) -> Result<()> {
+        for c in self.store.cards()? {
+            if c["holder"]["run_id"] == h["run_id"] && c["holder"]["state"] == "starting" {
+                let stamp = self.store.stamp();
+                self.write(
+                    &c,
+                    h,
+                    json!({"op":"cancel","note":"Launch cancelled","stamp":stamp}),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl App {
+    fn net(&self) -> Arc<Network> {
+        self.network.read().unwrap().clone()
+    }
+
+    fn configure(&self, patch: &Value) -> Result<Value> {
+        let mut net = self.network.write().unwrap();
+        let old = self.shared.lock().settings.clone();
+        let next = config::update(&old, patch)?;
+        let cfg = config::network(&self.home, &next)?;
+        let was_paused = self.shared.lock().paused;
+        net.shutdown();
+        let replacement = Network::start(cfg, self.shared.clone()).and_then(|replacement| {
+            config::save(&self.home, &next)?;
+            Ok(replacement)
+        });
+        match replacement {
+            Ok(replacement) => {
+                let mut state = self.shared.lock();
+                state.remote.clear();
+                state.settings = next;
+                *net = Arc::new(replacement);
+                net.set_paused(was_paused);
+                Ok(json!({"ok":true}))
+            }
+            Err(err) => {
+                *net = Arc::new(Network::start(
+                    config::network(&self.home, &old)?,
+                    self.shared.clone(),
+                )?);
+                net.set_paused(was_paused);
+                Err(err)
+            }
+        }
+    }
+
+    fn set_agent_folder(&self, p: &Value) -> Result<Value> {
+        let agent = Agent::from_provider(p["provider"].as_str().context("Missing provider")?)?;
+        // 設定変更と直列化し、同期の再起動やグループ参加は行わない。
+        let _guard = self.network.write().unwrap();
+        let mut next = self.shared.lock().settings.clone();
+        let saved = &mut next["agent_folders"][agent.provider()];
+        *saved = agents::edit_folders(agent, saved, p, &self.home)?;
+        config::save(&self.home, &next)?;
+        self.shared.lock().settings = next;
+        Ok(json!({"ok":true}))
+    }
+
+    fn snapshot(&self, method: &str, p: &Value, actor: &Value) -> Result<Value> {
+        let net = self.net();
+        let peers = net.peers();
+        let mut s = self.shared.lock();
+        let mut warnings = net.warnings();
+        warnings.extend(s.errors.values().cloned());
+        if method == "whoami" {
+            return Ok(
+                json!({"ok":true,"session":actor,"peers":peers,"port":net.port(),"warnings":warnings,"paused":s.paused}),
+            );
+        }
+        let desktop = method == "snapshot";
+        let mut cards = vec![];
+        let stored = s.store.cards()?;
+        let feeds = sync::created_feeds(&stored, s.settings["node_id"].as_str().unwrap());
+        for mut c in stored {
+            if c["kind"] == "sync"
+                || c["status"] == "todo"
+                    && c["created_feed"]
+                        .as_str()
+                        .is_some_and(|login| c["created_hidden"] == true || !feeds.contains(login))
+            {
+                continue;
+            }
+            if c["status"] == "done"
+                && c["updated_at"]
+                    .as_str()
+                    .and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok())
+                    .is_some_and(|t| chrono::Utc::now() - t > chrono::Duration::days(30))
+            {
+                continue;
+            }
+            if !desktop {
+                let Some(filtered) = visible(c, actor) else {
+                    continue;
+                };
+                c = filtered;
+            }
+            let mine = same(actor, &c["holder"]);
+            let mine_to = addressed(&c["to"], actor);
+            if p["repo"].as_str().is_some_and(|repo| {
+                !c["repo"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .eq_ignore_ascii_case(repo)
+            }) || p["column"]
+                .as_str()
+                .is_some_and(|column| c["status"] != column)
+                || p["mine"] == true && !mine
+                || p["to_me"] == true && !mine_to
+            {
+                continue;
+            }
+            if method == "inbox" {
+                let incoming = c["kind"] == "request"
+                    && c["approved"] == true
+                    && c["status"] == "todo"
+                    && mine_to;
+                let handoff =
+                    c["handoff"]["approved"] == true && addressed(&c["handoff"]["to"], actor);
+                let mut unread = false;
+                if mine || same(actor, &c["creator"]) {
+                    let me = display(actor);
+                    if let Some(entry) = c["thread"].as_array().and_then(|t| {
+                        t.iter().rev().find(|v| {
+                            matches!(v["op"].as_str(), Some("patch" | "comment"))
+                                && v["author"] != me
+                        })
+                    }) {
+                        let key = (
+                            actor["run_id"].as_str().unwrap_or_default().to_string(),
+                            c["id"].to_string(),
+                        );
+                        unread = s.last_reply.get(&key) != Some(entry);
+                        if unread {
+                            s.last_reply.insert(key, entry.clone());
+                        }
+                    }
+                }
+                if !(incoming || handoff || unread || peglane_core::in_conflict(&c, actor)) {
+                    continue;
+                }
+            }
+            s.decorate(&mut c, &peers);
+            c["mine"] = json!(mine);
+            c.as_object_mut().unwrap().remove("previous");
+            cards.push(c);
+        }
+        if method == "hook" {
+            let run = actor["run_id"].as_str().context("Missing run")?;
+            if p["event"] == "SessionEnd" {
+                s.announced.remove(run);
+                s.last_reply.retain(|(r, _), _| r != run);
+            }
+            if !matches!(
+                p["event"].as_str(),
+                Some("SessionStart" | "UserPromptSubmit")
+            ) {
+                return Ok(json!({"ok":true,"requests":[]}));
+            }
+            let seen = s.announced.entry(run.into()).or_default();
+            if p["event"] == "SessionStart" {
+                seen.clear();
+            }
+            let ids: Vec<_> = cards
+                .iter()
+                .filter(|c| {
+                    c["kind"] == "request"
+                        && c["status"] == "todo"
+                        && c["approved"] == true
+                        && addressed(&c["to"], actor)
+                })
+                .filter_map(|c| c["id"].as_str())
+                .filter(|id| seen.insert((*id).to_owned()))
+                .collect();
+            let conflict = cards.iter().any(|c| peglane_core::in_conflict(c, actor));
+            return Ok(json!({"ok":true,"requests":ids,"conflict":conflict}));
+        }
+        let mut result = json!({"ok":true,"cards":cards,"external_input":true});
+        if desktop {
+            let mut sessions = s.sessions.list();
+            for peer in peers.iter().filter(|p| p.online) {
+                if let Some(live) = s.remote.get(&peer.node_id) {
+                    sessions.extend_from_slice(live);
+                }
+            }
+            result["sessions"] = json!(sessions);
+            result["settings"] = s.settings.clone();
+            result["github"] = self.github.status();
+            result["peers"] = json!(peers);
+            result["paused"] = json!(s.paused);
+            result["warnings"] = json!(warnings);
+            drop(s);
+            let folders = result["settings"]
+                .as_object_mut()
+                .unwrap()
+                .remove("agent_folders")
+                .unwrap_or_default();
+            result["local_agents"] = agents::snapshot(&folders);
+        }
+        Ok(result)
+    }
+
+    fn dispatch(&self, pid: u32, method: &str, p: Value) -> Result<Value> {
+        ensure!(p.is_object(), "Expected named parameters");
+        let gui = sessions::is_desktop(pid);
+        if !gui
+            && !matches!(
+                method,
+                "whoami"
+                    | "hook"
+                    | "board_list"
+                    | "task_get"
+                    | "task_verify"
+                    | "task_claim"
+                    | "task_release"
+                    | "task_update"
+                    | "task_handoff"
+                    | "inbox"
+                    | "request_create"
+                    | "attachment_save"
+                    | "attachment_add"
+                    | "attach_git"
+                    | "fetch_git"
+            )
+        {
+            bail!("This action requires the Peglane desktop app");
+        }
+        match method {
+            "settings" => return self.configure(&p),
+            "snapshot" => return self.snapshot(method, &p, &Value::Null),
+            "set_agent_folder" => return self.set_agent_folder(&p),
+            "setup" | "install_skill" => {
+                let only = match p.get("provider") {
+                    None if method == "install_skill" => None,
+                    _ => Some(Agent::from_provider(
+                        p["provider"].as_str().context("Missing provider")?,
+                    )?),
+                };
+                let folders = self.shared.lock().settings["agent_folders"].clone();
+                let targets = agents::targets(only, &folders, p.get("folders"))?;
+                return if method == "setup" {
+                    setup::register(&targets)
+                } else {
+                    skill::install(&targets)
+                };
+            }
+            "pause" => {
+                let paused = p["paused"].as_bool().context("Missing paused")?;
+                self.shared.lock().paused = paused;
+                self.net().set_paused(paused);
+                return Ok(json!({"ok":true,"paused":paused}));
+            }
+            "github_connect" | "github_disconnect" => {
+                if method == "github_connect" {
+                    self.github.connect(&p)?;
+                } else {
+                    self.github.disconnect()?;
+                }
+                self.shared
+                    .lock()
+                    .errors
+                    .retain(|key, _| !key.contains('/'));
+                return Ok(json!({"ok":true,"github":self.github.status()}));
+            }
+            "refresh" => {
+                return self
+                    .github
+                    .with_client(|client| self.refresh_created(|| client.created()));
+            }
+            "launch" => return self.launch(&p),
+            _ => {}
+        }
+        let actor = {
+            let mut s = self.shared.lock();
+            let settings = s.settings.clone();
+            if gui {
+                json!({"node":settings["name"],"node_id":settings["node_id"],"provider":"human","session":"desktop","os":settings["os"]})
+            } else {
+                let actor = s.sessions.resolve(pid, &settings, &p, method == "hook");
+                ensure!(
+                    actor["session_conflict"] != true,
+                    "Session is active in another process"
+                );
+                s.observe_run(&actor)?;
+                actor
+            }
+        };
+        let result = match method {
+            "whoami" | "board_list" | "hook" | "inbox" => self.snapshot(method, &p, &actor),
+            "task_claim" => self.claim(&p, &actor, false),
+            "request_create" => self.create(&p, &actor, gui),
+            _ => self.task(method, &p, &actor, gui),
+        };
+        if !matches!(
+            method,
+            "whoami" | "board_list" | "inbox" | "task_get" | "task_verify" | "attachment_save"
+        ) {
+            self.net().notify();
+        }
+        result
+    }
+}
+
+pub fn run() -> Result<()> {
+    let dir = home()?;
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("daemon.lock"))?;
+    lock.try_lock()
+        .context("Peglane daemon is already running")?;
+    fs::create_dir_all(dir.join("logs"))?;
+    let settings = config::load(&dir)?;
+    let cfg = config::network(&dir, &settings)?;
+    let store = Store::open(&dir.join("state.sqlite"), &cfg.node_id)?;
+    let mut sessions = Sessions::default();
+    for c in store.cards()? {
+        if c["holder"]["node_id"] == cfg.node_id {
+            sessions.restore(&c["holder"]);
+        }
+    }
+    let shared = Arc::new(Shared(Mutex::new(State {
+        store,
+        sessions,
+        ballots: Ballots::default(),
+        remote: HashMap::new(),
+        announced: HashMap::new(),
+        last_reply: HashMap::new(),
+        settings,
+        paused: false,
+        errors: HashMap::new(),
+    })));
+    let network = Arc::new(Network::start(cfg, shared.clone())?);
+    let app = Arc::new(App {
+        github: github::Account::open(&dir),
+        home: dir.clone(),
+        shared,
+        network: RwLock::new(network),
+        refresh_lock: Mutex::new(()),
+    });
+    let mut log = File::options()
+        .append(true)
+        .create(true)
+        .open(dir.join("logs/daemon.log"))?;
+    writeln!(log, "{} listening on TCP {}", now(), app.net().port())?;
+    app.background();
+    ipc::serve(&dir, move |pid, method, params| {
+        Ok(app
+            .dispatch(pid, method, params)
+            .unwrap_or_else(|e| json!({"ok":false,"result":"denied","reason":format!("{e:#}")})))
+    })
+}

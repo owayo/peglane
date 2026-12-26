@@ -1,0 +1,212 @@
+use super::*;
+use serde_json::json;
+use std::sync::atomic::AtomicUsize;
+use tempfile::{TempDir, tempdir};
+
+#[derive(Default)]
+struct TestHandler {
+    outgoing: Mutex<Value>,
+    incoming: Mutex<Value>,
+    votes: AtomicUsize,
+}
+
+impl Handler for TestHandler {
+    fn summary(&self) -> Value {
+        json!({"highest": 1})
+    }
+
+    fn delta(&self, summary: Value) -> Result<Value> {
+        ensure!(summary["highest"] == 1);
+        Ok(self.outgoing.lock().unwrap().clone())
+    }
+
+    fn apply(&self, node_id: &str, delta: Value) -> Result<()> {
+        *self.incoming.lock().unwrap() = json!([node_id, delta]);
+        Ok(())
+    }
+
+    fn vote(&self, request: Value) -> Result<Value> {
+        self.votes.fetch_add(1, Ordering::Relaxed);
+        Ok(json!({"against":request}))
+    }
+}
+
+fn config(home: &TempDir, name: &str, peer: Option<&Network>) -> Config {
+    Config {
+        node_id: name.to_owned(),
+        name: name.to_owned(),
+        emoji: String::new(),
+        group_key: "9b".repeat(32),
+        port: 0,
+        discovery: false,
+        manual_peers: peer
+            .map(|p| format!("127.0.0.1:{}", p.port()))
+            .into_iter()
+            .collect(),
+        objects: home.path().join(name),
+        max_bytes: 256 * 1024,
+    }
+}
+
+fn wait_for(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for peer state"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn sync_votes_objects_and_offline_names() -> Result<()> {
+    let home = tempdir()?;
+    let a = Arc::new(TestHandler::default());
+    let b = Arc::new(TestHandler::default());
+    *a.outgoing.lock().unwrap() = json!({"card":"gh:x/y#1"});
+    *b.outgoing.lock().unwrap() = json!("a".repeat(90_000));
+    let win_cfg = config(&home, "Win", None);
+    let win = Network::start(win_cfg.clone(), a.clone())?;
+    let mut mac_cfg = config(&home, "Mac", Some(&win));
+    mac_cfg.emoji = "👩🏽‍💻".into();
+    let mac = Network::start(mac_cfg, b.clone())?;
+    wait_for(|| {
+        b.incoming.lock().unwrap()[1]["card"] == "gh:x/y#1"
+            && a.incoming.lock().unwrap()[1]
+                .as_str()
+                .is_some_and(|s| s.len() == 90_000)
+    });
+    assert_eq!(win.peers()[0].name, "Mac");
+    assert_eq!(win.peers()[0].emoji, "👩🏽‍💻");
+    let replies = win.vote(json!("claim"));
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].1, Some(json!({"against":"claim"})));
+    assert_eq!(b.votes.load(Ordering::Relaxed), 1);
+
+    let data = vec![99; 180_000];
+    let hash = blake3::hash(&data).to_hex().to_string();
+    let size = data.len() as u64;
+    let source = home.path().join("Win").join(&hash);
+    let dest = home.path().join("Mac").join(&hash);
+    fs::write(&source, vec![0; data.len()])?;
+    assert!(mac.fetch(&hash, size).is_err());
+    assert!(!dest.try_exists()?);
+    fs::write(&source, &data)?;
+    assert!(mac.fetch(&hash, size - 1).is_err());
+    assert!(mac.fetch(&hash, 256 * 1024 + 1).is_err());
+    assert!(mac.fetch("../.peers.json", 0).is_err());
+    mac.fetch(&hash, size)?;
+    assert_eq!(fs::read(&dest)?, data);
+
+    win.set_paused(true);
+    *a.outgoing.lock().unwrap() = json!("updated");
+    assert_eq!(win.vote(json!({}))[0].1, None);
+    win.set_paused(false);
+    win.notify();
+    wait_for(|| b.incoming.lock().unwrap()[1] == "updated");
+    mac.shutdown();
+    win.shutdown();
+    let rebooted = Network::start(win_cfg.clone(), a.clone())?;
+    assert_eq!(rebooted.peers()[0].name, "Mac");
+    assert_eq!(rebooted.peers()[0].emoji, "👩🏽‍💻");
+    assert!(!rebooted.peers()[0].online);
+    let mut new_group = win_cfg;
+    new_group.group_key = new_key()?;
+    assert!(Network::start(new_group, a)?.peers().is_empty());
+    Ok(())
+}
+
+#[test]
+fn mismatched_keys_and_duplicate_nodes_never_receive_votes() -> Result<()> {
+    let home = tempdir()?;
+    let server = Arc::new(TestHandler::default());
+    let win = Network::start(config(&home, "Win", None), server.clone())?;
+    let mut cfg = config(&home, "Mac", Some(&win));
+    cfg.group_key = new_key()?;
+    let mac = Network::start(cfg, Arc::new(TestHandler::default()))?;
+    assert_eq!(mac.vote(json!("claim"))[0].1, None);
+    assert!(win.peers().is_empty());
+    let mut cfg = config(&home, "Duplicate", Some(&win));
+    cfg.node_id = "Win".into();
+    let duplicate = Network::start(cfg, Arc::new(TestHandler::default()))?;
+    assert_eq!(duplicate.vote(json!("claim"))[0].1, None);
+    wait_for(|| !duplicate.warnings().is_empty() && !win.warnings().is_empty());
+    win.set_paused(false);
+    assert!(win.runtime.check_active().is_err());
+    assert!(duplicate.runtime.check_active().is_err());
+    assert_eq!(server.votes.load(Ordering::Relaxed), 0);
+    assert_eq!(*server.incoming.lock().unwrap(), Value::Null);
+    Ok(())
+}
+
+#[test]
+fn protocol_and_clock_warnings() -> Result<()> {
+    let home = tempdir()?;
+    let win = Network::start(config(&home, "Win", None), Arc::new(TestHandler::default()))?;
+    let mut remote = Hello {
+        version: VERSION + 1,
+        node_id: "mac".into(),
+        name: "Mac".into(),
+        emoji: String::new(),
+        port: PORT,
+        instance: new_key()?,
+        timestamp: now() - 301,
+    };
+    let local = &win.runtime;
+    let mut peers = win.runtime.peers.lock().unwrap();
+    assert!(
+        peers
+            .register(local, remote.clone(), Ipv4Addr::LOCALHOST)
+            .is_err()
+    );
+    assert!(peers.warnings()[0].contains("Update Peglane"));
+    remote.version = VERSION;
+    peers.register(local, remote.clone(), Ipv4Addr::LOCALHOST)?;
+    assert!(peers.warnings()[0].contains("Clock skew"));
+    remote.timestamp = now();
+    peers.register(local, remote, Ipv4Addr::LOCALHOST)?;
+    assert!(peers.warnings().is_empty());
+    Ok(())
+}
+
+#[test]
+fn old_peers_and_compound_emoji_are_supported() -> Result<()> {
+    let hello: Hello = serde_json::from_value(json!({
+        "version": VERSION, "node_id": "mac", "name": "Mac", "port": PORT,
+        "instance": "fixture", "timestamp": 1
+    }))?;
+    assert_eq!(hello.emoji, "");
+    assert!(serde_json::to_value(hello)?.get("emoji").is_none());
+    for emoji in ["", "🐈", "🇯🇵", "👩🏽‍💻"] {
+        assert!(valid_emoji(emoji));
+    }
+    for invalid in ["PC", "🐈🐕", "🥽\n", "\u{202e}"] {
+        assert!(!valid_emoji(invalid));
+    }
+    Ok(())
+}
+
+#[test]
+fn only_private_endpoints() {
+    for address in [
+        "10.2.3.4",
+        "127.0.0.1:8888",
+        "192.168.0.9",
+        "172.31.0.1",
+        "100.64.0.2",
+        "100.127.255.254",
+    ] {
+        assert!(endpoint(address).is_ok(), "{address}");
+    }
+    for address in [
+        "0.0.0.0",
+        "8.8.8.8",
+        "172.32.0.2",
+        "100.128.0.1",
+        "example.org",
+        "10.0.0.1:0",
+    ] {
+        assert!(endpoint(address).is_err(), "{address}");
+    }
+}

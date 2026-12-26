@@ -1,0 +1,316 @@
+//! Content-addressed files and explicit, commit-only Git transfers.
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::Path,
+    process::Command,
+};
+
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use tempfile::NamedTempFile;
+
+// Check the streamed bytes as well as the initial length. The source may grow mid-copy.
+fn copy(source: &Path, target: &mut File, limit: u64) -> Result<(String, u64)> {
+    ensure!(
+        source.symlink_metadata()?.is_file(),
+        "expected a regular file"
+    );
+    let mut file = File::open(source)?;
+    ensure!(
+        file.metadata()?.len() <= limit,
+        "attachment exceeds {limit} bytes"
+    );
+    let mut digest = blake3::Hasher::new();
+    let mut size = 0;
+    let mut buf = [0; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        ensure!(size <= limit, "attachment exceeds {limit} bytes");
+        digest.update(&buf[..n]);
+        target.write_all(&buf[..n])?;
+    }
+    target.sync_all()?;
+    Ok((digest.finalize().to_hex().to_string(), size))
+}
+
+pub fn add(home: &Path, path: &Path, limit: u64) -> Result<Value> {
+    let name = path
+        .file_name()
+        .context("missing file name")?
+        .to_string_lossy();
+    let dir = home.join("objects");
+    fs::create_dir_all(&dir)?;
+    let mut temp = NamedTempFile::new_in(&dir)?;
+    let (hash, size) = copy(path, temp.as_file_mut(), limit)?;
+    temp.persist(dir.join(&hash))?;
+    Ok(json!({ "name": name, "size": size, "hash": hash, "kind": "file" }))
+}
+
+pub fn save(home: &Path, attachment: &Value, destination: &Path, limit: u64) -> Result<()> {
+    let hash = attachment["hash"].as_str().context("missing hash")?;
+    ensure!(
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid hash"
+    );
+    let size = attachment["size"].as_u64().context("missing file size")?;
+    ensure!(size <= limit, "attachment exceeds {limit} bytes");
+    let mut temp = NamedTempFile::new_in(destination.parent().context("invalid destination")?)?;
+    let source = home.join("objects").join(hash);
+    let (actual, length) = copy(&source, temp.as_file_mut(), size)?;
+    ensure!(
+        length == size && actual == hash,
+        "attachment size or hash mismatch"
+    );
+    // Never use the sender's file name as a path or overwrite an existing local file.
+    temp.persist_noclobber(destination)?;
+    Ok(())
+}
+
+fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    let mut command = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output = command
+        .current_dir(cwd)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "--no-optional-locks",
+            "--no-replace-objects",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ])
+        .args(args)
+        .output()
+        .context("cannot run git")?;
+    ensure!(
+        output.status.success(),
+        "git {} failed: {}",
+        args[0],
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string())
+}
+
+fn commit(cwd: &Path, rev: &str) -> Result<String> {
+    ensure!(
+        !rev.is_empty() && !rev.starts_with('-'),
+        "expected a revision"
+    );
+    git(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+}
+
+pub fn attach_git(home: &Path, cwd: &Path, range: Option<&str>, limit: u64) -> Result<Value> {
+    let (base, tip) = if let Some(range) = range {
+        let (a, b) = range.split_once("..").context("expected --range A..B")?;
+        ensure!(
+            !b.starts_with('.') && !b.contains(".."),
+            "expected --range A..B"
+        );
+        (commit(cwd, a)?, commit(cwd, b)?)
+    } else {
+        let base = [
+            "@{upstream}",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/master",
+        ]
+        .into_iter()
+        .find_map(|rev| commit(cwd, rev).ok())
+        .context("no upstream found, specify --range A..B")?;
+        (base, commit(cwd, "HEAD")?)
+    };
+    let dirty = !git(cwd, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty();
+
+    // Git advertises named refs only. Give even a raw B commit a temporary HEAD
+    // without creating or deleting any refs in the user's repository.
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path();
+    let format = git(cwd, &["rev-parse", "--show-object-format"])?;
+    let objects = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+    )?;
+    ensure!(
+        !objects.contains(['\r', '\n']),
+        "unsupported Git object directory"
+    );
+    git(
+        repo,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--initial-branch=handoff",
+            &format!("--object-format={format}"),
+        ],
+    )?;
+    fs::write(repo.join("objects/info/alternates"), format!("{objects}\n"))?;
+    git(repo, &["update-ref", "HEAD", &tip])?;
+    git(
+        repo,
+        &[
+            "bundle",
+            "create",
+            "handoff.bundle",
+            "HEAD",
+            &format!("^{base}"),
+        ],
+    )?;
+    let mut result = add(home, &repo.join("handoff.bundle"), limit)?;
+    result["kind"] = json!("git");
+    result["tip"] = json!(tip);
+    if dirty {
+        result["warning"] = json!("Uncommitted changes are not included in the bundle.");
+    }
+    Ok(result)
+}
+
+pub fn fetch_git(
+    home: &Path,
+    cwd: &Path,
+    card: &str,
+    attachment: &Value,
+    limit: u64,
+) -> Result<String> {
+    ensure!(attachment["kind"] == "git", "not a Git bundle");
+    let tip = attachment["tip"]
+        .as_str()
+        .context("missing approved commit")?;
+    ensure!(
+        matches!(tip.len(), 40 | 64) && tip.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid commit ID"
+    );
+    let reference = format!("refs/peglane/{}/{tip}", card.replace(':', "-"));
+    git(cwd, &["check-ref-format", &reference])?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("handoff.bundle");
+    save(home, attachment, &path, limit)?;
+    let bundle = path.to_str().context("invalid temporary path")?;
+    git(cwd, &["bundle", "verify", "--quiet", bundle])?;
+    let heads = git(cwd, &["bundle", "list-heads", bundle])?;
+    ensure!(
+        heads == format!("{tip} HEAD"),
+        "bundle tip does not match approved commit"
+    );
+    // unbundle imports objects only. No FETCH_HEAD, branches, index, or worktree changes.
+    git(cwd, &["bundle", "unbundle", bundle])?;
+    ensure!(
+        git(cwd, &["cat-file", "-t", tip])? == "commit",
+        "bundle head is not a commit"
+    );
+    git(cwd, &["update-ref", "--no-deref", &reference, tip])?;
+    Ok(reference)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifies_files_before_publication_and_never_clobbers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let source = home.join("日本語.txt");
+        fs::write(&source, "abc")?;
+        assert!(add(home, &source, 2).is_err());
+        let mut meta = add(home, &source, 3)?;
+        let out = home.join("out");
+        save(home, &meta, &out, 3)?;
+        assert_eq!(fs::read(&out)?, b"abc");
+        assert!(save(home, &meta, &source, 3).is_err());
+        let bad = home.join("bad");
+        meta["size"] = json!(4);
+        assert!(save(home, &meta, &bad, 4).is_err());
+        meta["size"] = json!(3);
+        fs::write(
+            home.join("objects").join(meta["hash"].as_str().unwrap()),
+            "xyz",
+        )?;
+        assert!(save(home, &meta, &bad, 3).is_err());
+        meta["hash"] = json!("../日本語.txt");
+        assert!(save(home, &meta, &bad, 3).is_err());
+        assert!(!bad.try_exists()?);
+        Ok(())
+    }
+
+    fn make_commit(cwd: &Path, text: &str) -> Result<String> {
+        fs::write(cwd.join("file"), text)?;
+        git(cwd, &["add", "file"])?;
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                text,
+            ],
+        )?;
+        commit(cwd, "HEAD")
+    }
+
+    #[test]
+    fn transfers_only_approved_commits_to_a_private_ref() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let src = home.join("source repo");
+        let dst = home.join("target");
+        git(home, &["init", "--initial-branch=main", "source repo"])?;
+        let base = make_commit(&src, "base")?;
+        git(home, &["clone", "--no-local", "source repo", "target"])?;
+        let tip = make_commit(&src, "new")?;
+        fs::write(src.join("file"), "dirty")?;
+        let data = attach_git(home, &src, Some(&format!("{base}..{tip}")), 1024 * 1024)?;
+        assert_eq!(data["tip"], tip);
+        assert!(data["warning"].is_string());
+        let mut mismatch = data.clone();
+        mismatch["tip"] = json!(base);
+        assert!(fetch_git(home, &dst, "R1", &mismatch, 1024 * 1024).is_err());
+        let empty = home.join("empty");
+        git(home, &["init", "empty"])?;
+        assert!(fetch_git(home, &empty, "R1", &data, 1024 * 1024).is_err());
+        assert_eq!(git(&empty, &["for-each-ref", "refs/peglane"])?, "");
+        let reference = fetch_git(home, &dst, "gh:org/repo#8", &data, 1024 * 1024)?;
+        assert!(reference.starts_with("refs/peglane/"));
+        assert_eq!(commit(&dst, &reference)?, tip);
+        assert_eq!(commit(&dst, "HEAD")?, base);
+        assert_eq!(fs::read_to_string(dst.join("file"))?, "base");
+        assert_eq!(git(&dst, &["status", "--porcelain"])?, "");
+        Ok(())
+    }
+}

@@ -1,0 +1,290 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview the new version and verify packages without committing, tagging or publishing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  MISE_LOCKED: "1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  BINARY_NAME: peglane
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      MISE_DISABLE_TOOLS: "gh,make,github:tauri-apps/binary-releases"
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - name: Require the default branch for publication
+        if: ${{ !inputs.dry_run }}
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Run the release from $DEFAULT_BRANCH"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: ${{ !inputs.dry_run }}
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 14d
+          cache: false
+      - name: Bump the workspace version
+        id: bump
+        run: |
+          set -euo pipefail
+          YEAR=$(TZ=Asia/Tokyo date +%y)
+          MONTH=$(TZ=Asia/Tokyo date +%-m)
+          CURRENT=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+          COUNTER=100
+          if [[ "$CURRENT" =~ ^([0-9]{2,4})\.([0-9]{1,2})\.([0-9]+)$ ]]; then
+            if [[ "${BASH_REMATCH[1]#20}" == "$YEAR" && "${BASH_REMATCH[2]}" == "$MONTH" ]]; then
+              COUNTER=$((BASH_REMATCH[3] + 1))
+            fi
+          fi
+          VERSION="${YEAR}.${MONTH}.${COUNTER}"
+          TAG="v${VERSION}"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null; then
+            echo "::error::Tag $TAG already exists"
+            exit 1
+          elif [ "$?" -ne 2 ]; then
+            echo "::error::Could not check the remote tag"
+            exit 1
+          fi
+
+          sed -i '/^\[workspace\.package\]/,/^\[/ s/^version = .*/version = "'"$VERSION"'"/' Cargo.toml
+          cargo update --workspace --manifest-path Cargo.toml
+          cargo metadata --locked --no-deps --format-version 1 --manifest-path Cargo.toml |
+            jq -e --arg version "$VERSION" '(.packages | length > 0) and all(.packages[]; .version == $version)'
+          git diff -- Cargo.toml Cargo.lock
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Commit, tag and push atomically
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore(release): ${TAG}"
+          git tag -a "${TAG}" -m "${TAG}"
+          git push --atomic origin "HEAD:refs/heads/${DEFAULT_BRANCH}" "refs/tags/${TAG}"
+
+      # 試行では公開せずに同じ版の実行ファイルとインストーラーを検査する。
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ inputs.dry_run }}
+        with:
+          name: preview-version
+          path: |
+            Cargo.toml
+            Cargo.lock
+          if-no-files-found: error
+
+  build:
+    needs: prepare-release
+    env:
+      ZIP: peglane-${{ needs.prepare-release.outputs.version }}-${{ matrix.target }}.zip
+      TAR_GZ: peglane-${{ needs.prepare-release.outputs.version }}-${{ matrix.target }}.tar.gz
+      SETUP: peglane-${{ needs.prepare-release.outputs.version }}-windows-x64-setup.exe
+      PKG: peglane-${{ needs.prepare-release.outputs.version }}-macos-arm64.pkg
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !inputs.dry_run }}
+        with:
+          ref: refs/tags/${{ needs.prepare-release.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.dry_run }}
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ inputs.dry_run }}
+        with:
+          name: preview-version
+      - name: Provide unzip for mise when missing
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -CommandType Application -ErrorAction SilentlyContinue)) {
+            Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:GITHUB_WORKSPACE\scripts\mise-windows"
+          }
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 14d
+          cache: false
+      - run: rustup target add ${{ matrix.target }}
+      - name: Check native target
+        shell: bash
+        run: |
+          host=$(rustc -vV | awk '/^host:/ {print $2}')
+          test "$host" = "${{ matrix.target }}"
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --no-fail-fast
+      - run: cargo build --release --locked --workspace --target-dir target --target ${{ matrix.target }}
+      # 手元と同じ梱包スクリプトに CLI と GUI を一緒に渡す。
+      - name: Build and verify the Windows packages
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path target/release | Out-Null
+          foreach ($name in 'peglane.exe','peglane-desktop.exe') {
+            Copy-Item -LiteralPath "target/${{ matrix.target }}/release/$name" -Destination target/release
+          }
+          ./packaging/package-windows.ps1 bundle
+          ./packaging/package-windows.ps1 test-install
+      - name: Build and verify the macOS packages
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p target/release
+          cp target/${{ matrix.target }}/release/{peglane,peglane-desktop} target/release/
+          bash packaging/package-macos.sh bundle
+          bash packaging/package-macos.sh test-install
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/dist/${{ runner.os == 'Windows' && env.ZIP || env.TAR_GZ }}
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/dist/${{ runner.os == 'Windows' && env.SETUP || env.PKG }}
+          archive: false
+          if-no-files-found: error
+
+  installers:
+    needs: [prepare-release, build]
+    uses: ./.github/workflows/installers.yml
+    with:
+      version: ${{ needs.prepare-release.outputs.version }}
+      revision: ${{ inputs.dry_run && github.sha || format('refs/tags/{0}', needs.prepare-release.outputs.tag) }}
+      preview: ${{ inputs.dry_run }}
+
+  release:
+    needs: [prepare-release, build, installers]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare-release.outputs.version }}
+    outputs:
+      assets: ${{ steps.check.outputs.assets }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release
+          pattern: ${{ env.BINARY_NAME }}-${{ needs.prepare-release.outputs.version }}-*
+          merge-multiple: true
+          skip-decompress: true
+      - name: Verify all four packages and write SHA256SUMS
+        id: check
+        run: |
+          set -euo pipefail
+          cd release
+          expected=(
+            "peglane-${VERSION}-aarch64-apple-darwin.tar.gz"
+            "peglane-${VERSION}-macos-arm64.pkg"
+            "peglane-${VERSION}-x86_64-pc-windows-msvc.zip"
+            "peglane-${VERSION}-windows-x64-setup.exe"
+          )
+          shopt -s nullglob dotglob
+          files=(*)
+          test "${#files[@]}" -eq "${#expected[@]}"
+          for file in "${expected[@]}"; do
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+          done
+          sha256sum -- "${expected[@]}" > "SHA256SUMS-${VERSION}.txt"
+          sha256sum --check "SHA256SUMS-${VERSION}.txt"
+          echo "assets=${expected[*]} SHA256SUMS-${VERSION}.txt" >> "$GITHUB_OUTPUT"
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          name: ${{ needs.prepare-release.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: release/*
+          body: |
+            Run the Windows x64 setup EXE or the Apple Silicon PKG to install the desktop app and CLI and start the daemon at login. Quit Peglane and any active MCP clients before upgrading.
+
+            The installers are unsigned. The macOS app is ad-hoc signed and has not been notarized.
+
+            For a portable installation, extract the ZIP on Windows or the tar.gz archive on macOS. Check your download against SHA256SUMS-${{ env.VERSION }}.txt.
+      - name: Verify published names, sizes, states and digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets > "$RUNNER_TEMP/assets.json"
+          find release -type f -printf '%f %s uploaded\n' | LC_ALL=C sort > "$RUNNER_TEMP/expected.txt"
+          jq -r '.assets[] | "\(.name) \(.size) \(.state)"' "$RUNNER_TEMP/assets.json" | LC_ALL=C sort > "$RUNNER_TEMP/published.txt"
+          diff -u "$RUNNER_TEMP/expected.txt" "$RUNNER_TEMP/published.txt"
+          jq -r '.assets[] | select(.digest != null) | "\(.digest | ltrimstr("sha256:"))  \(.name)"' "$RUNNER_TEMP/assets.json" > "$RUNNER_TEMP/published.sha256"
+          if [ -s "$RUNNER_TEMP/published.sha256" ]; then
+            (cd release && sha256sum --check --strict --quiet "$RUNNER_TEMP/published.sha256")
+          else
+            echo "::warning::No published digests to compare"
+          fi
+
+  release-summary:
+    if: ${{ !cancelled() }}
+    needs: [prepare-release, build, installers, release]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.prepare-release.outputs.tag }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      PREPARE: ${{ needs.prepare-release.result }}
+      BUILD: ${{ needs.build.result }}
+      INSTALLERS: ${{ needs.installers.result }}
+      RELEASE: ${{ needs.release.result }}
+      ASSETS: ${{ needs.release.outputs.assets }}
+    steps:
+      - name: Summarize results
+        run: |
+          {
+            echo "## Peglane $TAG"
+            echo "Dry run — $DRY_RUN"
+            echo "Prepare — $PREPARE / Build — $BUILD / Installers — $INSTALLERS / Release — $RELEASE"
+            if [ "$RELEASE" = success ]; then
+              echo "[Release]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)"
+              read -r -a files <<< "$ASSETS"
+              for file in "${files[@]}"; do echo "- $file"; done
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

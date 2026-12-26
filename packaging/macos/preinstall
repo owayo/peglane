@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+[[ "$3" == / ]] || { echo "Install Peglane on the startup volume." >&2; exit 1; }
+app=/Applications/Peglane.app
+if [[ -L "$app" ]] || [[ -e "$app" && "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" != com.owayo.peglane ]]; then
+    echo "$app belongs to another application." >&2
+    exit 1
+fi
+if [[ -d $app && $(plutil -extract PeglaneLocalInstall raw "$app/Contents/Info.plist" 2>/dev/null) == true ]]; then
+    echo "Run make uninstall to remove the local installation first." >&2
+    exit 1
+fi
+link=/usr/local/bin/peglane
+if [[ -e "$link" || -L "$link" ]]; then
+    [[ -L "$link" && "$(readlink "$link")" == "$app/Contents/MacOS/peglane" ]] ||
+        { echo "Refusing to replace an existing $link." >&2; exit 1; }
+fi
+uid=$(stat -f '%u' /dev/console)
+[[ "$uid" -ge 501 ]] || { echo "Log into a desktop session first." >&2; exit 1; }
+job="gui/$uid/com.owayo.peglane.daemon"
+if launchctl print "$job" >/dev/null 2>&1; then
+    [[ -f "$app/Contents/MacOS/peglane" ]] || { echo "A conflicting LaunchAgent is loaded." >&2; exit 1; }
+    launchctl bootout "$job"
+fi

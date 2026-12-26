@@ -1,0 +1,335 @@
+diff --git a/resolve-github-issues/scripts/rgi.py b/resolve-github-issues/scripts/rgi.py
+--- a/resolve-github-issues/scripts/rgi.py
++++ b/resolve-github-issues/scripts/rgi.py
+@@ -61,4 +61,5 @@
+ import rgi_git  # noqa: E402
+ import rgi_github  # noqa: E402
++import rgi_peglane as lane  # noqa: E402
+ import rgi_scan  # noqa: E402
+ 
+@@ -454,6 +455,9 @@
+ 
+ 
+-def _issue_record(issue: dict, viewer_login: str, branches: dict, issue_dir: Path) -> dict:
++def _issue_record(issue: dict, viewer_login: str, branches: dict, issue_dir: Path, *, holder: str | None = None) -> dict:
+     cls = rgi_content.classify_issue(issue, viewer_login=viewer_login)
++    if holder:
++        cls["skip_reasons"] = [*cls["skip_reasons"], "peglane " + holder]
++        cls["status"] = "skip"
+     existing = branches.get(issue["number"]) or []
+     if existing:
+@@ -527,4 +531,5 @@
+             selected.append(issue)
+     branches = rgi_git.remote_issue_branches(_clone(state), [i["number"] for i in selected])
++    holders = lane.board(sess.repo, state.get("peglane", False))
+     out = {"candidate": [], "confirm": [], "skip": []}
+     added = []
+@@ -539,5 +544,6 @@
+             if key in unit_issues or (old and (old["status"] not in out or old.get("assign_pending"))):
+                 continue
+-            rec = _issue_record(issue, ctx["viewer_login"], branches, run_dir / "issues")
++            holder = holders.get(f"gh:{sess.repo}#{key}".lower())
++            rec = _issue_record(issue, ctx["viewer_login"], branches, run_dir / "issues", holder=holder)
+             if old is None:
+                 added.append(issue["number"])
+@@ -568,4 +574,5 @@
+         raise core.RgiError("bad_selection", "--prs は --issues・--label と併用しない", core.USAGE)
+     pr_numbers = _parse_numbers(args.prs) if args.prs else None
++    peglane = lane.start()
+     owner, name, clone = _resolve_target(args)
+     # rgi が clone した置き場 (_resolve_target が指定どおりの表記で作る) かどうかは、表記をそろえる前に決める
+@@ -589,4 +596,5 @@
+             "run_id": run_id,
+             "status": "starting",
++            "peglane": peglane,
+             "repo": {**ctx, "clone": str(clone)},
+             "account": {
+@@ -641,6 +649,8 @@
+         out = {"candidate": [], "confirm": [], "skip": []}
+         issue_dir.mkdir(parents=True, exist_ok=True)
++        holders = lane.board(sess.repo, peglane)
+         for issue in issues:
+-            rec = _issue_record(issue, ctx["viewer_login"], branches, issue_dir)
++            holder = holders.get(f"gh:{sess.repo}#{issue['number']}".lower())
++            rec = _issue_record(issue, ctx["viewer_login"], branches, issue_dir, holder=holder)
+             records[str(issue["number"])] = rec
+             out[rec["status"]].append(_issue_brief(rec))
+@@ -892,4 +902,5 @@
+                 )
+             if rec["status"] in ACTIVE_ISSUE_STATES:
++                lane.operate(state, [n], "verify")
+                 res.update(ok=True, note="すでに担当済み", assigned_by_run=rec["assigned_by_run"])
+                 results.append(res)
+@@ -914,4 +925,5 @@
+             if snap["linked_open_prs"]:
+                 raise core.RgiError("has_open_pr", f"#{n} に open の PR がある: {snap['linked_open_prs']}")
++            lane.claim(run_dir, state, n, snap)
+             if any(a.lower() == login.lower() for a in snap["assignees"]):
+                 # 前の assign が「付けた直後、記録する前」に止まっていたなら、付けたのはこの実行
+@@ -968,7 +980,13 @@
+             )
+             removed = False
++            claimed = str(n) in st.get("peglane_claims", {})
++            if claimed:
++                lane.operate(st, [n], "verify")
+             if added_by_run:
+                 rgi_github.remove_self_assignee(sess, n)
+                 removed = True
++            if claimed:
++                lane.operate(st, [n], "release", "--reason", "unassign")
++                del st["peglane_claims"][str(n)]
+             rec["status"] = "dropped"
+             rec["assigned_by_run"] = False
+@@ -1781,4 +1799,5 @@
+     _require_active(state)
+     unit = _unit(state, args.unit)
++    lane.operate(state, lane.numbers(unit), "verify")
+     if unit.get("rebase_pending"):
+         raise core.RgiError("rebase_pending", "記録したリベースを完了してから publish する")
+@@ -1974,4 +1993,5 @@
+     _require_active(state)
+     unit = _unit(state, args.unit)
++    lane.operate(state, lane.numbers(unit), "verify")
+     if unit["status"] not in ("published", "pr_open"):
+         raise core.RgiError("not_published", f"{args.unit} は {unit['status']}。publish を先に通す")
+@@ -2092,4 +2112,5 @@
+             st["issues"][str(n)]["status"] = "pr_open"
+         core.add_event(st, "pr", unit=args.unit, number=number, reused=existing is not None, problems=problems)
++    lane.operate(state, lane.numbers(unit), "update", "--pr", str(number))
+     core.emit(
+         {
+@@ -2393,4 +2414,5 @@
+     _require_active(state)
+     unit = _unit(state, args.unit)  # handoff / abandon で閉じた単位はマージしない
++    lane.operate(state, lane.numbers(unit), "verify")
+     if not unit.get("pr"):
+         raise core.RgiError("no_pr", f"{args.unit} にはまだ PR が無い", core.USAGE)
+@@ -2441,4 +2463,5 @@
+         u["cleanup"] = {"done": False}
+         core.add_event(st, "merge", unit=args.unit, pr=number, merge_commit=merged.get("merge_commit"))
++    lane.operate(state, lane.numbers(unit), "release", "--reason", "merge")
+     return _after_merge(run_dir, args.unit, sess)
+ 
+@@ -2459,4 +2482,5 @@
+             st["issues"][str(n)]["status"] = "abandoned"
+         core.add_event(st, "abandon", unit=args.unit, reason=args.reason)
++    lane.operate(state, lane.numbers(unit), "release", "--reason", "abandon")
+     # クローンをデフォルトブランチへ戻す。未コミットの変更や作りかけのファイルがあれば戻さずに残す (破棄しない)
+     cleanup = _cleanup_unit(run_dir, args.unit)
+diff --git a/resolve-github-issues/scripts/rgi_existing.py b/resolve-github-issues/scripts/rgi_existing.py
+--- a/resolve-github-issues/scripts/rgi_existing.py
++++ b/resolve-github-issues/scripts/rgi_existing.py
+@@ -144,4 +144,5 @@
+     if existing and existing["status"] != "creating" and not reopen:
+         api._unit(state, key)
++        api.lane.operate(state, [args.pr], "verify")
+         if view["head_sha"] != existing["published_sha"]:
+             raise core.RgiError("remote_moved", "取り込み後に PR の head が変わった。上書きしない")
+@@ -171,4 +172,5 @@
+     problems += api._closing_problems(view, draft_unit, partial)[0]
+     records = _issue_records(api, state, sess, numbers, run_dir, key, args.pr)
++    api.lane.claim(run_dir, state, args.pr, view, pr=True)
+     repo = api._clone(state)
+     if existing:
+@@ -428,4 +430,5 @@
+     run_dir, state, sess = _context(args, api)
+     unit = api._unit(state, args.unit)
++    api.lane.operate(state, api.lane.numbers(unit), "verify")
+     if not unit.get("pr"):
+         raise core.RgiError("no_pr", "先に PR を作るか取り込む")
+@@ -466,4 +469,5 @@
+     run_dir, state, sess = _context(args, api)
+     unit = api._unit(state, args.unit)
++    api.lane.operate(state, api.lane.numbers(unit), "verify")
+     if not unit.get("pr"):
+         raise core.RgiError("no_pr", "先に PR を作るか取り込む")
+diff --git a/resolve-github-issues/scripts/rgi_peglane.py b/resolve-github-issues/scripts/rgi_peglane.py
+new file mode 100644
+--- /dev/null
++++ b/resolve-github-issues/scripts/rgi_peglane.py
+@@ -0,0 +1,130 @@
++"""Peglane の導入済み端末では、着手の確認が取れたときだけ GitHub に書く。"""
++
++from __future__ import annotations
++
++import json
++import os
++from pathlib import Path
++
++import rgi_core as core
++
++
++def _executable() -> str | None:
++    # Windows でも作業中のリポジトリや相対 PATH からプログラムを拾わない。
++    name = "peglane.exe" if os.name == "nt" else "peglane"
++    for folder in os.get_exec_path():
++        path = Path(folder) / name
++        if path.is_absolute() and path.is_file() and os.access(path, os.X_OK):
++            return str(path)
++    return None
++
++
++def _call(command: str, *args: str) -> dict:
++    exe = _executable()
++    if not exe:
++        raise core.RgiError("peglane_missing", "開始時に使った peglane が PATH にない", core.ENV_ERROR)
++    proc = core.run([exe, command, *args, "--json"], timeout=45)
++    try:
++        reply = json.loads(proc.stdout)
++    except ValueError as e:
++        raise core.RgiError("peglane_invalid", "peglane の応答を読めない", core.ENV_ERROR) from e
++    if isinstance(reply, dict):
++        if proc.ok and reply.get("ok") is True:
++            return reply
++        if proc.returncode == 1 and reply.get("result") in ("denied", "needs_confirmation"):
++            if command == "claim":
++                return reply
++            raise core.RgiError("peglane_lost", "着手者か世代が変わった。作業を止め、ボードを確認する")
++    raise core.RgiError(
++        "peglane_unavailable", f"peglane {command} が失敗した。peglane status で接続を確認する", core.ENV_ERROR
++    )
++
++
++def start() -> bool:
++    if not _executable():
++        return False
++    _call("status")
++    return True
++
++
++def _holder(holder: dict) -> str:
++    return f"{holder.get('node')} · {holder.get('provider')} · {str(holder.get('session', ''))[:4]}"
++
++
++def board(repo: str, enabled: bool) -> dict[str, str]:
++    if not enabled:
++        return {}
++    cards = _call("board", "--repo", repo).get("cards")
++    if not isinstance(cards, list) or not all(isinstance(c, dict) and isinstance(c.get("id"), str) for c in cards):
++        raise core.RgiError("peglane_invalid", "ボードを確認できない", core.ENV_ERROR)
++    return {
++        c["id"].lower(): _holder(c["holder"]) for c in cards if isinstance(c.get("holder"), dict) and not c.get("mine")
++    }
++
++
++def _card(state: dict, n: int) -> str:
++    return f"gh:{state['repo']['owner']}/{state['repo']['name']}#{n}".lower()
++
++
++def claim(run_dir: Path, state: dict, n: int, snapshot: dict, *, pr: bool = False) -> None:
++    if not state.get("peglane"):
++        return
++    if str(n) in state.get("peglane_claims", {}):
++        operate(state, [n], "verify")
++        return
++    login = state["account"]["login"]
++    assignees = snapshot["assignees"]
++    assignee = "none"
++    if assignees:
++        assignee = "self" if all(a.casefold() == login.casefold() for a in assignees) else "other"
++    gh = {"state": snapshot["state"].lower(), "assignee": assignee, "kind": "pr" if pr else "issue"}
++    info = snapshot if pr else state["issues"][str(n)]
++    gh.update(title=info.get("title"), labels=info.get("labels", []), assignees=assignees)
++    if pr:
++        gh["issue"] = next(iter(snapshot["closing_issues"]), None)
++    else:
++        gh["pr"] = next((p["number"] for p in snapshot["linked_open_prs"]), None)
++        gh["branch"] = bool(state["issues"][str(n)].get("remote_branches"))
++    card = _card(state, n)
++    reply = _call("claim", card, "--github-state", json.dumps(gh))
++    result = reply.get("result")
++    if result in ("denied", "needs_confirmation"):
++        confirm = result == "needs_confirmation"
++        reason = "別の PC の作業や担当が残っていないか利用者に確認する" if confirm else "着手不可"
++        if isinstance(reply.get("holder"), dict):
++            reason += " " + _holder(reply["holder"])
++        if not pr:
++            with core.state_transaction(run_dir) as st:
++                rec = st["issues"][str(n)]
++                rec["status"] = "confirm" if confirm else "skip"
++                rec[rec["status"] + "_reasons"] = ["peglane " + reason]
++        raise core.RgiError("peglane_" + result, f"#{n} {reason}")
++    generation = reply.get("generation")
++    canonical = reply.get("card")
++    if (
++        result != "granted"
++        or reply.get("ok") is not True
++        or type(generation) is not int
++        or generation < 1
++        or not isinstance(canonical, str)
++        or (canonical != card and (not pr or not gh["issue"] or canonical != _card(state, gh["issue"])))
++    ):
++        raise core.RgiError("peglane_invalid", "着手の確認が取れない", core.ENV_ERROR)
++    with core.state_transaction(run_dir) as st:
++        st.setdefault("peglane_claims", {})[str(n)] = {"id": canonical, "generation": generation}
++    if reply.get("unconfirmed"):
++        core.warn(f"#{n} 未確認の PC {reply['unconfirmed']}")
++
++
++def numbers(unit: dict) -> list[int]:
++    return [unit["pr"]["number"]] if unit.get("adopted") else unit["issues"]
++
++
++def operate(state: dict, targets: list[int], command: str, *args: str) -> None:
++    if not state.get("peglane"):
++        return
++    for n in targets:
++        record = state.get("peglane_claims", {}).get(str(n))
++        if not record:
++            raise core.RgiError("peglane_missing_claim", f"#{n} の着手記録がない。ボードを確認する")
++        _call(command, record["id"], "--generation", str(record["generation"]), *args)
+diff --git a/resolve-github-issues/scripts/tests/test_cli.py b/resolve-github-issues/scripts/tests/test_cli.py
+--- a/resolve-github-issues/scripts/tests/test_cli.py
++++ b/resolve-github-issues/scripts/tests/test_cli.py
+@@ -338,4 +338,5 @@
+ 
+         patches = [
++            mock.patch.object(rgi.lane, "_executable", return_value=None),
+             mock.patch.object(rgi, "_resolve_target", return_value=(OWNER, NAME, self.sb.clone)),
+             mock.patch.object(rgi.rgi_accounts, "account_for", return_value=account),
+@@ -868,4 +869,45 @@
+         code, out = self.cli("refresh", "--run", run)
+         self.assertEqual(out["error"]["code"], "lock_lost", out)
++
++    def test_peglane_daemon_down_stops_start(self) -> None:
++        with mock.patch.object(rgi.lane, "_executable", return_value="peglane"):
++            with mock.patch.object(core, "run", return_value=core.Proc([], 3, '{"ok":false}', "")):
++                code, out = self.cli("start")
++        self.assertEqual(code, core.ENV_ERROR, out)
++        self.assertEqual(out["error"]["code"], "peglane_unavailable")
++        self.assertEqual(self.gh.assignees[1], [])
++
++    def test_peglane_skips_owned_items_and_stops_before_assignment(self) -> None:
++        holder = {"node": "Mac", "provider": "codex", "session": "abcd1234"}
++        board = {"ok": True, "cards": [{"id": "gh:acme/widgets#2", "holder": holder, "mine": False}]}
++        replies = [{"ok": True}, board, {"ok": False, "result": "denied", "holder": holder}]
++        with mock.patch.object(rgi.lane, "_executable", return_value="peglane"):
++            with mock.patch.object(rgi.lane, "_call", side_effect=replies) as call:
++                code, start = self.cli("start")
++                self.assertEqual(code, core.OK, start)
++                self.assertEqual(start["skip"][0]["number"], 2)
++                self.assertIn("Mac", start["skip"][0]["reasons"][0])
++                code, out = self.cli("assign", "--run", start["run_id"], "1")
++                self.assertEqual(code, core.CHECK_FAILED, out)
++                self.assertEqual(out["results"][0]["error"]["code"], "peglane_denied")
++                self.assertEqual(self.gh.assignees[1], [])
++                self.assertEqual([c.args[0] for c in call.call_args_list], ["status", "board", "claim"])
++
++    def test_peglane_tracks_generation_through_merge(self) -> None:
++        def respond(command, *args):
++            if command == "claim":
++                self.assertEqual(self.gh.assignees[1], [])
++                return {"ok": True, "result": "granted", "generation": 7, "card": args[0]}
++            if command in ("verify", "release", "update"):
++                self.assertEqual(args[:3], ("gh:acme/widgets#1", "--generation", "7"))
++            return {"ok": True, "cards": []}
++
++        with mock.patch.object(rgi.lane, "_executable", return_value="peglane"):
++            with mock.patch.object(rgi.lane, "_call", side_effect=respond) as call:
++                self.do_unit(self.start(), 1, "add-negative", {"calc.py": CALC_FIXED})
++        self.assertEqual(
++            [c.args[0] for c in call.call_args_list],
++            ["status", "board", "claim", "verify", "verify", "update", "verify", "release"],
++        )
+ 
+     def test_two_issues_one_at_a_time(self) -> None:

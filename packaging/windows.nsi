@@ -1,0 +1,100 @@
+Unicode true
+!include "MUI2.nsh"
+!include "WordFunc.nsh"
+!include "x64.nsh"
+!include "LogicLib.nsh"
+
+!define APP "Peglane"
+!define ID "com.owayo.peglane"
+!define MUI_ICON "..\crates\desktop\assets\peglane.ico"
+!define MUI_UNICON "${MUI_ICON}"
+!define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\${ID}"
+!define AUMID "Software\Classes\AppUserModelId\${ID}"
+
+Name "${APP}"
+Caption "${APP} v${VERSION}"
+OutFile "${OUTPUT}"
+InstallDir "$LOCALAPPDATA\Programs\${APP}"
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+AllowSkipFiles off
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "${APP}"
+VIAddVersionKey "FileDescription" "Peglane Setup"
+VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "ProductVersion" "${VERSION}"
+VIAddVersionKey "LegalCopyright" "Peglane contributors"
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\peglane-desktop.exe"
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "Japanese"
+
+LangString Failed ${LANG_ENGLISH} "Close Peglane and its MCP sessions, then retry. Check the details for task or PATH errors."
+LangString Failed ${LANG_JAPANESE} "Peglane と MCP セッションを終了してから再試行してください。タスクと PATH のエラーは詳細画面で確認できます。"
+
+Function .onInit
+  ${IfNot} ${RunningX64}
+    MessageBox MB_OK|MB_ICONSTOP "Peglane requires 64-bit Windows." /SD IDOK
+    Abort
+  ${EndIf}
+  SetRegView 64
+  ReadRegStr $0 HKCU "${UNINSTALL}" "DisplayVersion"
+  ${If} $0 != ""
+    ${VersionCompare} "$0" "${VERSION}" $1
+    ${If} $1 == 1
+      MessageBox MB_OK|MB_ICONSTOP "A newer version of Peglane is installed." /SD IDOK
+      Abort
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+!macro UserIntegration action
+  InitPluginsDir
+  File /oname=$PLUGINSDIR\session.ps1 "session.ps1"
+  nsExec::ExecToLog '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\session.ps1" "${action}" "$INSTDIR"'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "$(Failed)" /SD IDOK
+    Abort
+  ${EndIf}
+  SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=3000
+!macroend
+
+Section "Install"
+  !insertmacro UserIntegration prepare
+  SetOutPath "$INSTDIR"
+  File "${BIN}\peglane.exe"
+  File "${BIN}\peglane-desktop.exe"
+  File "daemon.ps1"
+  File "..\LICENSE"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  CreateShortcut "$SMPROGRAMS\Peglane.lnk" "$INSTDIR\peglane-desktop.exe"
+  WriteRegStr HKCU "${AUMID}" "DisplayName" "Peglane"
+  WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "Peglane"
+  WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${UNINSTALL}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINSTALL}" "DisplayIcon" "$INSTDIR\peglane-desktop.exe"
+  WriteRegStr HKCU "${UNINSTALL}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegDWORD HKCU "${UNINSTALL}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINSTALL}" "NoRepair" 1
+  !insertmacro UserIntegration register
+SectionEnd
+
+Section "Uninstall"
+  SetRegView 64
+  !insertmacro UserIntegration unregister
+  Delete "$INSTDIR\peglane.exe"
+  Delete "$INSTDIR\peglane-desktop.exe"
+  Delete "$INSTDIR\daemon.ps1"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$SMPROGRAMS\Peglane.lnk"
+  DeleteRegKey HKCU "${AUMID}"
+  DeleteRegKey HKCU "${UNINSTALL}"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+SectionEnd

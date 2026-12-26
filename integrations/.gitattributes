@@ -1,0 +1,1 @@
+resolve-github-issues.patch -text whitespace=cr-at-eol,-blank-at-eol

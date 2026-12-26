@@ -1,0 +1,470 @@
+use super::*;
+use tempfile::TempDir;
+
+fn sandbox() -> Result<(App, TempDir)> {
+    sandbox_node("one")
+}
+
+fn sandbox_node(node: &str) -> Result<(App, TempDir)> {
+    let home = tempfile::tempdir()?;
+    let mut settings = config::load(home.path())?;
+    settings["discovery"] = json!(false);
+    settings["port"] = json!(0);
+    settings["name"] = json!("Desk");
+    settings["node_id"] = json!(node);
+    let store = Store::open(&home.path().join("state.sqlite"), node)?;
+    let net = config::network(home.path(), &settings)?;
+    let shared = Arc::new(Shared(Mutex::new(State {
+        store,
+        settings,
+        sessions: Sessions::default(),
+        ballots: Ballots::default(),
+        remote: HashMap::new(),
+        announced: HashMap::new(),
+        last_reply: HashMap::new(),
+        paused: false,
+        errors: HashMap::new(),
+    })));
+    let network = RwLock::new(Arc::new(Network::start(net, shared.clone())?));
+    Ok((
+        App {
+            github: github::Account::open(home.path()),
+            home: home.path().to_owned(),
+            shared,
+            network,
+            refresh_lock: Mutex::new(()),
+        },
+        home,
+    ))
+}
+
+#[test]
+fn github_credentials_are_desktop_only_and_optional() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let pid = std::process::id();
+    for method in ["github_connect", "github_disconnect", "refresh"] {
+        let error = app.dispatch(pid, method, json!({})).unwrap_err();
+        assert!(error.to_string().contains("requires the Peglane desktop"));
+    }
+    let snapshot = app.snapshot("snapshot", &json!({}), &Value::Null)?;
+    assert!(snapshot["github"]["login"].is_null());
+    assert!(
+        app.snapshot("board_list", &json!({}), &actor("test"))?
+            .get("github")
+            .is_none()
+    );
+    assert!(app.github.with_client(|_| Ok(())).is_err());
+    Ok(())
+}
+
+fn actor(session: &str) -> Value {
+    json!({"node":"Desk","node_id":"one","os":"windows","session":session,"provider":"codex",
+        "run_id":session,"cwd":"C:/sample","state":"active","since":now()})
+}
+
+fn authored(number: u64) -> Value {
+    json!({"repo":"Org/Repo", "number":number, "kind":"issue", "title":format!("Task {number}"),
+        "state":"open", "assignee":"none", "assignees":[], "branch":false, "pr":null})
+}
+
+fn board(app: &App) -> Result<Vec<Value>> {
+    let snapshot = app.snapshot("snapshot", &json!({}), &Value::Null)?;
+    Ok(serde_json::from_value(snapshot["cards"].clone())?)
+}
+
+#[test]
+fn agent_folders_are_local_persistent_and_independent_of_group_setup() -> Result<()> {
+    let (app, home) = sandbox()?;
+    let private = home.path().join(".claude-private");
+    let other = home.path().join(".codex-other");
+    fs::create_dir(&private)?;
+    fs::create_dir(&other)?;
+    let select = json!({"provider":"claude-code","folder":private});
+    let before = app.snapshot("snapshot", &json!({}), &Value::Null)?;
+    for method in ["set_agent_folder", "setup", "install_skill"] {
+        assert!(
+            app.dispatch(std::process::id(), method, select.clone())
+                .is_err()
+        );
+    }
+    for invalid in [
+        json!({"provider":"claude-code"}),
+        json!({"provider":"other","folder":private}),
+        json!({"provider":"codex","folder":"relative"}),
+        json!({"provider":"codex","folder":home.path()}),
+        json!({"provider":"codex","folder":home.path().join("settings.json")}),
+        json!({"provider":"codex","folder":home.path().join("missing")}),
+    ] {
+        assert!(app.set_agent_folder(&invalid).is_err());
+    }
+    app.set_agent_folder(&select)?;
+    app.set_agent_folder(&json!({"provider":"codex","folder":other}))?;
+    let current = app.snapshot("snapshot", &json!({}), &Value::Null)?;
+    assert_eq!(current["settings"], before["settings"]);
+    assert_eq!(
+        current["local_agents"]["claude-code"]["folder"],
+        json!(private)
+    );
+    assert_eq!(current["local_agents"]["claude-code"]["custom"], true);
+    assert_eq!(fs::read_dir(&private)?.count(), 0);
+    let persisted = config::read(home.path())?;
+    assert_eq!(persisted["agent_folders"]["claude-code"], json!(private));
+    assert_eq!(persisted["configured"], false);
+    let board = app.snapshot("board_list", &json!({}), &actor("local"))?;
+    assert!(board.get("local_agents").is_none());
+    assert!(board.get("settings").is_none());
+    app.set_agent_folder(&json!({"provider":"claude-code","folder":null}))?;
+    let reset = config::load(home.path())?;
+    assert!(reset["agent_folders"]["claude-code"].is_null());
+    assert_eq!(reset["agent_folders"]["codex"], json!(other));
+    Ok(())
+}
+
+#[test]
+fn adding_and_removing_profiles_preserves_existing_files_and_settings() -> Result<()> {
+    let (app, home) = sandbox()?;
+    let first = home.path().join("primary");
+    let second = home.path().join("other profile");
+    for folder in [&first, &second] {
+        fs::create_dir(folder)?;
+    }
+    fs::write(first.join("settings.json"), "existing")?;
+    let edit = |mut change: Value| {
+        change["provider"] = json!("claude-code");
+        app.set_agent_folder(&change)
+    };
+    let saved = || -> Result<Value> {
+        Ok(config::read(home.path())?["agent_folders"]["claude-code"].take())
+    };
+    edit(json!({"add":[first, first.join(".")]}))?;
+    assert_eq!(saved()?, json!([null, first]));
+    edit(json!({"remove":null}))?;
+    assert_eq!(saved()?, json!(first));
+    for invalid in [
+        json!({"add":[second, home.path()]}),
+        json!({"add":[second, "relative"]}),
+        json!({"add":[]}),
+        json!({"add":[second],"remove":first}),
+        json!({"remove":second}),
+    ] {
+        assert!(edit(invalid).is_err());
+        assert_eq!(saved()?, json!(first));
+    }
+    edit(json!({"add":[second, first, second]}))?;
+    assert!(edit(json!({"folder":null})).is_err());
+    assert_eq!(saved()?, json!([first, second]));
+    let snapshot = app.snapshot("snapshot", &json!({}), &Value::Null)?;
+    assert!(snapshot["settings"].get("agent_folders").is_none());
+    assert_eq!(
+        snapshot["local_agents"]["claude-code"]["folders"][1]["folder"],
+        json!(second)
+    );
+    assert_eq!(
+        snapshot["local_agents"]["codex"]["folders"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    edit(json!({"remove":first}))?;
+    assert_eq!(saved()?, json!(second));
+    assert_eq!(fs::read_to_string(first.join("settings.json"))?, "existing");
+    fs::remove_dir(&second)?;
+    edit(json!({"remove":second}))?;
+    assert_eq!(saved()?, Value::Null);
+    Ok(())
+}
+
+#[test]
+fn created_refresh_is_atomic_idempotent_and_reversible() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let mut other = authored(1);
+    other["repo"] = json!("Elsewhere/Project");
+    let mut assigned = authored(2);
+    assigned["assignee"] = json!("self");
+    let mut linked = authored(3);
+    linked["pr"] = json!(42);
+    let mut branch = authored(4);
+    branch["branch"] = json!(true);
+    let fetch = || {
+        Ok((
+            "Me".into(),
+            vec![
+                authored(1),
+                other.clone(),
+                authored(1),
+                assigned.clone(),
+                linked.clone(),
+                branch.clone(),
+            ],
+        ))
+    };
+    let reply = app.refresh_created(fetch)?;
+    assert_eq!(reply["login"], "Me");
+    assert_eq!(
+        reply["created_ids"],
+        json!(["gh:elsewhere/project#1", "gh:org/repo#1"])
+    );
+    let initial = board(&app)?;
+    assert_eq!(initial.len(), 2);
+    assert!(initial.iter().all(|c| c["status"] == "todo"));
+    let cursor = app.shared.lock().store.summary()?;
+    assert_eq!(app.refresh_created(fetch)?, reply);
+    assert!(app.refresh_created(|| bail!("incomplete page")).is_err());
+    let mut invalid = authored(9);
+    invalid["repo"] = json!("invalid");
+    assert!(
+        app.refresh_created(|| Ok(("Other".into(), vec![authored(5), invalid])))
+            .is_err()
+    );
+    assert_eq!(app.shared.lock().store.summary()?, cursor);
+    assert_eq!(board(&app)?, initial);
+
+    // One row disappeared and the other is now assigned. Neither is closed
+    // based on that information alone. Returning rows reuse the same key.
+    assigned["number"] = json!(1);
+    let reply = app.refresh_created(|| Ok(("ME".into(), vec![assigned])))?;
+    assert_eq!(reply["created_ids"], json!([]));
+    assert!(board(&app)?.is_empty());
+    let hidden = app.shared.lock().lookup("gh:org/repo#1")?;
+    assert_eq!(hidden["status"], "todo");
+    let mut changed = authored(1);
+    changed["title"] = json!("Renamed");
+    app.refresh_created(|| Ok(("me".into(), vec![changed])))?;
+    let reappeared = board(&app)?;
+    assert_eq!(reappeared.len(), 1);
+    assert_eq!(reappeared[0]["title"], "Renamed");
+    assert_eq!(reappeared[0]["id"], hidden["id"]);
+    Ok(())
+}
+
+#[test]
+fn created_refresh_protects_existing_work_and_monitoring() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let a = actor("first");
+    app.create(&json!({"title":"keep request"}), &a, true)?;
+    app.refresh_created(|| Ok(("me".into(), vec![authored(1), authored(2), authored(3)])))?;
+    {
+        let mut s = app.shared.lock();
+        for n in 3..=5 {
+            let mut data = authored(n);
+            if n == 5 {
+                data["state"] = json!("closed");
+            }
+            s.store.append(
+                &format!("gh:org/repo#{n}"),
+                json!({
+                    "op":"github", "fields":sync::github_fields("org/repo", n, &data), "at":now()
+                }),
+            )?;
+        }
+    }
+    let result = app.refresh_created(|| {
+        // Claims can arrive over IPC while GitHub is being queried.
+        for n in 1..=2 {
+            let p = json!({"card":format!("org/repo#{n}"),"github_state":authored(n)});
+            assert_eq!(app.claim(&p, &a, false)?["result"], "granted");
+        }
+        app.task(
+            "task_update",
+            &json!({"card":"org/repo#2","pr":42}),
+            &a,
+            false,
+        )?;
+        Ok(("me".into(), (1..=5).map(authored).collect()))
+    })?;
+    assert_eq!(
+        result["created_ids"],
+        json!(["gh:org/repo#3", "gh:org/repo#4"])
+    );
+    let before = board(&app)?;
+    app.refresh_created(|| Ok(("me".into(), vec![])))?;
+    assert_eq!(board(&app)?, before);
+    assert_eq!(before.len(), 6);
+    let s = app.shared.lock();
+    assert_eq!(s.lookup("gh:org/repo#1")?["holder"]["session"], "first");
+    assert_eq!(s.lookup("gh:org/repo#2")?["status"], "review");
+    assert_eq!(s.lookup("gh:org/repo#2")?["pr"], 42);
+    assert_eq!(s.lookup("gh:org/repo#5")?["status"], "done");
+    Ok(())
+}
+
+#[test]
+fn created_account_changes_are_scoped_to_the_refreshing_pc() -> Result<()> {
+    let (first, _a) = sandbox_node("one")?;
+    let (peer, _b) = sandbox_node("two")?;
+    let (passive, _c) = sandbox_node("three")?;
+    let replicate = |from: &App, to: &App| -> Result<()> {
+        let summary = to.shared.lock().store.summary()?;
+        let events = from.shared.lock().store.delta(&summary)?;
+        to.shared.lock().store.apply(events)
+    };
+    first.refresh_created(|| Ok(("alice".into(), vec![authored(1)])))?;
+    replicate(&first, &peer)?;
+    assert_eq!(board(&peer)?[0]["number"], 1);
+    first.refresh_created(|| Ok(("bob".into(), vec![authored(2)])))?;
+    replicate(&first, &passive)?;
+    assert_eq!(board(&passive)?.len(), 1);
+    assert_eq!(board(&passive)?[0]["number"], 2);
+    peer.refresh_created(|| Ok(("alice".into(), vec![authored(1)])))?;
+    replicate(&peer, &first)?;
+    replicate(&first, &peer)?;
+    replicate(&first, &passive)?;
+    assert_eq!(board(&first)?.len(), 1);
+    assert_eq!(board(&first)?[0]["number"], 2);
+    assert_eq!(board(&peer)?.len(), 1);
+    assert_eq!(board(&peer)?[0]["number"], 1);
+    assert_eq!(board(&passive)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn approval_covers_exact_version_and_hook_only_announces_new_ids() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let (a, b) = (actor("first"), actor("second"));
+    let created = app.create(
+        &json!({"title":"external text","body":"first","to":{"os":"windows"}}),
+        &a,
+        false,
+    )?;
+    let card = json!({"card":created["card"]});
+    let request = |event: &str| {
+        app.snapshot("hook", &json!({"event":event}), &b).unwrap()["requests"].clone()
+    };
+    assert_eq!(request("SessionStart"), json!([]));
+    assert!(app.task("task_get", &card, &b, false).is_err());
+    assert_eq!(app.claim(&card, &b, false)?["ok"], false);
+    let old = app.shared.lock().card(&card)?;
+    let approval = json!({"card":created["card"],"approval_hash":old["approval_hash"]});
+    assert!(
+        app.dispatch(std::process::id(), "approve", approval.clone())
+            .is_err()
+    );
+    assert!(
+        app.dispatch(std::process::id(), "install_skill", json!({}))
+            .is_err()
+    );
+    app.task("approve", &approval, &a, true)?;
+    assert_eq!(request("UserPromptSubmit"), json!([created["card"]]));
+    assert_eq!(request("UserPromptSubmit"), json!([]));
+    app.task(
+        "task_update",
+        &json!({"card":created["card"],"body":"edited"}),
+        &a,
+        false,
+    )?;
+    assert!(app.task("approve", &approval, &a, true).is_err());
+    assert!(app.task("task_get", &card, &b, false).is_err());
+    assert_eq!(app.snapshot("inbox", &json!({}), &b)?["cards"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn handoff_transfers_once_and_timeout_restores_the_original_owner() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let (a, b) = (actor("first"), actor("second"));
+    let p = json!({"card":"Octo/Repo#14","github_state":{"assignee":"none","state":"open"}});
+    let grant = app.claim(&p, &a, false)?;
+    assert_eq!(grant["result"], "granted");
+    assert_eq!(app.claim(&p, &b, false)?["result"], "denied");
+    let handoff = json!({"card":grant["card"],"note":"not approved yet","to":{"os":"windows"}});
+    app.task("task_handoff", &handoff, &a, false)?;
+    let show = app.task("task_get", &p, &b, false)?;
+    assert!(!show.to_string().contains("not approved yet"));
+    let c = app.shared.lock().card(&p)?;
+    let params =
+        json!({"card":grant["card"],"owner":c["stamp"],"approval_hash":c["approval_hash"]});
+    app.task("approve", &params, &a, true)?;
+    let mut starting = b.clone();
+    starting["state"] = json!("starting");
+    assert_eq!(app.claim(&params, &starting, true)?["result"], "granted");
+    app.shared.lock().expire(&starting)?;
+    let c = app.shared.lock().card(&p)?;
+    assert!(same(&a, &c["holder"]));
+    let params =
+        json!({"card":grant["card"],"owner":c["stamp"],"approval_hash":c["approval_hash"]});
+    assert_eq!(app.claim(&params, &b, true)?["result"], "granted");
+    for method in ["task_release", "task_update", "task_verify"] {
+        let response = app.task(
+            method,
+            &json!({"card":grant["card"],"generation":grant["generation"],"note":"obsolete"}),
+            &a,
+            false,
+        )?;
+        assert_eq!(response["result"], "denied");
+    }
+    assert_eq!(app.task("task_verify", &p, &b, false)?["ok"], true);
+    Ok(())
+}
+
+#[test]
+fn each_closing_issue_requires_its_own_claim_by_the_same_pr_holder() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let (a, b) = (actor("first"), actor("second"));
+    let pr = |n| json!({"card":"Octo/Repo#27","github_state":{"kind":"pr","issue":n,"assignee":"none","state":"open"}});
+    let first = app.claim(&pr(14), &a, false)?;
+    assert_eq!(first["card"], "gh:octo/repo#14");
+    assert_eq!(app.claim(&pr(15), &b, false)?["result"], "denied");
+    let next = app.claim(&pr(15), &a, false)?;
+    assert_eq!(next["card"], "gh:octo/repo#15");
+    assert_eq!(app.shared.lock().store.cards()?.len(), 2);
+    let blocked = json!({"card":"Octo/Repo#16","pr_id":"gh:octo/repo#27",
+        "holder":b, "base":0, "stamp":{"millis":1,"counter":0,"node":"other"}});
+    assert_eq!(app.shared.vote(blocked)?["result"], "denied");
+    let mut release = json!({"completed":true, "generation":first["generation"], "card":first["card"],
+        "github_state":{"state":"closed","kind":"issue","number":14}});
+    assert_eq!(
+        app.task("task_release", &release, &b, false)?["result"],
+        "denied"
+    );
+    release["generation"] = json!(0);
+    assert_eq!(
+        app.task("task_release", &release, &a, false)?["result"],
+        "denied"
+    );
+    release["generation"] = first["generation"].clone();
+    assert_eq!(app.task("task_release", &release, &a, false)?["ok"], true);
+    assert_eq!(app.task("task_verify", &next, &a, false)?["ok"], true);
+    assert_eq!(app.claim(&pr(16), &b, false)?["result"], "denied");
+    Ok(())
+}
+
+#[test]
+fn only_merged_pr_can_complete_a_standalone_pr_claim() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let a = actor("first");
+    let pr = json!({"card":"Octo/Repo#27","github_state":{"kind":"pr","assignee":"none","state":"open"}});
+    let mut p = app.claim(&pr, &a, false)?;
+    p["completed"] = json!(true);
+    p["github_state"] = json!({"state":"closed"});
+    assert_eq!(app.task("task_release", &p, &a, false)?["result"], "denied");
+    p["github_state"] = json!({"state":"MERGED","number":28});
+    assert!(app.task("task_release", &p, &a, false).is_err());
+    p["github_state"] = json!({"state":"MERGED","number":27});
+    assert_eq!(app.task("task_release", &p, &a, false)?["ok"], true);
+    assert_eq!(app.shared.lock().card(&p)?["status"], "done");
+    let request = app.create(&json!({"title":"test"}), &a, true)?;
+    let mut p = app.claim(&request, &a, false)?;
+    p["completed"] = json!(true);
+    p["github_state"] = json!({"state":"closed"});
+    assert_eq!(app.task("task_release", &p, &a, false)?["result"], "denied");
+    assert_eq!(app.task("task_verify", &p, &a, false)?["ok"], true);
+    Ok(())
+}
+
+#[test]
+fn pr_claim_by_same_session_stays_on_the_existing_issue() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let a = actor("first");
+    let issue = json!({"card":"Octo/Repo#14","github_state":{"assignee":"none","state":"open"}});
+    let pr = json!({"card":"Octo/Repo#27","github_state":{"kind":"pr","issue":14,"assignee":"self","state":"open"}});
+    let claim = app.claim(&issue, &a, false)?;
+    let result = app.claim(&pr, &a, false)?;
+    assert_eq!(result["card"], claim["card"]);
+    assert_eq!(result["generation"], claim["generation"]);
+    assert_eq!(app.task("task_verify", &pr, &a, false)?["ok"], true);
+    let cards = app.shared.lock().store.cards()?;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["status"], "review");
+    Ok(())
+}

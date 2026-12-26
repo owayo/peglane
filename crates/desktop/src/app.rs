@@ -1,0 +1,651 @@
+use crate::{model::*, tray};
+use gpui::{
+    App, Bounds, ClipboardItem, Context, Div, Entity, FontWeight, GraphicalEnvironment, KeyBinding,
+    PathPromptOptions, QuitMode, SharedString, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, WindowingRequest, actions, div, prelude::*, px, rgb, size,
+};
+use gpui_component::{
+    Disableable, Root, Sizable, Theme, ThemeMode,
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    switch::Switch,
+};
+use gpui_kit_assets::IconName;
+use rust_i18n::t;
+use serde_json::{Value, json};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+mod board;
+mod detail;
+mod forms;
+mod navigation;
+
+const APP_TITLE: &str = concat!("Peglane v", env!("CARGO_PKG_VERSION"));
+
+const BG: u32 = 0xf5f7fb;
+const WHITE: u32 = 0xffffff;
+const INK: u32 = 0x162537;
+const SUB: u32 = 0x536478;
+const LINE: u32 = 0xdbe3eb;
+const BLUE: u32 = 0x205dce;
+const TINT: u32 = 0xeaf2ff;
+const VIOLET: u32 = 0x6944b2;
+const TEAL: u32 = 0x007863;
+const RED: u32 = 0xb6332d;
+const AMBER: u32 = 0x975315;
+
+actions!(peglane, [Close, Quit]);
+
+pub fn run(login: bool) {
+    let app = gpui_platform::application()
+        .with_assets(gpui_kit_assets::AllAssets)
+        .with_quit_mode(QuitMode::Explicit);
+    let app = if login {
+        app.with_windowing(WindowingRequest::Headless)
+    } else {
+        app
+    };
+    let reopen = Rc::new(Cell::new(false));
+    let request = reopen.clone();
+    app.on_reopen(move |_| request.set(true));
+    app.run(move |cx| {
+        gpui_component::init(cx);
+        Theme::change(ThemeMode::Light, None, cx);
+        let theme = Theme::global_mut(cx);
+        theme.colors.primary = rgb(BLUE).into();
+        theme.colors.button_primary = rgb(BLUE).into();
+        theme.colors.button_primary_hover = rgb(0x1b50b4).into();
+        theme.colors.button_primary_active = rgb(0x184493).into();
+        theme.colors.button_primary_foreground = rgb(WHITE).into();
+        theme.colors.accent = rgb(TINT).into();
+        theme.colors.accent_foreground = rgb(BLUE).into();
+        theme.tokens = theme.colors.into();
+        Theme::sync_base(cx);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Close, cx| {
+            cx.defer(|cx| {
+                if let Some(window) = cx.active_window() {
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                }
+            });
+        });
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-w", Close, None),
+        ]);
+
+        let mut tray = tray::Tray::new();
+        let resident = tray.is_ok();
+        let screen = cx.new(|_| Screen::new(tray.as_ref().err().map(ToString::to_string)));
+        let find = screen.downgrade();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.key == "f"
+                && event.keystroke.modifiers == gpui::Modifiers::secondary_key(cx)
+            {
+                let _ = find.update(cx, |app, cx| {
+                    if app.page.has_cards()
+                        && let Some(input) = &app.search
+                    {
+                        input.update(cx, |input, cx| {
+                            input.focus(window, cx);
+                            input.select_all(window, cx);
+                        });
+                        cx.stop_propagation();
+                    }
+                });
+            }
+        })
+        .detach();
+        let closing = screen.downgrade();
+        cx.on_window_closed(move |cx, _| {
+            if cx.windows().is_empty() {
+                if !resident {
+                    cx.quit();
+                    return;
+                }
+                let _ = closing.update(cx, |app, _| {
+                    // Text fields own window-specific IME/focus state.
+                    app.fields = None;
+                    app.search = None;
+                    app.filters = CardFilters::default();
+                    app.selected.clear();
+                    app.collapsed.clear();
+                    app.confirm = None;
+                });
+                cx.request_windowing(WindowingRequest::Headless).detach();
+            }
+        })
+        .detach();
+        if !login || !resident {
+            show(screen.clone(), cx);
+        }
+        cx.spawn(async move |cx| {
+            loop {
+                let mut open = reopen.replace(false);
+                let mut quit = false;
+                screen.update(cx, |app, cx| {
+                    while let Some(action) = tray::next_action() {
+                        match action {
+                            tray::Action::Quit => quit = true,
+                            tray::Action::Open => {
+                                open = true;
+                                app.navigate(Page::Board);
+                            }
+                            tray::Action::New => {
+                                open = true;
+                                app.navigate(Page::New);
+                            }
+                            tray::Action::Toggle => app.toggle(),
+                        }
+                        cx.notify();
+                    }
+                    app.tick(cx);
+                    if let Ok(icon) = &mut tray
+                        && let Err(e) = icon.refresh(
+                            app.status(),
+                            app.data["paused"] == true,
+                            app.data["settings"]["language"] == "ja",
+                        )
+                        && app.tray_error.is_none()
+                    {
+                        app.tray_error = Some(e.to_string());
+                        cx.notify();
+                    }
+                });
+                if quit {
+                    cx.update(|cx| cx.quit());
+                    break;
+                }
+                if open {
+                    cx.update(|cx| show(screen.clone(), cx));
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+            }
+        })
+        .detach();
+    });
+}
+
+fn show(screen: Entity<Screen>, cx: &mut App) {
+    if let Some(window) = cx.windows().into_iter().next() {
+        cx.activate(true);
+        let _ = window.update(cx, |_, window, _| window.activate_window());
+        return;
+    }
+    if cx.graphical_environment().is_none() {
+        let ready =
+            cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect()));
+        cx.spawn(async move |cx| match ready.await {
+            Ok(_) => cx.update(|cx| open_window(screen, cx)),
+            Err(e) => tray::notify(e.to_string()),
+        })
+        .detach();
+    } else {
+        open_window(screen, cx)
+    }
+}
+
+fn open_window(screen: Entity<Screen>, cx: &mut App) {
+    // Bounds::centered clamps the initial size to the visible work area.
+    let bounds = Bounds::centered(None, size(px(1460.), px(840.)), cx);
+    let opening = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(850.), px(560.)).min(&bounds.size)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(APP_TITLE.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        move |window, cx| {
+            #[cfg(windows)]
+            set_title_icon(window);
+            cx.new(|cx| Root::new(screen, window, cx))
+        },
+    );
+    cx.spawn(async move |cx| match opening.await {
+        Ok(_) => cx.update(|cx| cx.activate(true)),
+        Err(e) => tray::notify(e.to_string()),
+    })
+    .detach();
+}
+
+#[cfg(windows)]
+fn set_title_icon(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+            WindowsAndMessaging::{
+                ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXSMICON, SM_CYSMICON,
+                SendMessageW, WM_SETICON,
+            },
+        },
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(native) = handle.as_raw() else {
+        return;
+    };
+    // Resource 1 remains the application and taskbar icon. Only the caption uses 2.
+    const CAPTION_ICON: *const u16 = std::ptr::without_provenance(2);
+    let hwnd = native.hwnd.get() as _;
+    // SAFETY: GPUI owns this live HWND on the calling thread. LR_SHARED keeps the
+    // module resource alive after the call and Windows manages its lifetime.
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        let icon = LoadImageW(
+            GetModuleHandleW(std::ptr::null()),
+            CAPTION_ICON,
+            IMAGE_ICON,
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi),
+            GetSystemMetricsForDpi(SM_CYSMICON, dpi),
+            LR_SHARED,
+        );
+        if !icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Board,
+    Inbox,
+    Agents,
+    New,
+    Settings,
+}
+
+impl Page {
+    fn has_cards(self) -> bool {
+        matches!(self, Self::Board | Self::Inbox)
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Board => "board",
+            Self::Inbox => "inbox",
+            Self::Agents => "agents",
+            Self::New => "new",
+            Self::Settings => "settings",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Group {
+    #[default]
+    Flat,
+    Pc,
+    Repo,
+}
+
+struct Screen {
+    worker: Worker,
+    data: Value,
+    installed: Vec<String>,
+    alerts: Notices,
+    page: Page,
+    settings_tab: forms::SettingsTab,
+    filters: CardFilters,
+    search: Option<Entity<InputState>>,
+    group: Group,
+    collapsed: BTreeSet<String>,
+    selected: String,
+    fields: Option<forms::Fields>,
+    confirm: Option<(&'static str, Value)>,
+    error: Option<String>,
+    tray_error: Option<String>,
+    disconnected: Option<String>,
+    flash: Option<(String, Instant)>,
+    refreshed: Option<IssueRefresh>,
+}
+
+fn row() -> Div {
+    div().flex().items_center().gap_2()
+}
+fn col() -> Div {
+    div().flex().flex_col().gap_2()
+}
+fn wrap() -> Div {
+    row().flex_wrap()
+}
+fn panel() -> Div {
+    col()
+        .flex_none()
+        .bg(rgb(WHITE))
+        .border_1()
+        .border_color(rgb(LINE))
+        .rounded_lg()
+        .p_3()
+}
+fn title(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(17.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+fn small(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(12.))
+        .text_color(rgb(SUB))
+        .child(text.into())
+}
+fn tag(text: impl Into<SharedString>, color: u32) -> Div {
+    small(text)
+        .text_color(rgb(color))
+        .font_weight(FontWeight::SEMIBOLD)
+        .px(px(6.))
+        .line_height(px(20.))
+        .rounded_md()
+        .bg(rgb(match color {
+            BLUE => TINT,
+            TEAL => 0xdff7ef,
+            VIOLET => 0xf1ebff,
+            RED => 0xffebe9,
+            AMBER => 0xfff2db,
+            _ => BG,
+        }))
+}
+fn btn(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    cx: &Context<Screen>,
+    action: impl Fn(&mut Screen, &mut Context<Screen>) + 'static,
+) -> Button {
+    Button::new(id.into())
+        .small()
+        .label(label)
+        .on_click(cx.listener(move |app, _, _, cx| {
+            action(app, cx);
+            cx.notify();
+        }))
+}
+fn call(id: &'static str, action: &'static str, args: Value, cx: &Context<Screen>) -> Button {
+    btn(id, t!(id).into_owned(), cx, move |app, _| {
+        app.submit(action, args.clone())
+    })
+}
+
+impl Screen {
+    fn new(tray_error: Option<String>) -> Self {
+        Self {
+            worker: Worker::start(),
+            data: Value::Null,
+            alerts: Notices::new(),
+            installed: Vec::new(),
+            page: Page::Board,
+            settings_tab: forms::SettingsTab::General,
+            group: Group::Flat,
+            filters: Default::default(),
+            search: None,
+            collapsed: BTreeSet::new(),
+            selected: String::new(),
+            fields: None,
+            confirm: None,
+            error: None,
+            disconnected: None,
+            tray_error,
+            flash: None,
+            refreshed: None,
+        }
+    }
+    fn navigate(&mut self, page: Page) {
+        if self.page != page {
+            self.collapsed.clear();
+        }
+        self.page = page;
+        self.refreshed = None;
+        self.select("");
+        self.error = None;
+    }
+    fn select(&mut self, id: &str) {
+        self.selected = id.to_owned();
+        self.fields = None;
+        self.confirm = None;
+    }
+    fn close_hidden_card(&mut self) {
+        if self.page.has_cards()
+            && !self.selected.is_empty()
+            && !list(&self.data, "cards")
+                .iter()
+                .any(|card| card["id"] == self.selected && self.filters.includes(card))
+        {
+            self.select("");
+        }
+    }
+    fn submit(&mut self, method: &'static str, params: Value) {
+        if let Err(error) = self.worker.submit(method, params) {
+            self.error = Some(error);
+            return;
+        }
+        self.error = None;
+        if method == "install_skill" {
+            self.installed.clear();
+        }
+        if method == "refresh" {
+            self.refreshed = None;
+            self.flash = None;
+        } else {
+            self.confirm = None;
+        }
+    }
+    fn toggle(&mut self) {
+        self.submit("pause", json!({"paused": self.data["paused"] != true}));
+    }
+    fn status(&self) -> tray::Status {
+        if self.disconnected.is_some()
+            || self.error.is_some()
+            || !list(&self.data, "warnings").is_empty()
+            || self.alerts.iter().any(|(kind, _)| *kind == "conflict")
+        {
+            tray::Status::Error
+        } else if !self.alerts.is_empty() {
+            tray::Status::Pending
+        } else {
+            tray::Status::Ready
+        }
+    }
+    fn inform(&mut self, message: String) {
+        self.flash = Some((message, Instant::now() + Duration::from_secs(4)));
+    }
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        if self
+            .flash
+            .as_ref()
+            .is_some_and(|(_, until)| *until < Instant::now())
+        {
+            self.flash = None;
+            cx.notify();
+        }
+        while let Some((method, reply)) = self.worker.next_reply() {
+            if method == "snapshot" {
+                match reply {
+                    Ok(snapshot) => {
+                        if self.disconnected.take().is_none() && self.data == snapshot {
+                            continue;
+                        }
+                        let language = if snapshot["settings"]["language"] == "ja" {
+                            "ja"
+                        } else {
+                            "en"
+                        };
+                        rust_i18n::set_locale(language);
+                        gpui_component::set_locale(language);
+                        if self.data["settings"]["language"] != snapshot["settings"]["language"] {
+                            self.search = None;
+                        }
+                        if self.data["local_agents"] != snapshot["local_agents"] {
+                            self.installed.clear();
+                        }
+                        if self.page == Page::Settings
+                            && self.data["settings"] != snapshot["settings"]
+                        {
+                            self.fields = None;
+                        }
+                        if self.data.is_null() && snapshot["settings"]["configured"] == false {
+                            self.settings_tab = forms::SettingsTab::Sync;
+                            self.navigate(Page::Settings);
+                        }
+                        let alerts = notices(&snapshot);
+                        let changed: BTreeSet<_> = alerts
+                            .difference(&self.alerts)
+                            .map(|(kind, _)| *kind)
+                            .collect();
+                        for kind in changed {
+                            let key = format!("notice.{kind}");
+                            tray::notify(t!(&key).into_owned());
+                        }
+                        self.alerts = alerts;
+                        self.data = snapshot;
+                        self.close_hidden_card();
+                    }
+                    Err(e) => self.disconnected = Some(e),
+                }
+            } else {
+                match reply {
+                    Ok(reply) if method == "refresh" => {
+                        if self.page == Page::Board {
+                            self.refreshed = IssueRefresh::from_reply(&reply);
+                            if self.refreshed.is_none() {
+                                self.error = Some(t!("refresh_unsupported").into_owned());
+                            }
+                        }
+                    }
+                    Err(reason) if method == "refresh" => {
+                        self.error = Some(t!("refresh_failed", reason = reason).into_owned());
+                    }
+                    Ok(reply) if matches!(method, "github_connect" | "github_disconnect") => {
+                        self.data["github"] = reply["github"].clone();
+                        self.inform(
+                            t!(if method == "github_connect" {
+                                "github_connected"
+                            } else {
+                                "github_disconnected"
+                            })
+                            .into_owned(),
+                        );
+                    }
+                    Err(reason) if matches!(method, "github_connect" | "github_disconnect") => {
+                        self.error = Some(t!("github_failed", reason = reason).into_owned());
+                    }
+                    Ok(reply) => {
+                        if method == "task_get"
+                            && reply["card"]["id"] == self.selected
+                            && !list(&reply, "missing").is_empty()
+                        {
+                            self.error = Some(t!("missing_files").into_owned());
+                        }
+                        if method == "install_skill" {
+                            self.installed = list(&reply, "paths")
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect();
+                        }
+                        if method == "request_create" && self.page == Page::New {
+                            self.navigate(Page::Board);
+                        } else if matches!(method, "comment" | "task_handoff" | "assign") {
+                            self.fields = None;
+                        }
+                        if method != "task_get" {
+                            self.inform(t!("success").into_owned());
+                        }
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            cx.notify();
+        }
+    }
+}
+
+impl Render for Screen {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut body = col()
+            .gap_0()
+            .size_full()
+            .bg(rgb(BG))
+            .text_color(rgb(INK))
+            .text_size(px(14.));
+        if self.data.is_null() {
+            return body
+                .items_center()
+                .justify_center()
+                .child(title("Peglane"))
+                .child(
+                    self.disconnected
+                        .clone()
+                        .unwrap_or_else(|| t!("connecting").into_owned()),
+                );
+        }
+        let has_detail = list(&self.data, "cards")
+            .iter()
+            .any(|card| card["id"] == self.selected);
+        if self.fields.is_none() && (has_detail || matches!(self.page, Page::New | Page::Settings))
+        {
+            self.fields = Some(forms::Fields::new(self, window, cx));
+        }
+        for message in [&self.disconnected, &self.tray_error, &self.error]
+            .into_iter()
+            .flatten()
+        {
+            body = body.child(
+                div()
+                    .bg(rgb(0xffeae7))
+                    .text_color(rgb(RED))
+                    .p_2()
+                    .child(message.clone()),
+            );
+        }
+        for warning in list(&self.data, "warnings") {
+            body = body.child(
+                div()
+                    .bg(rgb(0xfff3da))
+                    .text_color(rgb(AMBER))
+                    .p_2()
+                    .child(warning.as_str().unwrap_or("").to_owned()),
+            );
+        }
+        let mut workspace = col().gap_0().flex_1().min_w_0().h_full();
+        let sidebar;
+        if self.page.has_cards() {
+            self.ensure_search(window, cx);
+            let results = self.filters.results(&self.data, self.page == Page::Inbox);
+            sidebar = self.sidebar(Some(&results), cx);
+            workspace = workspace
+                .child(self.header(Some(&results), cx))
+                .child(self.board(results.cards, cx));
+        } else {
+            sidebar = self.sidebar(None, cx);
+            workspace = workspace.child(self.header(None, cx));
+            workspace = if self.page == Page::Agents {
+                workspace.child(self.agents())
+            } else {
+                workspace.child(self.form(cx))
+            };
+        }
+        body.child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(sidebar)
+                .child(workspace)
+                .when(has_detail, |view| view.child(self.detail(cx))),
+        )
+    }
+}

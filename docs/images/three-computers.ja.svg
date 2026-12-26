@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="410" viewBox="0 0 1100 410" role="img" aria-labelledby="title desc" lang="ja">
+  <title id="title">3 台で同じボードを見ながら作業を分担</title>
+  <desc id="desc">Desk、Mac、Lab が LAN または VPN で直接同期し、各 PC から 3 件すべての担当と進捗を確認できます。</desc>
+  <rect width="1100" height="410" rx="24" fill="#f3f7fe"/>
+  <g font-family="Segoe UI, Noto Sans CJK JP, Yu Gothic UI, Hiragino Sans, sans-serif" fill="#172d4b">
+  <text x="48" y="51" font-size="27" font-weight="700">3 台で同じボードを見ながら作業を分担</text>
+  <g transform="translate(810 23)">
+    <rect width="242" height="38" rx="19" fill="#dfebff"/>
+    <text x="121" y="25" text-anchor="middle" font-weight="600" font-size="17" fill="#154fae">LAN / VPN で直接同期</text>
+  </g>
+  <g transform="translate(48 85)">
+    <rect x="2" y="6" width="288" height="178" rx="14" fill="#d4deec"/>
+    <rect width="288" height="178" rx="14" fill="#203450"/>
+    <rect x="7" y="7" width="274" height="164" rx="8" fill="white"/>
+    <g transform="translate(21 18)">
+      <rect width="5" height="18" rx="2.5" fill="#2270ee"/>
+      <rect x="8" width="5" height="12" rx="2.5" fill="#03a1ab"/>
+      <rect x="16" width="5" height="7" rx="2.5" fill="#0abe83"/>
+    </g>
+    <text x="50" y="33" font-size="18" font-weight="700">Peglane</text>
+    <circle cx="246" cy="26" r="3" fill="#c0ccda"/><circle cx="257" cy="26" r="3" fill="#c0ccda"/><circle cx="268" cy="26" r="3" fill="#c0ccda"/>
+    <g transform="translate(14 45)">
+      <rect width="260" height="35" rx="6" fill="#e8f0ff"/>
+      <text x="9" y="23" font-size="15" font-weight="700" fill="#245fd4">Desk</text>
+      <text x="58" y="23" font-size="15" font-weight="700">検索を実装</text>
+      <text x="251" y="23" font-size="14" text-anchor="end" fill="#475971">着手中</text>
+    </g>
+    <g transform="translate(14 85)">
+      <rect width="260" height="35" rx="6" fill="#f5f7fb"/>
+      <text x="9" y="23" font-size="15" font-weight="700" fill="#057c75">Mac</text>
+      <text x="58" y="23" font-size="15" font-weight="500">Mac でビルド</text>
+      <text x="251" y="23" font-size="14" text-anchor="end" fill="#475971">確認待ち</text>
+    </g>
+    <g transform="translate(14 125)">
+      <rect width="260" height="35" rx="6" fill="#f5f7fb"/>
+      <text x="9" y="23" font-size="15" font-weight="700" fill="#7047bd">Lab</text>
+      <text x="58" y="23" font-size="15" font-weight="500">テストを実行</text>
+      <text x="251" y="23" font-size="14" text-anchor="end" fill="#475971">着手中</text>
+    </g>
+    <path d="M122 178h44l5 18h-54Z" fill="#8396ae"/><rect x="94" y="195" width="100" height="6" rx="3" fill="#526983"/>
+    <g text-anchor="middle">
+      <text x="144" y="234" font-size="24" font-weight="750" fill="#245fd4">Desk</text>
+      <text x="144" y="261" font-size="19" font-weight="600">Windows · Codex</text>
+      <text x="144" y="291" font-size="19" fill="#405470">検索機能を実装</text>
+    </g>
+  </g>
+  <g transform="translate(406 85)">
+    <rect x="2" y="6" width="288" height="178" rx="14" fill="#d4deec"/>
+    <rect width="288" height="178" rx="14" fill="#203450"/>
+    <rect x="7" y="7" width="274" height="164" rx="8" fill="white"/>
+    <g transform="translate(21 18)">
+      <rect width="5" height="18" rx="2.5" fill="#2270ee"/>
+      <rect x="8" width="5" height="12" rx="2.5" fill="#03a1ab"/>
+      <rect x="16" width="5" height="7" rx="2.5" fill="#0abe83"/>
+    </g>
+    <text x="50" y="33" font-size="18" font-weight="700">Peglane</text>
+    <circle cx="246" cy="26" r="3" fill="#c0ccda"/><circle cx="257" cy="26" r="3" fill="#c0ccda"/><circle cx="268" cy="26" r="3" fill="#c0ccda"/>
+    <g transform="translate(14 45)">
+      <rect width="260" height="35" rx="6" fill="#f5f7fb"/>
+      <text x="9" y="23" font-size="15" font-weight="700" fill="#245fd4">Desk</text>
+      <text x="58" y="23" font-size="15" font-weight="500">検索を実装</text>
+      <text x="251" y="23" font-size="14" text-anchor="end" fill="#475971">着手中</text>
+    </g>
+    <g transform="translate(14 85)">
+      <rect width="260" height="35" rx="6" fill="#daf7f0"/>
+      <text x="9" y="23" font-size="15" font-weight="700" fill="#057c75">Mac</text>
+      <text x="58" y="23" font-size="15" font-weight="700">Mac でビルド</text>
+      <text x="251" y="23" font-size="14" text-anchor="end" fill="#475971">確認待ち</text>
+    </g>
+    <g transform="translate(14 125)">
+      <rect width="260" height="35" rx="6" fill="#f5f7fb"/>
+      <text x="9" y="23" font-size="15" font-weight="700" fill="#7047bd">Lab</text>
+      <text x="58" y="23" font-size="15" font-weight="500">テストを実行</text>
+      <text x="251" y="23" font-size="14" text-anchor="end" fill="#475971">着手中</text>
+    </g>
+    <path d="M-12 178h312q-2 12-16 12H4q-14 0-16-12Z" fill="#7186a1"/><path d="M116 178h56l-5 5h-46Z" fill="#ced8e5"/>
+    <g text-anchor="middle">
+      <text x="144" y="234" font-size="24" font-weight="750" fill="#057c75">Mac</text>
+      <text x="144" y="261" font-size="19" font-weight="600">macOS · Claude Code</text>
+      <text x="144" y="291" font-size="19" fill="#405470">macOS のビルドを確認</text>
+    </g>
+  </g>
+  <g transform="translate(764 85)">
+    <rect x="2" y="6" width="288" height="178" rx="14" fill="#d4deec"/>
+    <rect width="288" height="178" rx="14" fill="#203450"/>
+    <rect x="7" y="7" width="274" height="164" rx="8" fill="white"/>
+    <g transform="translate(21 18)">
+      <rect width="5" height="18" rx="2.5" fill="#2270ee"/>
+      <rect x="8" width="5" height="12" rx="2.5" fill="#03a1ab"/>
+      <rect x="16" width="5" height="7" rx="2.5" fill="#0abe83"/>
+    </g>
+    <text x="50" y="33" font-size="18" font-weight="700">Peglane</text>
+    <circle cx="246" cy="26" r="3" fill="#c0ccda"/><circle cx="257" cy="26" r="3" fill="#c0ccda"/><circle cx="268" cy="26" r="3" fill="#c0ccda"/>
+    <g transform="translate(14 45)">
+      <rect width="260" height="35" rx="6" fill="#f5f7fb"/>
+      <text x="9" y="23" font-size="15" font-weight="700" fill="#245fd4">Desk</text>
+      <text x="58" y="23" font-size="15" font-weight="500">検索を実装</text>
+      <text x="251" y="23" font-size="14" text-anchor="end" fill="#475971">着手中</text>
+    </g>
+    <g transform="translate(14 85)">
+      <rect width="260" height="35" rx="6" fill="#f5f7fb"/>
+      <text x="9" y="23" font-size="15" font-weight="700" fill="#057c75">Mac</text>
+      <text x="58" y="23" font-size="15" font-weight="500">Mac でビルド</text>
+      <text x="251" y="23" font-size="14" text-anchor="end" fill="#475971">確認待ち</text>
+    </g>
+    <g transform="translate(14 125)">
+      <rect width="260" height="35" rx="6" fill="#f1eaff"/>
+      <text x="9" y="23" font-size="15" font-weight="700" fill="#7047bd">Lab</text>
+      <text x="58" y="23" font-size="15" font-weight="700">テストを実行</text>
+      <text x="251" y="23" font-size="14" text-anchor="end" fill="#475971">着手中</text>
+    </g>
+    <path d="M-12 178h312q-2 12-16 12H4q-14 0-16-12Z" fill="#7186a1"/><path d="M116 178h56l-5 5h-46Z" fill="#ced8e5"/>
+    <g text-anchor="middle">
+      <text x="144" y="234" font-size="24" font-weight="750" fill="#7047bd">Lab</text>
+      <text x="144" y="261" font-size="19" font-weight="600">Windows · Codex</text>
+      <text x="144" y="291" font-size="19" fill="#405470">回帰テストを実行</text>
+    </g>
+  </g>
+  <g fill="none" stroke="#4f78b7" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M351 175h40m-31-9-9 9 9 9m22-18 9 9-9 9"/>
+    <path d="M709 175h40m-31-9-9 9 9 9m22-18 9 9-9 9"/>
+  </g>
+  </g>
+</svg>

@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+app=/Applications/Peglane.app
+link=/usr/local/bin/peglane
+mkdir -p /usr/local/bin
+if [[ ! -L "$link" ]]; then ln -s "$app/Contents/MacOS/peglane" "$link"; fi
+[[ "$(readlink "$link")" == "$app/Contents/MacOS/peglane" ]]
+uid=$(stat -f '%u' /dev/console)
+[[ "$uid" -ge 501 ]]
+launchctl asuser "$uid" /usr/bin/sudo -H -u "#$uid" -- /bin/bash "$app/Contents/Resources/agent.sh" install

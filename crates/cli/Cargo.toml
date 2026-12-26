@@ -1,0 +1,43 @@
+[package]
+name = "peglane-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "peglane"
+path = "src/main.rs"
+
+[dependencies]
+peglane-core = { path = "../core" }
+peglane-net = { path = "../net" }
+anyhow.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+clap = { version = "4.6.10", features = ["derive"] }
+keyring-core = "1.1.0"
+serde.workspace = true
+serde_json.workspace = true
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+tempfile.workspace = true
+toml_edit = "0.25.22"
+ureq = { version = "3.6", default-features = false, features = ["json", "native-tls-no-default"] }
+uuid.workspace = true
+zeroize = "1.9.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+
+[target.'cfg(windows)'.dependencies]
+base64 = "0.23.1"
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes",
+    "Win32_System_Threading", "Win32_System_Memory", "Win32_System_SystemServices",
+] }

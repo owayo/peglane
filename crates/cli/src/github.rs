@@ -1,0 +1,675 @@
+//! Read-only snapshots. The query and the projection deliberately omit bodies and comments.
+mod account;
+pub use account::Account;
+use std::{collections::HashSet, process::Command, sync::LazyLock, time::Duration};
+use ureq::{
+    Agent,
+    tls::{RootCerts, TlsConfig, TlsProvider},
+};
+use zeroize::Zeroizing;
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+const ISSUE: &str = r#"
+fragment IssueFields on Issue {
+  __typename number title url state
+  assignees(first: 100) { nodes { login } }
+  labels(first: 100) { nodes { name } }
+  linkedBranches(first: 1) { totalCount }
+  closedByPullRequestsReferences(first: 100, includeClosedPrs: false) {
+    nodes { number state repository { nameWithOwner } }
+  }
+}"#;
+
+const PULL_REQUEST: &str = r#"
+fragment PullFields on PullRequest {
+  __typename number title url prState: state
+  assignees(first: 100) { nodes { login } }
+  labels(first: 100) { nodes { name } }
+  closingIssuesReferences(first: 100) {
+    nodes { number state repository { nameWithOwner } }
+  }
+}"#;
+
+const OPEN: &str = r#"
+query Open($owner: String!, $name: String!, $endCursor: String) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    issues(states: OPEN, first: 50, after: $endCursor) {
+      nodes { ...IssueFields }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}"#;
+
+// Paginate the viewer connection itself. An issue search stops at 1,000 hits.
+const CREATED: &str = r#"
+query Created($endCursor: String) {
+  viewer {
+    login
+    issues(states: OPEN, first: 50, after: $endCursor) {
+      totalCount
+      nodes { ...IssueFields repository { nameWithOwner } author { login } }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}"#;
+
+#[derive(Deserialize)]
+struct Nodes<T> {
+    nodes: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct User {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct Label {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Branches {
+    #[serde(rename = "totalCount")]
+    count: u64,
+}
+
+#[derive(Deserialize)]
+struct Repository {
+    #[serde(rename = "nameWithOwner")]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Link {
+    number: u64,
+    state: String,
+    repository: Repository,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Node {
+    #[serde(rename = "__typename")]
+    kind: String,
+    number: u64,
+    title: String,
+    url: String,
+    #[serde(alias = "prState")]
+    state: String,
+    assignees: Nodes<User>,
+    labels: Nodes<Label>,
+    linked_branches: Option<Branches>,
+    closed_by_pull_requests_references: Option<Nodes<Link>>,
+    closing_issues_references: Option<Nodes<Link>>,
+}
+
+fn project(repo: &str, viewer: &str, input: Value) -> Result<Value> {
+    let node: Node = serde_json::from_value(input).context("incomplete GitHub response")?;
+    let is_issue = node.kind == "Issue";
+    ensure!(
+        is_issue || node.kind == "PullRequest",
+        "unknown GitHub object"
+    );
+    let page = if is_issue { "issues" } else { "pull" };
+    ensure!(
+        node.number > 0
+            && node
+                .url
+                .eq_ignore_ascii_case(&format!("https://github.com/{repo}/{page}/{}", node.number)),
+        "GitHub returned an unexpected repository or number"
+    );
+    ensure!(
+        matches!(node.state.as_str(), "OPEN" | "CLOSED" | "MERGED"),
+        "unknown GitHub state"
+    );
+    let assignees: Vec<_> = node.assignees.nodes.into_iter().map(|u| u.login).collect();
+    let assignee = if assignees.is_empty() {
+        "none"
+    } else if assignees.iter().all(|a| a.eq_ignore_ascii_case(viewer)) {
+        "self"
+    } else {
+        "other"
+    };
+    let links = if is_issue {
+        node.closed_by_pull_requests_references
+    } else {
+        node.closing_issues_references
+    }
+    .context("missing GitHub Issue/PR links")?;
+    // GitHub sometimes includes merged PRs even when includeClosedPrs is false.
+    let link = links
+        .nodes
+        .iter()
+        .filter(|l| !is_issue || l.state == "OPEN")
+        .min_by_key(|l| {
+            (
+                !l.repository.name.eq_ignore_ascii_case(repo),
+                l.state != "OPEN",
+                l.number,
+            )
+        });
+    let branch = is_issue && node.linked_branches.context("missing branch status")?.count > 0;
+    let mut output = json!({
+        "repo": repo.to_ascii_lowercase(), "number": node.number, "title": node.title,
+        "kind": if is_issue { "issue" } else { "pr" }, "url": node.url,
+        "state": node.state.to_ascii_lowercase(), "assignee": assignee, "assignees": assignees,
+        "labels": node.labels.nodes.into_iter().map(|l| l.name).collect::<Vec<_>>(),
+        "branch": branch, "issue": null, "pr": null,
+    });
+    if let Some(link) = link {
+        let field = if is_issue { "pr" } else { "issue" };
+        output[field] = json!(link.number);
+        output[format!("{field}_repo")] = json!(link.repository.name.to_ascii_lowercase());
+    }
+    Ok(output)
+}
+
+enum Auth {
+    Gh,
+    Pat(Zeroizing<String>),
+}
+
+impl Auth {
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Gh => "gh",
+            Self::Pat(_) => "pat",
+        }
+    }
+}
+
+pub struct Client {
+    login: String,
+    auth: Auth,
+}
+
+fn gh_command(document: &str, variables: &Value) -> Result<Command> {
+    let mut cmd = Command::new("gh");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    cmd.env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .args(["api", "graphql", "--hostname", "github.com"])
+        .args(["-f", &format!("query={document}")]);
+    for (key, value) in variables
+        .as_object()
+        .context("Expected GraphQL variables")?
+    {
+        let text = value.as_str().context("Expected a string variable")?;
+        cmd.args(["-f", &format!("{key}={text}")]);
+    }
+    Ok(cmd)
+}
+
+impl Client {
+    // Only static read queries and validated numeric aliases reach this endpoint.
+    fn post(&self, document: &str, variables: &Value) -> Result<Value> {
+        let Auth::Pat(token) = &self.auth else {
+            let output = gh_command(document, variables)?
+                .output()
+                .context("Cannot run GitHub CLI. Check that gh is on PATH.")?;
+            ensure!(
+                output.status.success(),
+                "GitHub CLI failed. Check gh auth status and repository access."
+            );
+            return serde_json::from_slice(&output.stdout).context("Invalid GitHub CLI response");
+        };
+        static HTTP: LazyLock<Agent> = LazyLock::new(|| {
+            Agent::config_builder()
+                .tls_config(
+                    TlsConfig::builder()
+                        .provider(TlsProvider::NativeTls)
+                        .root_certs(RootCerts::PlatformVerifier)
+                        .build(),
+                )
+                .https_only(true)
+                .max_redirects(0)
+                .timeout_global(Some(Duration::from_secs(30)))
+                .user_agent(concat!("Peglane/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .new_agent()
+        });
+        let mut response = HTTP
+            .post("https://api.github.com/graphql")
+            .header("Authorization", format!("Bearer {}", token.as_str()))
+            .send_json(json!({"query":document,"variables":variables}))
+            .map_err(|error| match error {
+                ureq::Error::StatusCode(401) => {
+                    anyhow::anyhow!("GitHub rejected the token. Reconnect in Settings.")
+                }
+                ureq::Error::StatusCode(403 | 429) => anyhow::anyhow!(
+                    "GitHub denied access. Check token permissions and rate limits."
+                ),
+                ureq::Error::StatusCode(status) => anyhow::anyhow!("GitHub returned HTTP {status}"),
+                _ => anyhow::anyhow!("Cannot reach the GitHub API"),
+            })?;
+        ensure!(
+            response.status().is_success(),
+            "Unexpected GitHub HTTP response"
+        );
+        response
+            .body_mut()
+            .with_config()
+            .limit(16 * 1024 * 1024)
+            .read_json()
+            .map_err(|_| anyhow::anyhow!("Invalid GitHub API response"))
+    }
+
+    fn query(&self, repo: Option<&str>, document: &str, paginate: bool) -> Result<Value> {
+        query_pages(repo, paginate, |variables| {
+            let page = self.post(document, variables)?;
+            ensure!(
+                viewer(&page)?.eq_ignore_ascii_case(&self.login),
+                "GitHub account changed. Reconnect in Settings."
+            );
+            Ok(page)
+        })
+    }
+}
+
+fn query_pages(
+    repo: Option<&str>,
+    paginate: bool,
+    mut post: impl FnMut(&Value) -> Result<Value>,
+) -> Result<Value> {
+    let mut variables = json!({});
+    let root = if let Some(repo) = repo {
+        peglane_core::validate_repo(repo)?;
+        let (owner, name) = repo.split_once('/').context("expected owner/repo")?;
+        variables = json!({"owner":owner,"name":name});
+        "repository"
+    } else {
+        "viewer"
+    };
+    let mut pages = Vec::new();
+    let mut cursors = HashSet::new();
+    loop {
+        let page = post(&variables)?;
+        if !paginate {
+            return Ok(page);
+        }
+        let info = &page["data"][root]["issues"]["pageInfo"];
+        let more = info["hasNextPage"]
+            .as_bool()
+            .context("missing GitHub pagination")?;
+        if more {
+            let cursor = info["endCursor"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .context("missing GitHub cursor")?;
+            ensure!(cursors.insert(cursor.to_owned()), "repeated GitHub cursor");
+            variables["endCursor"] = json!(cursor);
+        }
+        pages.push(page);
+        if !more {
+            return Ok(Value::Array(pages));
+        }
+    }
+}
+
+fn viewer(page: &Value) -> Result<&str> {
+    ensure!(
+        page["errors"].is_null(),
+        "GitHub could not read the requested data. Check repository access and token permissions."
+    );
+    page["data"]["viewer"]["login"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .context("missing GitHub viewer")
+}
+
+fn read_page(mut page: Value) -> Result<(String, Value)> {
+    let viewer = viewer(&page)?.to_owned();
+    let repo = page["data"]["repository"].take();
+    ensure!(repo.is_object(), "missing GitHub repository");
+    Ok((viewer, repo))
+}
+
+impl Client {
+    // Re-check absent numbers directly. Batch independent lookups to avoid a round trip per issue.
+    fn by_number(&self, repo: &str, numbers: &[u64]) -> Result<Vec<Value>> {
+        let mut doc = String::from(
+            "query ByNumber($owner: String!, $name: String!) { viewer { login } repository(owner: $owner, name: $name) {",
+        );
+        for n in numbers {
+            ensure!((1..=i32::MAX as u64).contains(n), "invalid GitHub number");
+            doc.push_str(&format!(
+                " n{n}: issueOrPullRequest(number: {n}) {{ ...IssueFields ...PullFields }}"
+            ));
+        }
+        doc.push_str(" } }");
+        doc.push_str(ISSUE);
+        doc.push_str(PULL_REQUEST);
+        let (viewer, mut result) = read_page(self.query(Some(repo), &doc, false)?)?;
+        let mut rows = Vec::new();
+        for n in numbers {
+            let item = result[format!("n{n}")].take();
+            if !item.is_null() {
+                ensure!(item["number"] == *n, "GitHub returned a different number");
+                rows.push(project(repo, &viewer, item)?);
+            }
+        }
+        Ok(rows)
+    }
+
+    pub fn state(&self, repo: &str, number: u64) -> Result<Value> {
+        self.by_number(repo, &[number])?
+            .pop()
+            .context("GitHub Issue or PR not found")
+    }
+
+    pub fn refresh(&self, repo: &str, known_open: &[u64]) -> Result<Vec<Value>> {
+        let pages = self.query(Some(repo), &format!("{OPEN}{ISSUE}"), true)?;
+        collect(repo, known_open, pages, |repo, numbers| {
+            self.by_number(repo, numbers)
+        })
+    }
+
+    /// Return the active github.com account and its open issues across repositories.
+    /// The daemon also checks local claims before showing an issue as unstarted.
+    pub fn created(&self) -> Result<(String, Vec<Value>)> {
+        collect_created(self.query(None, &format!("{CREATED}{ISSUE}"), true)?)
+    }
+}
+
+pub fn unstarted(row: &Value) -> bool {
+    row["kind"] == "issue"
+        && row["state"] == "open"
+        && row["assignee"] == "none"
+        && row["branch"] == false
+        && row.get("pr").is_some_and(Value::is_null)
+}
+
+fn collect_created(pages: Value) -> Result<(String, Vec<Value>)> {
+    let pages: Vec<Value> = serde_json::from_value(pages)?;
+    let first = pages.first().context("empty GitHub response")?;
+    let login = viewer(first)?.to_owned();
+    let count = first["data"]["viewer"]["issues"]["totalCount"]
+        .as_u64()
+        .context("missing GitHub issue count")?;
+    let page_count = pages.len();
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    // A truncated list must never be used to retire previously imported cards.
+    for (index, mut page) in pages.into_iter().enumerate() {
+        ensure!(
+            viewer(&page)?.eq_ignore_ascii_case(&login),
+            "GitHub account changed during refresh"
+        );
+        let issues = &mut page["data"]["viewer"]["issues"];
+        ensure!(
+            issues["totalCount"] == count,
+            "GitHub issue count changed during refresh"
+        );
+        let more = index + 1 < page_count;
+        let info = &issues["pageInfo"];
+        ensure!(
+            info["hasNextPage"] == more
+                && (!more || info["endCursor"].as_str().is_some_and(|s| !s.is_empty())),
+            "incomplete GitHub issue pagination"
+        );
+        let nodes: Vec<Value> = serde_json::from_value(issues["nodes"].take())?;
+        for node in nodes {
+            let repo = node["repository"]["nameWithOwner"]
+                .as_str()
+                .context("missing GitHub repository")?
+                .to_ascii_lowercase();
+            peglane_core::validate_repo(&repo)?;
+            let author = node["author"]["login"]
+                .as_str()
+                .context("missing GitHub issue author")?;
+            let number = node["number"]
+                .as_u64()
+                .context("missing GitHub issue number")?;
+            if seen.insert((repo.clone(), number)) && author.eq_ignore_ascii_case(&login) {
+                let row = project(&repo, &login, node)?;
+                if row["kind"] == "issue" && row["state"] == "open" {
+                    rows.push(row);
+                }
+            }
+        }
+    }
+    ensure!(seen.len() as u64 == count, "incomplete GitHub issue list");
+    Ok((login, rows))
+}
+
+fn collect(
+    repo: &str,
+    known_open: &[u64],
+    pages: Value,
+    lookup: impl Fn(&str, &[u64]) -> Result<Vec<Value>>,
+) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let pages: Vec<Value> = serde_json::from_value(pages)?;
+    ensure!(!pages.is_empty(), "empty GitHub response");
+    for page in pages {
+        let (viewer, mut result) = read_page(page)?;
+        let items: Vec<Value> = serde_json::from_value(result["issues"]["nodes"].take())?;
+        for item in items {
+            let row = project(repo, &viewer, item)?;
+            if seen.insert(row["number"].as_u64().context("missing number")?) {
+                rows.push(row);
+            }
+        }
+    }
+    let missing: Vec<_> = known_open
+        .iter()
+        .copied()
+        .filter(|n| seen.insert(*n))
+        .collect();
+    for batch in missing.chunks(40) {
+        rows.extend(lookup(repo, batch)?);
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gh_sends_only_read_query_and_raw_variables_to_github_dot_com() -> Result<()> {
+        let cmd = gh_command(
+            "query Viewer { viewer { login } }",
+            &json!({"endCursor":"a/+=="}),
+        )?;
+        assert_eq!(cmd.get_program(), "gh");
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [
+                "api",
+                "graphql",
+                "--hostname",
+                "github.com",
+                "-f",
+                "query=query Viewer { viewer { login } }",
+                "-f",
+                "endCursor=a/+=="
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pagination_sends_opaque_cursors_and_rejects_a_loop() -> Result<()> {
+        for repo in [None, Some("org/project")] {
+            let key = if repo.is_some() {
+                "repository"
+            } else {
+                "viewer"
+            };
+            let pages = query_pages(repo, true, |vars| {
+                let first = vars["endCursor"].is_null();
+                if repo.is_some() {
+                    assert_eq!(vars["owner"], "org");
+                    assert_eq!(vars["name"], "project");
+                }
+                if !first {
+                    assert_eq!(vars["endCursor"], "a/+==");
+                }
+                Ok(
+                    json!({"data":{(key):{"issues":{"pageInfo":{"hasNextPage":first,"endCursor":"a/+=="}}}}}),
+                )
+            })?;
+            assert_eq!(pages.as_array().unwrap().len(), 2);
+            assert!(query_pages(repo, true, |_| Ok(pages[0].clone())).is_err());
+        }
+        assert!(query_pages(None, true, |_| Ok(json!({}))).is_err());
+        Ok(())
+    }
+
+    fn issue(n: u64) -> Value {
+        json!({
+            "__typename": "Issue", "number": n, "title": "subject", "state": "OPEN",
+            "url": format!("https://github.com/Org/Repo/issues/{n}"),
+            "labels": {"nodes": [{"name":"bug"}]}, "assignees": {"nodes": [{"login":"Me"}]},
+            "linkedBranches":{"totalCount": 1}, "body":"never", "comments":["never"],
+            "closedByPullRequestsReferences":{"nodes":[
+                {"number":1,"state":"MERGED","repository":{"nameWithOwner":"org/repo"}},
+                {"number":2,"state":"OPEN","repository":{"nameWithOwner":"org/other"}},
+                {"number":3,"state":"OPEN","repository":{"nameWithOwner":"Org/Repo"}}
+            ]}
+        })
+    }
+
+    fn authored(repo: &str, n: u64, author: &str) -> Value {
+        let mut node = issue(n);
+        node["repository"] = json!({"nameWithOwner":repo});
+        node["author"] = json!({"login":author});
+        node["url"] = json!(format!("https://github.com/{repo}/issues/{n}"));
+        node["assignees"]["nodes"] = json!([]);
+        node["linkedBranches"]["totalCount"] = json!(0);
+        node["closedByPullRequestsReferences"]["nodes"] = json!([]);
+        node
+    }
+
+    fn created_page(total: u64, more: bool, nodes: Vec<Value>) -> Value {
+        json!({"data":{"viewer":{"login":"Me","issues":{
+            "totalCount":total,"nodes":nodes,
+            "pageInfo":{"hasNextPage":more,"endCursor":"next"}
+        }}}})
+    }
+
+    #[test]
+    fn created_uses_author_and_repository_across_pages() {
+        let mine = authored("Org/Repo", 7, "me");
+        let other = authored("Org/Repo", 8, "someone-else");
+        let external = authored("Another/Project", 7, "ME");
+        let (login, rows) = collect_created(json!([
+            created_page(3, true, vec![mine, other]),
+            created_page(3, false, vec![external])
+        ]))
+        .unwrap();
+        assert_eq!(login, "Me");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["repo"], "org/repo");
+        assert_eq!(rows[1]["repo"], "another/project");
+        assert!(rows.iter().all(unstarted));
+        assert!(
+            rows.iter()
+                .all(|r| r.get("body").is_none() && r.get("comments").is_none())
+        );
+        assert_eq!(
+            collect_created(json!([created_page(0, false, vec![])]))
+                .unwrap()
+                .1,
+            Vec::<Value>::new()
+        );
+    }
+
+    #[test]
+    fn created_keeps_busy_rows_but_excludes_them_from_unstarted() {
+        let mut nodes: Vec<_> = (1..=5).map(|n| authored("Org/Repo", n, "Me")).collect();
+        nodes[0]["assignees"]["nodes"] = json!([{"login":"Me"}]);
+        nodes[1]["assignees"]["nodes"] = json!([{"login":"other"}]);
+        nodes[2]["linkedBranches"]["totalCount"] = json!(1);
+        let mut link =
+            json!({"number":42,"state":"OPEN","repository":{"nameWithOwner":"Org/Fork"}});
+        nodes[3]["closedByPullRequestsReferences"]["nodes"] = json!([link]);
+        link["state"] = json!("MERGED");
+        nodes[4]["closedByPullRequestsReferences"]["nodes"] = json!([link]);
+        let (_, rows) = collect_created(json!([created_page(5, false, nodes)])).unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[3]["pr_repo"], "org/fork");
+        assert_eq!(
+            rows.iter().map(unstarted).collect::<Vec<_>>(),
+            [false, false, false, false, true]
+        );
+        let mut closed = rows[4].clone();
+        closed["state"] = json!("closed");
+        assert!(!unstarted(&closed));
+    }
+
+    #[test]
+    fn created_rejects_truncation_errors_and_account_changes() {
+        let first = created_page(2, true, vec![authored("Org/Repo", 1, "Me")]);
+        let mut last = created_page(2, false, vec![authored("Org/Repo", 2, "Me")]);
+        assert!(collect_created(json!([])).is_err());
+        assert!(collect_created(json!([first])).is_err());
+        assert!(collect_created(json!([last])).is_err());
+        assert!(collect_created(json!([first, {"errors":[{}]}])).is_err());
+        last["data"]["viewer"]["login"] = json!("another");
+        assert!(collect_created(json!([first, last])).is_err());
+        last["data"]["viewer"]["login"] = json!("Me");
+        last["data"]["viewer"]["issues"]["nodes"][0]["assignees"] = Value::Null;
+        assert!(collect_created(json!([first, last])).is_err());
+    }
+
+    #[test]
+    fn only_requested_metadata_reaches_the_board() {
+        let mut item = issue(8);
+        let row = project("org/repo", "me", item.clone()).unwrap();
+        assert_eq!(row["pr"], 3);
+        assert_eq!(row["assignee"], "self");
+        assert_eq!(row["labels"], json!(["bug"]));
+        assert_eq!(row["branch"], true);
+        assert!(!row.to_string().contains("never"));
+        item["assignees"]["nodes"] = json!([{"login":"Me"}, {"login":"another"}]);
+        assert_eq!(
+            project("org/repo", "me", item.clone()).unwrap()["assignee"],
+            "other"
+        );
+        item["assignees"] = Value::Null;
+        assert!(project("org/repo", "me", item).is_err());
+    }
+
+    #[test]
+    fn pr_points_back_to_issue() {
+        let pr = json!({
+            "__typename": "PullRequest", "number": 3, "title": "PR", "prState": "OPEN",
+            "url":"https://github.com/org/repo/pull/3", "labels":{"nodes":[]}, "assignees":{"nodes":[]},
+            "closingIssuesReferences":{"nodes":[{"number":8,"state":"OPEN","repository":{"nameWithOwner":"org/repo"}}]}
+        });
+        let row = project("org/repo", "me", pr).unwrap();
+        assert_eq!(row["issue"], 8);
+        assert_eq!(row["assignee"], "none");
+        assert_eq!(row["kind"], "pr");
+    }
+
+    #[test]
+    fn checks_disappeared_issues_after_all_pages_and_never_assumes_closure() {
+        let page = |n| json!({"data":{"viewer":{"login":"me"},"repository":{"issues":{"nodes":[issue(n)]}}}});
+        let rows = collect(
+            "org/repo",
+            &[8, 9, 10, 11],
+            json!([page(8), page(9)]),
+            |_, missing| {
+                assert_eq!(missing, &[10, 11]);
+                Ok(vec![json!({"number":10,"state":"closed"})])
+            },
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["number"], 10);
+        assert!(read_page(json!({"errors":[{}]})).is_err());
+    }
+}

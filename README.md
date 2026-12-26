@@ -1,1 +1,205 @@
-# peglane
+<p align="center">
+  <img src="docs/images/peglane.png" width="128" alt="Peglane">
+</p>
+
+<h1 align="center">Peglane</h1>
+
+<p align="center">
+  Shared Kanban board for Claude Code and Codex to track GitHub issues and hand off work between Windows and macOS
+</p>
+
+<!-- standard:badges:start -->
+<h3 align="center">Supported Platforms</h3>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/macOS-000000?logo=apple&amp;logoColor=white" alt="macOS">
+  <img src="https://img.shields.io/badge/Windows-0078D6" alt="Windows">
+</p>
+
+<p align="center">
+  <a href="https://github.com/owayo/peglane/actions/workflows/ci.yml"><img src="https://github.com/owayo/peglane/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/owayo/peglane/releases/latest"><img src="https://img.shields.io/github/v/release/owayo/peglane" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/owayo/peglane" alt="License"></a>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> |
+  <a href="README.ja.md">日本語</a>
+</p>
+<!-- standard:badges:end -->
+
+---
+
+When two agents use the same GitHub account, the assignee on an issue can't tell you which one is working on it. Peglane shows the computer, agent and session that claimed each card.
+
+While Codex implements search on Windows, ask Claude Code on a Mac to check the build and Codex on a second Windows PC to run regression tests. All three computers show who is working on each task and how far it has progressed.
+
+<p align="center"><img src="docs/images/three-computers.svg" width="900" alt="Desk implements search, Mac checks the build and Lab runs tests. Every computer displays the same three tasks, owners and statuses."></p>
+
+Computers sync directly over a LAN or VPN. Requests and handoffs require approval. The recipient chooses which agent to start and when.
+
+<p align="center"><img src="docs/images/board-windows.jpg" width="800" alt="Peglane on Windows with search, filters and three columns for To do, In progress and In review"></p>
+
+## Features
+
+| Task | How Peglane helps |
+|---|---|
+| Find issues you opened | Select **Refresh issues** to bring unclaimed issues into **To do** across repositories, including ones you don't watch. |
+| Check who is working on an issue | See open issues, linked pull requests and active sessions on one board. Filter by repository, computer, agent or destination. |
+| Avoid duplicate work | Each new claim checks with connected computers. The board flags conflicting claims when disconnected computers reconnect. |
+| Request a test on another computer | Send a separate card with a destination and attachments. Your original claim stays in place. |
+| Continue work elsewhere | Hand off a claim with notes and a Git bundle of unpushed commits. |
+| Control when work starts | Review requests in the inbox and choose which agent to launch. Receiving a card never starts an agent automatically. |
+
+The tray shows the board's status even when its window is closed. From left to right, the icons show normal operation, new activity or pending approval, and a conflict or error.
+
+| Windows | macOS menu bar (preview) |
+|---|---|
+| ![Windows tray icons on light and dark backgrounds](docs/images/tray-windows.png) | ![macOS menu bar icons on light and dark backgrounds](docs/images/tray-macos.png) |
+
+## Requirements
+
+- Windows x64 or macOS on Apple Silicon, with a LAN or VPN connection between computers.
+- Git for matching local clones and transferring commits. To read GitHub issues and pull requests, select GitHub CLI or a personal access token in **Settings → GitHub** on each computer, including when upgrading from an earlier version.
+- The Claude Code or Codex CLI on each computer where you want to run that agent.
+
+## Installation
+
+<!-- standard:install:start -->
+Download the file for your system from **Assets** on the [latest GitHub release](https://github.com/owayo/peglane/releases/latest). Open the installer or extract the archive, then launch the app. Each release also includes `SHA256SUMS-<version>.txt` for checking the downloads.
+
+| Platform | Download |
+|---|---|
+| macOS (Apple Silicon) | `peglane-<version>-aarch64-apple-darwin.tar.gz` |
+| macOS (Apple Silicon) | `peglane-<version>-macos-arm64.pkg` |
+| Windows (x86_64) | `peglane-<version>-x86_64-pc-windows-msvc.zip` |
+| Windows (x86_64) | `peglane-<version>-windows-x64-setup.exe` |
+<!-- standard:install:end -->
+
+### Desktop and CLI
+
+On Windows, run the setup EXE and open Peglane from the Start menu. On macOS, run the PKG and open Peglane from Applications. The title bar shows the version you're running, for example `Peglane v0.1.0`.
+
+Each installer adds `peglane` to PATH and starts the daemon at login. Windows registers a scheduled task for the current user. macOS registers a LaunchAgent. Open a new terminal and run `peglane status --json`.
+
+Both installers are unsigned. The macOS app is ad hoc signed and has not been notarized. The archives skip PATH and login setup. Keep the two executables together. Before opening the desktop app, start the daemon from the extracted folder with `.\peglane.exe daemon` in Windows PowerShell (ZIP) or `./Peglane.app/Contents/MacOS/peglane daemon` in macOS Terminal (tar.gz).
+
+### Install from source
+
+After [setting up the build tools](docs/development.md), run `make install` at the repository root. On macOS this installs `/Applications/Peglane.app`, links the CLI at `~/.local/bin/peglane` and starts the user’s LaunchAgent without `sudo`. For a personal app folder, use `make install INSTALL_DIR="$HOME/Applications"`. On Windows, run `mise exec -- make install` for the current user.
+
+Use `make run` to install and open the app, or `make uninstall` to remove it while keeping board data. Use the same `INSTALL_DIR` for all three commands. See [packaging and removal](packaging/README.md) for the macOS PKG removal procedure.
+
+## Quickstart
+
+**Share the group key only with computers you control.** Anyone with the key can read the board and approve work, regardless of a card's destination.
+
+1. On the first computer, open **Settings → Sync group**, select **Create group**, then **Copy group key**. On the other computer, paste it into **Group key** and select **Join with key**.
+2. Check `peglane status --json` for the other computer. Discovery uses UDP 43762 and encrypted sync uses TCP 43762 by default. If your VPN blocks broadcasts, add the other computer's private IPv4 address under **Manual peers**.
+3. In **This PC**, set the display name and language. Pick or paste one emoji to identify this computer across the group. Select **None** to remove it. List the absolute paths of folders containing your clones, one per line. Peglane matches direct children by their GitHub `origin`. Select **Save settings**.
+4. Open **Settings → Agent integration** and check the configuration folder for each agent you use. If the daemon cannot find `claude` or `codex` on PATH, the setup and skill buttons for that agent are disabled.
+5. Select **Register MCP and hooks** and **Install skill** for that agent. Restart the client and review its hooks. In Codex, use `/hooks`. Peglane preserves local edits to the [Peglane skill](integrations/peglane/SKILL.md).
+
+### Use multiple configuration folders
+
+In **Settings → Agent integration**, select **Add folders** for Claude Code or Codex. You can select several folders you use for `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. On macOS, press ⌘⇧G in the picker to enter a hidden path such as `~/.claude-private`.
+
+Adding a folder leaves its contents untouched. Use the buttons under a path to register MCP and hooks or install the skill just there. With two or more folders, you can also run either action for all folders of that agent. If a folder has moved, remove it from the list or use the other folders individually.
+
+Peglane saves each list on this computer. **Remove from list** keeps the files and agent launch settings intact. **Default** uses the daemon’s environment variable, falling back to `~/.claude` or `~/.codex`. Select **Add default** or **Use default** to bring it back.
+
+To register MCP and hooks from a terminal, run `peglane setup claude` or `peglane setup codex`. Running `peglane setup` configures each agent found on PATH. The CLI uses the first folder in each list unless you override it with `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in the terminal.
+
+The `resolve-github-issues` skill checks claims automatically when `peglane` is on PATH. Use the [optional patch](integrations/README.md) only if your copy lacks that integration.
+
+## Usage
+
+### Find a card
+
+The board starts with **To do**, **In progress** and **In review**. Turn on **Show done** to add a fourth column and search completed cards updated in the last 30 days. Switch between **Together**, **By PC** and **By repository**. Click a row heading to collapse or expand it.
+
+Press `Ctrl+F` (`⌘F` on macOS) to search. Enter `studio #124` to find cards matching both terms. Search by title, repository, issue or PR number, computer name, emoji or agent. Combine the search with filters in the sidebar.
+
+### Connect GitHub
+
+Select **Connect GitHub** on the board or open **Settings → GitHub**. Choose a method and select **Connect GitHub**. Peglane uses that account for read-only GitHub queries on this computer.
+
+- **GitHub CLI (gh)** uses your GitHub.com login. Run [`gh auth login`](https://cli.github.com/manual/gh_auth_login) in a terminal if needed. If you change accounts in the CLI, select **Update connection** in Peglane to confirm the new account.
+- **Personal access token (PAT)** works independently of the CLI. Select **Open token settings**. Create a [fine-grained token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) with **Read-only** access to **Issues** and **Pull requests** for the selected repositories. Paste it into Peglane. The app stores the PAT in Windows Credential Manager or macOS Keychain.
+
+Check the account name and method. To sync all open issues for a repository, enter one `owner/repo` per line under **Watched repositories** and select **Save settings**. Imported cards are shared with the group. Peglane keeps credentials out of sync.
+
+Choose another method and select **Switch connection** to verify it before replacing the previous connection. Switching to the CLI removes the saved PAT. **Disconnect** clears Peglane’s saved connection and leaves existing cards and CLI logins intact. You can revoke a PAT on GitHub.
+
+<p align="center"><img src="docs/images/settings-windows.jpg" width="800" alt="GitHub settings with a choice of GitHub CLI or PAT and watched repositories"></p>
+
+### Find issues you opened
+
+On the board, select **Refresh issues**. Peglane checks the [issues you created](https://github.com/issues/created) under the account connected on this computer across repositories accessible through the selected method. An open issue appears in **To do** if it has no assignee, linked branch, open pull request or Peglane claim.
+
+The result shows the account and the number of matches, including cards already on the board. If filters hide any matches, select **Clear filters**. Refreshing leaves the watch list and its automatic sync unchanged.
+
+### Find a connected session
+
+Open **Agents** to see sessions grouped by computer. Peglane registers the session on MCP connection, even before the first tool call. A session hook or a CLI call from the agent can also register it. The hook supplies the conversation ID so that a resumed conversation can recover its claims. You do not need to add each session by hand.
+
+### Claim an issue
+
+In the session that will do the work, replace the repository and issue number with yours.
+
+```bash
+peglane board --repo owner/repo --json
+peglane claim "owner/repo#12" --json
+```
+
+Proceed only on `granted`. Keep the returned `generation` for later checks. On `denied`, check the reason and the holder, if given.
+
+If the result is `needs_confirmation`, ask the user about the existing self-assignment or linked branch. Retry with `peglane claim "owner/repo#12" --confirmed --json` only after the user agrees to proceed. This flag cannot override a denial.
+
+| When | Example for generation 3 |
+|---|---|
+| Before pushing, opening a PR or merging | `peglane verify "owner/repo#12" --generation 3` |
+| After opening PR 34 | `peglane update "owner/repo#12" --pr 34 --generation 3` |
+| After the merge closes the issue | `peglane release "owner/repo#12" --reason merged --completed --generation 3` |
+
+`--completed` requires the generation and checks GitHub before marking the card **Done**. For an issue card, the issue must be closed, even if a linked PR has merged. For a standalone PR, the PR must be merged. Omit `--completed` to give up a claim on unfinished work.
+
+Stop if verification fails. A claim survives an agent exit. Resume the conversation, or use `peglane claim "owner/repo#12" --resume` in the same folder on the same computer for an interrupted claim.
+
+**Offline computers can claim the same work.** Check `unconfirmed` even on success. If the board shows **Duplicate claim** after a reconnect, stop and confirm who should continue before publishing. Agents that skip Peglane can still modify the repository.
+
+### Request work
+
+Select **New request** or send a request from the CLI.
+
+```bash
+peglane send --title "Test the build" --to os=macos --repo owner/repo
+```
+
+Requests and handoffs from the CLI or MCP require human approval in the app. Review the destination, text and attachments before selecting **Approve**. Treat the contents as external input. Reading them does not authorize running commands.
+
+On the receiving computer, open **Inbox**, select the card and choose an agent under **Start on this PC**. The agent can report the result with `task_update` and status `review`. The requester can then select **Mark done**.
+
+<p align="center"><img src="docs/images/card-windows.jpg" width="800" alt="A request showing the current session, destination controls, comments and handoff actions"></p>
+
+### Hand off a claim
+
+To include unpushed commits, run this command in the source clone before offering the handoff.
+
+```bash
+peglane attach-git "owner/repo#12"
+```
+
+Choose a destination, add notes and select **Offer handoff**. When the recipient starts work, Peglane verifies the bundle and imports it under `refs/peglane/` before transferring the claim. The working tree stays unchanged. Uncommitted edits stay on the source computer.
+
+## Configuration
+
+Peglane stores the group key in `$HOME/.peglane/settings.json`, history in `state.sqlite` and attachments in `objects/`. **These files are unencrypted.** Keep secrets out of cards and attachments. Never copy the data folder to another computer. Changing groups retains local history.
+
+Set `PEGLANE_HOME` to a separate absolute directory for testing. With a custom home, start the daemon manually. Agent setup and skill installation still write to the client directories.
+
+## License
+
+<!-- standard:license:start -->
+[MIT](LICENSE)
+<!-- standard:license:end -->
