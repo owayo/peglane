@@ -164,7 +164,7 @@ impl Screen {
                             .or_insert_with(|| s(holder, "node").to_owned());
                         id
                     } else {
-                        match s(&card["to"], "node") {
+                        match s(card_destination(card), "node") {
                             "any" => "",
                             id => id,
                         }
@@ -346,7 +346,7 @@ impl Screen {
     fn tile(&self, card: &Value, cx: &Context<Self>) -> impl IntoElement {
         let drag = Drag::new(card);
         let id = drag.id.clone();
-        let to = address(&card["to"], &self.data);
+        let to = address(card_destination(card), &self.data);
         let holder = &card["holder"];
         let kind = s(card, "kind");
         let header = row()

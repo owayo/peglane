@@ -61,6 +61,16 @@ pub fn person(holder: &Value, snapshot: &Value) -> String {
     .join(" · ")
 }
 
+pub fn card_destination(card: &Value) -> &Value {
+    // The original destination stays on the card until the handoff is accepted.
+    let handoff = &card["handoff"];
+    if handoff["approved"] == true {
+        &handoff["to"]
+    } else {
+        &card["to"]
+    }
+}
+
 pub fn address(value: &Value, snapshot: &Value) -> String {
     if !value.is_object() {
         return String::new();
@@ -122,8 +132,9 @@ pub fn event(card: &Value, settings: &Value) -> Option<&'static str> {
     {
         return Some("report");
     }
-    if (card["kind"] == "request" && card["status"] == "todo" && local(&card["to"], settings))
-        || (card["handoff"]["approved"] == true && local(&card["handoff"]["to"], settings))
+    if (card["kind"] == "request" && card["status"] == "todo"
+        || card["handoff"]["approved"] == true)
+        && local(card_destination(card), settings)
     {
         return Some("incoming");
     }
@@ -219,7 +230,8 @@ impl CardFilters {
             }
             results.total += 1;
             let holder = &card["holder"];
-            let destination = results.destination_key(&card["to"], data);
+            let to = card_destination(card);
+            let destination = results.destination_key(to, data);
             let pc = holder["node_id"].as_str().unwrap_or(s(holder, "node"));
             if !pc.is_empty() && !results.pc_labels.contains_key(pc) {
                 results
@@ -248,7 +260,7 @@ impl CardFilters {
                 }
             }
             if matches
-                && (terms.is_empty() || matches_query(card, &fields, &terms, data, &mut text))
+                && (terms.is_empty() || matches_query(card, to, &fields, &terms, data, &mut text))
             {
                 results.cards.push(card);
             }
@@ -259,6 +271,7 @@ impl CardFilters {
 
 fn matches_query(
     card: &Value,
+    to: &Value,
     fields: &[&str],
     terms: &[&str],
     data: &Value,
@@ -271,7 +284,7 @@ fn matches_query(
         s(card, "title"),
         s(card, "id"),
         holder_label(&card["holder"], data).as_str(),
-        address(&card["to"], data).as_str(),
+        address(to, data).as_str(),
         s(&card["holder"], "session"),
         s(&card["holder"], "branch"),
     ]) {
@@ -613,6 +626,55 @@ mod tests {
         assert_eq!(filters.results(&data, false).cards, [&data["cards"][0]]);
         data["settings"]["emoji"] = json!("");
         assert_eq!(person(&data["cards"][0]["holder"], &data), "Desk");
+    }
+
+    #[test]
+    fn approved_handoffs_share_the_inbox_destination_for_search_filters_and_counts() {
+        let data = json!({"settings":{"os":"macos"}, "cards":[
+            {"kind":"request","status":"doing","approved":true,"to":{"os":"windows"},
+                "handoff":{"approved":true,"to":{"os":"macos"}}},
+            {"kind":"request","status":"doing","approved":true,"to":{"os":"macos"},
+                "handoff":{"approved":true,"to":{"os":"macos"}}}
+        ]});
+        let mut filters = CardFilters::default();
+        let results = filters.results(&data, true);
+        assert_eq!((results.cards.len(), results.total), (2, 2));
+        for card in &results.cards {
+            assert_eq!(address(card_destination(card), &data), "macOS");
+        }
+        assert_eq!(
+            results.options["destination"],
+            BTreeMap::from([("macOS".to_owned(), 2)])
+        );
+        assert!(!inbox(&data["cards"][0], &json!({"os":"windows"})));
+        assert_eq!(data["cards"][0]["to"]["os"], "windows");
+        filters.query = "macOS".into();
+        assert_eq!(filters.results(&data, true).cards, results.cards);
+        filters.query = "Windows".into();
+        assert!(filters.results(&data, true).cards.is_empty());
+        filters.query.clear();
+        filters.values.insert("destination", "macOS".into());
+        assert_eq!(filters.results(&data, true).cards, results.cards);
+        filters.values.insert("destination", "Windows".into());
+        assert!(filters.results(&data, true).cards.is_empty());
+    }
+
+    #[test]
+    fn ordinary_requests_and_unapproved_or_accepted_handoffs_use_the_card_destination() {
+        let data = json!({"settings":{"os":"macos"}, "cards":[
+            {"kind":"request","status":"todo","approved":true,"to":{"os":"windows"}},
+            {"kind":"request","status":"doing","approved":true,"to":{"os":"windows"},
+                "handoff":{"approved":false,"to":{"os":"macos"}}},
+            {"kind":"request","status":"doing","approved":true,"to":{"os":"macos"},"handoff":null}
+        ]});
+        let cards = &data["cards"];
+        let mut filters = CardFilters::default();
+        assert_eq!(filters.results(&data, true).cards, [&cards[1]]);
+        assert_eq!(event(&cards[1], &data["settings"]), Some("pending"));
+        filters.query = "Windows".into();
+        assert_eq!(filters.results(&data, false).cards, [&cards[0], &cards[1]]);
+        filters.query = "macOS".into();
+        assert_eq!(filters.results(&data, false).cards, [&cards[2]]);
     }
 
     #[test]

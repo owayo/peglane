@@ -139,6 +139,8 @@ Assigning an issue on GitHub alone doesn't move it to **In progress**. A request
 
 Press `Ctrl+F` (`⌘F` on macOS) to search. Enter `studio #124` to find cards matching both terms. Search by title, repository, issue or PR number, computer name, emoji or agent. Combine the search with filters in the sidebar.
 
+While an approved handoff is pending, the card, search results and filter counts use the handoff recipient. After acceptance, they use the original request destination again.
+
 Use the destination filter to select one of several computers with the same name. The sidebar shows each computer’s emoji and keeps the selection when its name or emoji changes.
 
 ### Connect GitHub
