@@ -961,6 +961,87 @@ fn only_merged_pr_can_complete_a_standalone_pr_claim() -> Result<()> {
     Ok(())
 }
 
+fn standalone_pr(state: &str) -> Value {
+    json!({"kind":"pr","number":27,"assignee":"none","state":state})
+}
+
+// Expire the repository cursor between polls without waiting for the background timer.
+fn poll_repo(app: &App, expected: &[u64], rows: Vec<Value>) -> Result<()> {
+    app.shared.lock().store.append(
+        "sync:org/repo",
+        json!({"op":"github","fields":{"kind":"sync","last_sync":null},"at":now()}),
+    )?;
+    app.refresh_repo("org/repo", |numbers| {
+        let mut numbers = numbers.to_vec();
+        numbers.sort_unstable();
+        assert_eq!(numbers, expected);
+        Ok(rows)
+    })
+}
+
+#[test]
+fn standalone_pr_sync_preserves_claim_across_close_and_reopen_until_merge() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let a = actor("first");
+    let p = json!({"card":"org/repo#27","github_state":standalone_pr("open")});
+    let grant = app.claim(&p, &a, false)?;
+    for state in ["open", "closed", "open"] {
+        poll_repo(&app, &[27], vec![standalone_pr(state)])?;
+        let card = app.shared.lock().card(&p)?;
+        assert_eq!(card["status"], "doing");
+        assert_eq!(card["holder"], grant["holder"]);
+        assert_eq!(card["generation"], grant["generation"]);
+        assert_eq!(app.claim(&p, &actor("other"), false)?["result"], "denied");
+    }
+    assert_eq!(app.claim(&p, &a, false)?["result"], "granted");
+    let mut issue = authored(14);
+    let claim = json!({"card":"org/repo#14","github_state":issue});
+    assert_eq!(app.claim(&claim, &a, false)?["result"], "granted");
+    issue["state"] = json!("closed");
+    poll_repo(&app, &[14, 27], vec![standalone_pr("merged"), issue])?;
+    for id in ["gh:org/repo#27", "gh:org/repo#14"] {
+        let card = app.shared.lock().lookup(id)?;
+        assert_eq!(card["status"], "done");
+        assert!(card["holder"].is_null());
+    }
+    poll_repo(&app, &[], vec![])?;
+    Ok(())
+}
+
+#[test]
+fn standalone_pr_sync_rechecks_legacy_completions_before_allowing_a_new_claim() -> Result<()> {
+    for state in ["closed", "open", "merged"] {
+        let (app, _dir) = sandbox()?;
+        let a = actor("first");
+        let p = json!({"card":"org/repo#27","github_state":standalone_pr("open")});
+        let grant = app.claim(&p, &a, false)?;
+        app.shared.lock().store.append(
+            "gh:org/repo#27",
+            json!({"op":"github","at":now(),"fields":{"status":"done"}}),
+        )?;
+        poll_repo(&app, &[27], vec![])?;
+        assert_eq!(app.shared.lock().card(&p)?["status"], "done");
+        poll_repo(&app, &[27], vec![standalone_pr(state)])?;
+        let card = app.shared.lock().card(&p)?;
+        if state == "merged" {
+            assert_eq!(card["status"], "done");
+            poll_repo(&app, &[], vec![])?;
+            continue;
+        }
+        assert_eq!(card["status"], "todo");
+        assert!(card["holder"].is_null());
+        if state == "closed" {
+            let closed = json!({"card":p["card"],"github_state":standalone_pr("closed")});
+            assert_eq!(app.claim(&closed, &a, false)?["result"], "denied");
+            poll_repo(&app, &[27], vec![standalone_pr("open")])?;
+        }
+        let renewed = app.claim(&p, &a, false)?;
+        assert_eq!(renewed["result"], "granted");
+        assert_ne!(renewed["generation"], grant["generation"]);
+    }
+    Ok(())
+}
+
 #[test]
 fn pr_claim_by_same_session_stays_on_the_existing_issue() -> Result<()> {
     let (app, _dir) = sandbox()?;

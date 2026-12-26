@@ -219,6 +219,7 @@ fn merge_fields(card: &mut Value, fields: &Value) {
                     | "url"
                     | "pr"
                     | "pr_repo"
+                    | "merged"
                     | "to"
                     | "creator"
                     | "approved"

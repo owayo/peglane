@@ -37,17 +37,23 @@ impl Handler for Shared {
 }
 
 pub(super) fn github_fields(repo: &str, number: u64, data: &Value) -> Value {
-    let pr = data["kind"] == "pr";
-    let page = if pr { "pull" } else { "issues" };
+    let (kind, page) = if data["kind"] == "pr" {
+        ("pr", "pull")
+    } else {
+        ("issue", "issues")
+    };
     let mut fields = json!({
-        "kind":if pr {"pr"} else {"issue"},"repo":repo,"number":number,
+        "kind":kind,"repo":repo,"number":number,
         "title":data["title"].as_str().map(str::to_owned).unwrap_or_else(||format!("{repo}#{number}")),
         "url":format!("https://github.com/{repo}/{page}/{number}"),
         "labels":data["labels"],"assignees":data["assignees"],
         "pr":data["pr"].as_u64(),"pr_repo":data["pr_repo"],
     });
-    if matches!(data["state"].as_str(), Some("closed" | "merged")) {
+    if github::is_complete(kind, data["state"].as_str().unwrap_or_default()) {
         fields["status"] = json!("done");
+        if kind == "pr" {
+            fields["merged"] = json!(true);
+        }
     }
     fields
 }
@@ -427,9 +433,9 @@ impl App {
         let mut errors = vec![];
         for repo in repos {
             let repo = repo.to_lowercase();
-            let outcome = self
-                .github
-                .with_client(|client| self.refresh_repo(&repo, client));
+            let outcome = self.github.with_client(|client| {
+                self.refresh_repo(&repo, |numbers| client.refresh(&repo, numbers))
+            });
             let mut s = self.shared.lock();
             if let Err(e) = outcome {
                 let text = format!("{repo}: {e:#}");
@@ -443,7 +449,11 @@ impl App {
         Ok(())
     }
 
-    fn refresh_repo(&self, repo: &str, client: &github::Client) -> Result<()> {
+    pub(super) fn refresh_repo(
+        &self,
+        repo: &str,
+        fetch: impl FnOnce(&[u64]) -> Result<Vec<Value>>,
+    ) -> Result<()> {
         validate_repo(repo)?;
         let cursor = format!("sync:{repo}");
         let known = {
@@ -462,12 +472,14 @@ impl App {
                 .filter_map(|c| Some((c["number"].as_u64()?, c)))
                 .collect::<HashMap<_, _>>()
         };
-        let open = known
+        // The open list contains only issues. Older versions marked closed PRs
+        // done without recording a merge, so recheck them by number as well.
+        let tracked = known
             .iter()
-            .filter(|(_, c)| c["status"] != "done")
+            .filter(|(_, c)| c["status"] != "done" || c["kind"] == "pr" && c["merged"] != true)
             .map(|(&n, _)| n)
             .collect::<Vec<_>>();
-        let results = client.refresh(repo, &open)?;
+        let results = fetch(&tracked)?;
         let mut batch = vec![];
         let at = now();
         let mut s = self.shared.lock();
@@ -480,7 +492,10 @@ impl App {
                 if known.get(&n) != Some(&old) {
                     continue;
                 }
-                if old["status"] == "done" && data["state"] == "open" {
+                if old["status"] == "done"
+                    && (data["state"] == "open"
+                        || data["kind"] == "pr" && data["state"] == "closed")
+                {
                     fields["status"] = json!("todo");
                 }
                 if old["created_feed"].is_null()

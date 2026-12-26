@@ -366,9 +366,9 @@ impl Client {
             .context("GitHub Issue or PR not found")
     }
 
-    pub fn refresh(&self, repo: &str, known_open: &[u64]) -> Result<Vec<Value>> {
+    pub fn refresh(&self, repo: &str, tracked: &[u64]) -> Result<Vec<Value>> {
         let pages = self.query(Some(repo), &format!("{OPEN}{ISSUE}"), true)?;
-        collect(repo, known_open, pages, |repo, numbers| {
+        collect(repo, tracked, pages, |repo, numbers| {
             self.by_number(repo, numbers)
         })
     }
@@ -377,6 +377,14 @@ impl Client {
     /// The daemon also checks local claims before showing an issue as unstarted.
     pub fn created(&self) -> Result<(String, Vec<Value>)> {
         collect_created(self.query(None, &format!("{CREATED}{ISSUE}"), true)?)
+    }
+}
+
+pub fn is_complete(kind: &str, state: &str) -> bool {
+    match kind {
+        "issue" => state.eq_ignore_ascii_case("closed"),
+        "pr" => state.eq_ignore_ascii_case("merged"),
+        _ => false,
     }
 }
 
@@ -443,7 +451,7 @@ fn collect_created(pages: Value) -> Result<(String, Vec<Value>)> {
 
 fn collect(
     repo: &str,
-    known_open: &[u64],
+    tracked: &[u64],
     pages: Value,
     lookup: impl Fn(&str, &[u64]) -> Result<Vec<Value>>,
 ) -> Result<Vec<Value>> {
@@ -461,7 +469,7 @@ fn collect(
             }
         }
     }
-    let missing: Vec<_> = known_open
+    let missing: Vec<_> = tracked
         .iter()
         .copied()
         .filter(|n| seen.insert(*n))
