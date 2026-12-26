@@ -120,6 +120,21 @@ impl State {
             return Ok(());
         }
         for c in self.store.cards()? {
+            // The peer's winning claim may arrive before our first hook.
+            // Record this rebind against our own proposal, never the winner.
+            if c["conflict"] == true
+                && h["node_id"] == self.settings["node_id"]
+                && let Some(others) = c["other_claimants"].as_array()
+                && let Some(other) = others
+                    .iter()
+                    .find(|other| peglane_core::can_rebind_claimant(other, h))
+            {
+                self.store.append(
+                    c["id"].as_str().context("Missing card ID")?,
+                    json!({"op":"rebind", "holder":h, "base":generation(&c), "owner":other["stamp"],
+                           "at":now(), "author":display(h)}),
+                )?;
+            }
             let old = &c["holder"];
             if old["node_id"] != self.settings["node_id"] || old.is_null() {
                 continue;

@@ -39,6 +39,51 @@ fn sandbox_node(node: &str) -> Result<(App, TempDir)> {
 }
 
 #[test]
+fn conflict_notifications_follow_a_conversation_bound_after_sync() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let id = "gh:org/repo#2";
+    let mut other = Store::open(std::path::Path::new(":memory:"), "other")?;
+    let mut winner = actor("winner");
+    winner["node_id"] = json!("other");
+    let first = other.stamp();
+    other.append(
+        id,
+        json!({
+            "op":"claim", "base":0, "stamp":first, "holder":winner, "fields":{"kind":"issue"}
+        }),
+    )?;
+    let provisional = actor("local-run");
+    let mut bound = provisional.clone();
+    bound["session"] = json!("conversation");
+    {
+        let mut s = app.shared.lock();
+        s.store.observe(&first);
+        let second = s.store.stamp();
+        s.store.append(id, json!({
+            "op":"claim", "base":0, "stamp":second, "holder":provisional, "fields":{"kind":"issue"}
+        }))?;
+        let delta = other.delta(&s.store.summary()?)?;
+        s.store.apply(delta)?;
+        assert!(peglane_core::in_conflict(&s.lookup(id)?, &provisional));
+        s.observe_run(&bound)?;
+        let cursor = s.store.summary()?;
+        s.observe_run(&bound)?;
+        assert_eq!(s.store.summary()?, cursor);
+        assert!(peglane_core::verify(&s.lookup(id)?, &winner, Some(1)));
+    }
+    let hook = json!({"event":"UserPromptSubmit"});
+    assert_eq!(app.snapshot("hook", &hook, &bound)?["conflict"], true);
+    assert_eq!(
+        app.snapshot("hook", &hook, &provisional)?["conflict"],
+        false
+    );
+    let inbox = app.snapshot("inbox", &json!({}), &bound)?;
+    assert_eq!(inbox["cards"][0]["id"], id);
+    assert_eq!(inbox["cards"][0]["mine"], false);
+    Ok(())
+}
+
+#[test]
 fn github_credentials_are_desktop_only_and_optional() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let pid = std::process::id();

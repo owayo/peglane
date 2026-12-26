@@ -50,6 +50,18 @@ pub fn same(a: &Value, b: &Value) -> bool {
             .all(|k| a[*k] == b[*k])
 }
 
+/// A provisional conflict recipient can acquire a conversation ID only in
+/// the original run. Never use this match to authorize writes to the card.
+pub fn can_rebind_claimant(other: &Value, actor: &Value) -> bool {
+    other["stamp"].is_object()
+        && other["session"] == other["run_id"]
+        && actor["session"].as_str().is_some_and(|id| !id.is_empty())
+        && actor["session"] != other["session"]
+        && ["node_id", "provider", "run_id"]
+            .iter()
+            .all(|k| actor[*k].is_string() && actor[*k] == other[*k])
+}
+
 pub fn in_conflict(card: &Value, actor: &Value) -> bool {
     card["conflict"] == true
         && (same(&card["holder"], actor)
@@ -127,6 +139,16 @@ pub fn visible(mut card: Value, actor: &Value) -> Option<Value> {
     }
     card.as_object_mut()?.remove("previous");
     card.as_object_mut()?.remove("accepted_handoff");
+    if let Some(others) = card
+        .get_mut("other_claimants")
+        .and_then(Value::as_array_mut)
+    {
+        for other in others {
+            let fields = other.as_object_mut()?;
+            fields.remove("stamp");
+            fields.remove("run_id");
+        }
+    }
     card["external_input"] = json!(true);
     Some(card)
 }
@@ -226,6 +248,20 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
         return None;
     }
     let mut c = previous.unwrap_or_else(|| blank(id));
+    // A losing claim may have bound its conversation while disconnected.
+    // Retarget only its warning, without applying the losing owner's writes.
+    if op == "rebind" && a["owner"] != c["stamp"] {
+        if c["conflict"] == true
+            && a["base"] == c["generation"]
+            && let Some(others) = c.get_mut("other_claimants").and_then(Value::as_array_mut)
+            && let Some(other) = others.iter_mut().find(|other| {
+                other["stamp"] == a["owner"] && can_rebind_claimant(other, &a["holder"])
+            })
+        {
+            other["session"] = a["holder"]["session"].clone();
+        }
+        return Some(c);
+    }
     // Bind each write to the observed claim as well as its generation. Disconnected
     // machines can independently assign the same generation to different owners.
     let owner_matches =
@@ -252,12 +288,12 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
                     c["conflict"] = json!(true);
                     let new = serde_json::from_value::<Stamp>(a["stamp"].clone()).ok()?;
                     let old = serde_json::from_value::<Stamp>(c["stamp"].clone()).ok()?;
-                    let other = if new < old {
-                        &c["holder"]
-                    } else {
-                        &a["holder"]
-                    };
-                    let identity = json!({"node_id":other["node_id"], "provider":other["provider"], "session":other["session"]});
+                    let losing = if new < old { &c } else { a };
+                    let other = &losing["holder"];
+                    let identity = json!({
+                        "node_id":other["node_id"], "provider":other["provider"], "session":other["session"],
+                        "run_id":other["run_id"], "stamp":losing["stamp"]
+                    });
                     if !c["other_claimants"].is_array() {
                         c["other_claimants"] = json!([]);
                     }
