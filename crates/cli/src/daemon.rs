@@ -117,6 +117,11 @@ impl State {
 
     fn observe_run(&mut self, h: &Value) -> Result<()> {
         if h["state"] == "interrupted" {
+            if h["node_id"] == self.settings["node_id"]
+                && let Some(id) = h["run_id"].as_str()
+            {
+                self.store.end_run(id)?;
+            }
             return Ok(());
         }
         for c in self.store.cards()? {
@@ -442,6 +447,15 @@ impl App {
             if gui {
                 json!({"node":settings["name"],"node_id":settings["node_id"],"provider":"human","session":"desktop","os":settings["os"]})
             } else {
+                // A delayed end for the previous run must not resolve to the
+                // resumed conversation in the same host process.
+                if method == "hook"
+                    && p["event"] == "SessionEnd"
+                    && let Some(id) = p["run_id"].as_str()
+                    && s.store.run_ended(id)?
+                {
+                    return Ok(json!({"ok":true}));
+                }
                 let actor = s.sessions.resolve(pid, &settings, &p, method == "hook");
                 ensure!(
                     actor["session_conflict"] != true,
@@ -486,12 +500,7 @@ pub fn run() -> Result<()> {
     let settings = config::load(&dir)?;
     let cfg = config::network(&dir, &settings)?;
     let store = Store::open(&dir.join("state.sqlite"), &cfg.node_id)?;
-    let mut sessions = Sessions::default();
-    for c in store.cards()? {
-        if c["holder"]["node_id"] == cfg.node_id {
-            sessions.restore(&c["holder"]);
-        }
-    }
+    let sessions = Sessions::restore_claims(&store, &cfg.node_id)?;
     let shared = Arc::new(Shared(Mutex::new(State {
         store,
         sessions,

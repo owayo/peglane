@@ -314,6 +314,101 @@ fn adding_and_removing_profiles_preserves_existing_files_and_settings() -> Resul
     Ok(())
 }
 
+fn session_hook(app: &App, event: &str, session: &str) -> Result<Value> {
+    app.dispatch(
+        std::process::id(),
+        "hook",
+        json!({"provider":"codex", "event":event, "session_id":session, "thread_id":session, "cwd":app.home}),
+    )
+}
+
+fn claim_in_session(app: &App, session: &str, resume: bool) -> Result<Value> {
+    session_hook(app, "SessionStart", session)?;
+    app.dispatch(
+        std::process::id(),
+        "task_claim",
+        json!({"card":"org/repo#2", "clientInfo":{"name":"codex"}, "thread_id":session,
+               "resume":resume, "cwd":app.home, "github_state":{"assignee":"none", "state":"open"}}),
+    )
+}
+
+fn start_claimed_session(app: &App) -> Result<Value> {
+    let claim = claim_in_session(app, "chat", false)?;
+    assert_eq!(claim["result"], "granted");
+    Ok(claim["holder"].clone())
+}
+
+fn restart_sessions(app: &App) -> Result<()> {
+    let mut s = app.shared.lock();
+    s.store = Store::open(&app.home.join("state.sqlite"), "one")?;
+    s.sessions = Sessions::restore_claims(&s.store, "one")?;
+    s.sessions.refresh();
+    Ok(())
+}
+
+#[test]
+fn session_end_survives_restart_without_releasing_the_claim() -> Result<()> {
+    for ended in [false, true] {
+        for restart in [false, true] {
+            let (app, _dir) = sandbox()?;
+            let original = start_claimed_session(&app)?;
+            if ended {
+                let summary = app.shared.lock().store.summary()?;
+                session_hook(&app, "SessionEnd", "chat")?;
+                assert_eq!(app.shared.lock().store.summary()?, summary);
+            }
+            if restart {
+                restart_sessions(&app)?;
+            }
+            let sessions = app.shared.lock().sessions.list();
+            assert_eq!(
+                sessions.is_empty(),
+                ended,
+                "ended={ended}, restart={restart}"
+            );
+            let card = app.shared.lock().lookup("gh:org/repo#2")?;
+            assert!(peglane_core::verify(&card, &original, Some(1)));
+            let reply = claim_in_session(&app, "different", true)?;
+            assert_eq!(reply["result"], if ended { "granted" } else { "denied" });
+            assert_eq!(
+                reply["holder"]["session"],
+                if ended { "different" } else { "chat" }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ending_a_previous_run_does_not_interrupt_a_resumed_conversation() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let mut old = start_claimed_session(&app)?;
+    session_hook(&app, "SessionEnd", "chat")?;
+    restart_sessions(&app)?;
+    session_hook(&app, "SessionStart", "chat")?;
+    let card = app.shared.lock().lookup("gh:org/repo#2")?;
+    assert!(peglane_core::verify(&card, &old, Some(1)));
+    assert_ne!(card["holder"]["run_id"], old["run_id"]);
+    old["state"] = json!("interrupted");
+    app.shared.lock().observe_run(&old)?;
+    app.dispatch(
+        std::process::id(),
+        "hook",
+        json!({"provider":"codex", "event":"SessionEnd", "session_id":"chat",
+               "thread_id":"chat", "run_id":old["run_id"], "cwd":app.home}),
+    )?;
+    assert_eq!(app.shared.lock().sessions.list().len(), 1);
+    let mut remote = card["holder"].clone();
+    remote["state"] = json!("interrupted");
+    remote["node_id"] = json!("other");
+    app.shared.lock().observe_run(&remote)?;
+    restart_sessions(&app)?;
+    let sessions = app.shared.lock().sessions.list();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["run_id"], card["holder"]["run_id"]);
+    Ok(())
+}
+
 #[test]
 fn created_refresh_is_atomic_idempotent_and_reversible() -> Result<()> {
     let (app, _dir) = sandbox()?;

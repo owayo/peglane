@@ -79,7 +79,11 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS cards (
                 id TEXT PRIMARY KEY, value TEXT NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS ended_runs (
+                node TEXT NOT NULL, run_id TEXT NOT NULL,
+                PRIMARY KEY (node, run_id)
+             ) WITHOUT ROWID;",
         )?;
         // Match github_id and same across active cards. Keep this derived
         // conflict out of the single-card replay so a release or relink clears
@@ -120,6 +124,24 @@ impl Store {
                 node: node_id.to_owned(),
             },
         })
+    }
+
+    /// A session end is local to this node. Keep one marker per run outside
+    /// the replicated log, even if replay temporarily hides its claims.
+    pub fn end_run(&self, run_id: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO ended_runs (node, run_id) VALUES (?1, ?2)",
+            params![self.clock.node, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn run_ended(&self, run_id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ended_runs WHERE node = ?1 AND run_id = ?2)",
+            params![self.clock.node, run_id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn stamp(&mut self) -> Stamp {
