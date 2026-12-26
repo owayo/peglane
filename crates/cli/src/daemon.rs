@@ -120,6 +120,15 @@ impl State {
             return Ok(());
         }
         for c in self.store.cards()? {
+            if h["node_id"] == self.settings["node_id"] && peglane_core::can_rebind_creator(&c, h) {
+                self.store.append(
+                    c["id"].as_str().context("Missing card ID")?,
+                    json!({"op":"rebind_creator", "creator":{
+                        "node_id":h["node_id"], "provider":h["provider"],
+                        "run_id":h["run_id"], "session":h["session"]
+                    }}),
+                )?;
+            }
             // The peer's winning claim may arrive before our first hook.
             // Record this rebind against our own proposal, never the winner.
             if c["conflict"] == true

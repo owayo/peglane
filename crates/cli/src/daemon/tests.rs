@@ -118,6 +118,100 @@ fn board(app: &App) -> Result<Vec<Value>> {
 }
 
 #[test]
+fn pending_request_stays_with_creator_regardless_of_first_hook_order() -> Result<()> {
+    for hook_first in [false, true] {
+        let (app, _dir) = sandbox()?;
+        let call = |method: &str, mut p: Value| {
+            p["clientInfo"] = json!({"name":"claude-code"});
+            app.dispatch(std::process::id(), method, p)
+        };
+        let hook = || {
+            call(
+                "hook",
+                json!({
+                    "provider":"claude-code", "event":"UserPromptSubmit", "session_id":"chat"
+                }),
+            )
+        };
+        let before = call("whoami", json!({}))?["session"].clone();
+        assert_eq!(before["session"], before["run_id"]);
+        if hook_first {
+            hook()?;
+        }
+        let created = call("request_create", json!({"title":"Test"}))?;
+        let card = json!({"card":created["card"]});
+        let original = app.shared.lock().card(&card)?;
+        if !hook_first {
+            hook()?;
+        }
+        let after = call("whoami", json!({}))?["session"].clone();
+        assert_eq!(after["run_id"], before["run_id"]);
+        assert_eq!(after["session"], "chat");
+        let current = call("task_get", card.clone())?["card"].clone();
+        assert!(same(&current["creator"], &after));
+        assert_eq!(current["approved"], false);
+        assert_eq!(current["approval_hash"], original["approval_hash"]);
+        assert!(app.task("task_get", &card, &before, false).is_err());
+        let edit = json!({"card":created["card"], "body":"Revised"});
+        assert!(
+            app.task("task_update", &edit, &actor("other"), false)
+                .is_err()
+        );
+        assert_eq!(call("task_update", edit)?["ok"], true);
+        assert_eq!(call("task_get", card.clone())?["card"]["body"], "Revised");
+        assert!(app.task("task_get", &card, &actor("other"), false).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn creator_rebind_is_scoped_to_the_provisional_run_and_survives_replay() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let creator = actor("run");
+    let request = app.create(&json!({"title":"Test"}), &creator, false)?;
+    let id = request["card"].as_str().unwrap();
+    let hash = app.shared.lock().lookup(id)?["approval_hash"].clone();
+    let params = json!({"card":id,"approval_hash":hash});
+    app.task("approve", &params, &creator, true)?;
+    assert_eq!(app.claim(&params, &actor("worker"), false)?["ok"], true);
+    let mut bound = creator.clone();
+    bound["session"] = json!("chat");
+    let mut s = app.shared.lock();
+    let original = s.lookup(id)?;
+    for (key, value) in [
+        ("node_id", "other"),
+        ("provider", "claude-code"),
+        ("run_id", "other"),
+    ] {
+        let mut different = bound.clone();
+        different[key] = json!(value);
+        s.observe_run(&different)?;
+        assert_eq!(s.lookup(id)?, original);
+        let action = json!({"op":"rebind_creator", "creator":different});
+        assert_eq!(
+            peglane_core::reduce(id, Some(original.clone()), &action).unwrap(),
+            original
+        );
+    }
+    s.observe_run(&bound)?;
+    let mut expected = original;
+    expected["creator"]["session"] = json!("chat");
+    assert_eq!(s.lookup(id)?, expected);
+    let mut events = s.store.delta(&json!({}))?;
+    let mut remote = Store::open(std::path::Path::new(":memory:"), "remote")?;
+    let rebind = events.as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(rebind["action"]["op"], "rebind_creator");
+    remote.apply(json!([rebind]))?;
+    remote.apply(events)?;
+    remote.apply(json!([rebind]))?;
+    assert_eq!(remote.get(id)?.unwrap(), expected);
+    bound["session"] = json!("another");
+    s.observe_run(&bound)?;
+    assert_eq!(s.lookup(id)?, expected);
+    Ok(())
+}
+
+#[test]
 fn agent_folders_are_local_persistent_and_independent_of_group_setup() -> Result<()> {
     let (app, home) = sandbox()?;
     let private = home.path().join(".claude-private");

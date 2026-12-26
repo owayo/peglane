@@ -50,16 +50,23 @@ pub fn same(a: &Value, b: &Value) -> bool {
             .all(|k| a[*k] == b[*k])
 }
 
+fn provisional_run_matches(old: &Value, actor: &Value) -> bool {
+    old["session"] == old["run_id"]
+        && actor["session"].as_str().is_some_and(|id| !id.is_empty())
+        && actor["session"] != old["session"]
+        && ["node_id", "provider", "run_id"]
+            .iter()
+            .all(|k| actor[*k].as_str().is_some_and(|id| !id.is_empty()) && actor[*k] == old[*k])
+}
+
 /// A provisional conflict recipient can acquire a conversation ID only in
 /// the original run. Never use this match to authorize writes to the card.
 pub fn can_rebind_claimant(other: &Value, actor: &Value) -> bool {
-    other["stamp"].is_object()
-        && other["session"] == other["run_id"]
-        && actor["session"].as_str().is_some_and(|id| !id.is_empty())
-        && actor["session"] != other["session"]
-        && ["node_id", "provider", "run_id"]
-            .iter()
-            .all(|k| actor[*k].is_string() && actor[*k] == other[*k])
+    other["stamp"].is_object() && provisional_run_matches(other, actor)
+}
+
+pub fn can_rebind_creator(card: &Value, actor: &Value) -> bool {
+    card["kind"] == "request" && provisional_run_matches(&card["creator"], actor)
 }
 
 pub fn in_conflict(card: &Value, actor: &Value) -> bool {
@@ -248,6 +255,14 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
         return None;
     }
     let mut c = previous.unwrap_or_else(|| blank(id));
+    // The author can learn its conversation ID independently of a peer's
+    // approval or claim. Bind the original run without editing card content.
+    if op == "rebind_creator" {
+        if can_rebind_creator(&c, &a["creator"]) {
+            c["creator"]["session"] = a["creator"]["session"].clone();
+        }
+        return Some(c);
+    }
     // A losing claim may have bound its conversation while disconnected.
     // Retarget only its warning, without applying the losing owner's writes.
     if op == "rebind" && a["owner"] != c["stamp"] {
