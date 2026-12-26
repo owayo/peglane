@@ -193,9 +193,8 @@ impl Sessions {
 
     fn bind(&mut self, caller: Caller, settings: &Value, params: &Value, hook: bool) -> Value {
         let event = if hook { params["event"].as_str() } else { None };
-        let thread = (caller.provider == "codex")
-            .then(|| nonempty(&params["thread_id"]))
-            .flatten();
+        let is_codex = caller.provider == "codex";
+        let thread = is_codex.then(|| nonempty(&params["thread_id"])).flatten();
         let session = if hook {
             nonempty(&params["session_id"]).or(thread)
         } else {
@@ -217,9 +216,9 @@ impl Sessions {
             .or(current)
             .or_else(|| {
                 existing.find(|h| {
-                    // Codex app-server can multiplex several threads in a single
-                    // process. Do not silently switch a different live thread.
-                    thread.is_none() || h["session"] == h["run_id"]
+                    // Codex can host multiple conversations in one process.
+                    // A hook's session_id identifies one even without thread_id.
+                    !is_codex || session.is_none() || h["session"] == h["run_id"]
                 })
             })
             .cloned()
@@ -390,6 +389,58 @@ mod tests {
         let resumed = hook(&mut sessions, "SessionStart");
         assert_ne!(resumed["run_id"], first["run_id"]);
         assert_eq!(resumed["session"], "chat");
+    }
+
+    #[test]
+    fn codex_hooks_keep_sessions_in_one_process_separate_with_or_without_thread_id() {
+        for with_thread_id in [false, true] {
+            let mut sessions = Sessions::default();
+            let provisional = sessions.bind(AGENT, &Value::Null, &Value::Null, false);
+            let hook = |s: &mut Sessions, event: &str, id: &str| {
+                let mut params = json!({"event": event, "session_id": id});
+                if with_thread_id {
+                    params["thread_id"] = json!(id);
+                }
+                s.bind(AGENT, &Value::Null, &params, true)
+            };
+
+            let first = hook(&mut sessions, "SessionStart", "A");
+            assert_eq!(first["run_id"], provisional["run_id"]);
+            assert_eq!(first["session"], "A");
+            let second = hook(&mut sessions, "SessionStart", "B");
+            assert_eq!(second["session"], "B");
+            assert_ne!(first["run_id"], second["run_id"]);
+            assert_eq!(hook(&mut sessions, "SessionStart", "A"), first);
+            assert_eq!(sessions.list().len(), 2);
+
+            let ended = hook(&mut sessions, "SessionEnd", "A");
+            assert_eq!(ended["run_id"], first["run_id"]);
+            assert_eq!(sessions.list(), std::slice::from_ref(&second));
+            hook(&mut sessions, "SessionEnd", "A");
+            assert_eq!(sessions.list(), [second]);
+        }
+    }
+
+    #[test]
+    fn claude_hooks_reuse_the_run_when_the_session_id_changes() {
+        let mut sessions = Sessions::default();
+        let caller = Caller {
+            provider: "claude-code",
+            ..AGENT
+        };
+        let mut start = |id: &str| {
+            sessions.bind(
+                caller,
+                &Value::Null,
+                &json!({"event":"SessionStart","session_id":id}),
+                true,
+            )
+        };
+        let first = start("A");
+        let second = start("B");
+        assert_eq!(first["run_id"], second["run_id"]);
+        assert_eq!(second["session"], "B");
+        assert_eq!(sessions.list(), [second]);
     }
 
     #[test]
