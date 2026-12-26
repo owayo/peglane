@@ -599,6 +599,38 @@ fn created_refresh_is_atomic_idempotent_and_reversible() -> Result<()> {
 }
 
 #[test]
+fn created_refresh_reopens_only_the_same_accounts_completed_issue() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let a = actor("first");
+    let fetch = || Ok(("Me".into(), vec![authored(2)]));
+    let imported = app.refresh_created(fetch)?;
+    let p = json!({"card":"org/repo#2", "github_state":authored(2)});
+    let mut release = app.claim(&p, &a, false)?;
+    release["completed"] = json!(true);
+    release["github_state"] = json!({"kind":"issue", "state":"closed"});
+    // A response already in flight at completion is too old to reopen this card.
+    let stale = app.refresh_created(|| {
+        assert_eq!(app.task("task_release", &release, &a, false)?["ok"], true);
+        fetch()
+    })?;
+    assert_eq!(stale["created_ids"], json!([]));
+    let done = app.shared.lock().card(&p)?;
+    assert_eq!(done["status"], "done");
+    let other = app.refresh_created(|| Ok(("Other".into(), vec![authored(2)])))?;
+    assert_eq!(other["created_ids"], json!([]));
+    assert_eq!(app.shared.lock().card(&p)?, done);
+
+    assert_eq!(app.refresh_created(fetch)?, imported);
+    let reopened = app.shared.lock().card(&p)?;
+    assert_eq!(reopened["status"], "todo");
+    for key in ["id", "thread", "generation", "created_feed"] {
+        assert_eq!(reopened[key], done[key]);
+    }
+    assert_eq!(app.claim(&p, &a, false)?["result"], "granted");
+    Ok(())
+}
+
+#[test]
 fn created_refresh_protects_existing_work_and_monitoring() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let a = actor("first");

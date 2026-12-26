@@ -156,6 +156,8 @@ Choose another method and select **Switch connection** to verify it before repla
 
 On the board, select **Refresh issues**. Peglane checks the [issues you created](https://github.com/issues/created) under the account connected on this computer across repositories accessible through the selected method. An open issue appears in **To do** if it has no assignee, linked branch, open pull request or Peglane claim.
 
+If you reopen an issue you previously imported this way, refresh with the same account. Once the issue meets the conditions above, its original card returns to **To do** with its history intact.
+
 The result shows the account and the number of matches, including cards already on the board. If filters hide any matches, select **Clear filters**. Refreshing leaves the watch list and its automatic sync unchanged.
 
 ### Find a connected session

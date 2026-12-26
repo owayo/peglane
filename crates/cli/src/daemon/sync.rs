@@ -324,8 +324,13 @@ impl App {
             .refresh_lock
             .try_lock()
             .map_err(|_| anyhow::anyhow!("An issue refresh is already running"))?;
-        // No DB lock or state changes until all pages have been read. The
-        // account selection and list changes are committed together below.
+        // A search started before a claim was completed cannot prove that
+        // the issue reopened. Release the lock before fetching any pages.
+        let before = self.shared.lock().store.cards()?;
+        let known: HashMap<_, _> = before
+            .iter()
+            .filter_map(|c| Some((c["id"].as_str()?, c)))
+            .collect();
         let (login, issues) = fetch()?;
         ensure!(!login.trim().is_empty(), "Missing GitHub login");
         let feed = login.to_ascii_lowercase();
@@ -342,16 +347,11 @@ impl App {
             }
         }
         let mut s = self.shared.lock();
-        let current = s.store.cards()?;
-        let known: HashMap<_, _> = current
-            .iter()
-            .filter_map(|c| Some((c["id"].as_str()?, c)))
-            .collect();
         let at = now();
         let mut batch = vec![];
         let cursor = format!("sync:created:{}", s.settings["node_id"].as_str().unwrap());
-        if known
-            .get(cursor.as_str())
+        if s.store
+            .get(&cursor)?
             .is_none_or(|c| c["created_feed"] != feed)
         {
             batch.push((
@@ -363,7 +363,25 @@ impl App {
         }
         let mut ids = Vec::new();
         for (id, fields) in &candidates {
-            if let Some(old) = known.get(id.as_str()) {
+            if let Some(old) = s.store.get(id)? {
+                if old["kind"] == "issue"
+                    && old["status"] == "done"
+                    && old["created_feed"] == feed
+                    && old["holder"].is_null()
+                    && known.get(id.as_str()).copied() == Some(&old)
+                {
+                    let mut reopened = fields.clone();
+                    reopened["status"] = json!("todo");
+                    batch.push((
+                        id.clone(),
+                        json!({
+                            "op":"github","fields":reopened,"created_feed":feed,"at":at,
+                            "base":generation(&old),"reopen":old["updated_at"]
+                        }),
+                    ));
+                    ids.push(id);
+                    continue;
+                }
                 if old["kind"] != "issue"
                     || old["status"] != "todo"
                     || !old["holder"].is_null()
@@ -405,6 +423,7 @@ impl App {
                 && card["status"] == "todo"
                 && card["created_hidden"] != true
                 && !candidates.contains_key(id)
+                && s.store.get(id)?.as_ref() == Some(card)
             {
                 // An issue absent from the list may have become inaccessible.
                 // Hide it without inferring closure or destroying its history.
