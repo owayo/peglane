@@ -252,9 +252,23 @@ impl Config {
         }
     }
 
+    fn ensure_unchanged(&self) -> Result<()> {
+        let unchanged = match fs::read(&self.path) {
+            Ok(bytes) => self.exists && bytes == self.text.as_bytes(),
+            Err(e) if e.kind() == ErrorKind::NotFound => !self.exists,
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            unchanged,
+            "{} changed during setup. Please retry.",
+            self.path.display()
+        );
+        Ok(())
+    }
+
     fn save(self, updated: &str) -> Result<()> {
         if updated == self.text {
-            return Ok(());
+            return self.ensure_unchanged();
         }
         let dir = self
             .path
@@ -265,11 +279,7 @@ impl Config {
         tmp.write_all(updated.as_bytes())?;
         tmp.as_file().sync_all()?;
         if self.exists {
-            ensure!(
-                fs::read_to_string(&self.path)? == self.text,
-                "{} changed during setup. Please retry.",
-                self.path.display()
-            );
+            self.ensure_unchanged()?;
             tmp.persist(&self.path)?;
         } else {
             tmp.persist_noclobber(&self.path)?;
@@ -426,6 +436,21 @@ exit 1
         assert!(previous.save("new = true").is_err());
         assert!(codex(home.path()).is_err());
         assert_eq!(fs::read_to_string(path)?, "broken = [");
+
+        let path = home.path().join("settings.json");
+        let hooks = json_hooks("{}", "claude-code")?;
+        fs::write(&path, &hooks)?;
+        let previous = Config::read(&path)?;
+        fs::write(&path, "{}")?;
+        let error = previous.save(&hooks).unwrap_err();
+        assert!(error.to_string().contains("Please retry."));
+        assert_eq!(fs::read_to_string(&path)?, "{}");
+
+        fs::write(&path, &hooks)?;
+        let previous = Config::read(&path)?;
+        fs::remove_file(&path)?;
+        assert!(previous.save(&hooks).is_err());
+        assert!(!path.try_exists()?);
         Ok(())
     }
 }

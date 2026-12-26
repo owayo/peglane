@@ -120,6 +120,8 @@ To register MCP and hooks from a terminal, run `peglane setup claude` or `peglan
 
 Keep agent configuration folders separate from Peglane’s data folder (`PEGLANE_HOME`, normally `~/.peglane`). If any selected folder points to that data folder, setup stops before registering any agent.
 
+If setup reports a concurrent edit, check the settings file and retry. Peglane leaves the other edit in place.
+
 If Claude Code already has a `peglane` MCP server, setup keeps it and marks the affected folder in Settings. Set `CLAUDE_CONFIG_DIR` to each marked folder and run `claude mcp get peglane` before restarting Claude Code. The JSON reply lists those folders in `verify_claude_mcp`.
 
 The `resolve-github-issues` skill checks claims automatically when `peglane` is on PATH. Use the [optional patch](integrations/README.md) only if your copy lacks that integration.
