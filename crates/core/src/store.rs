@@ -1001,6 +1001,37 @@ mod tests {
     }
 
     #[test]
+    fn reordered_closure_and_reopening_keep_the_same_github_time_on_replay() -> Result<()> {
+        let mut source = memory("one")?;
+        let mut peer = memory("two")?;
+        let id = "gh:org/repo#3";
+        source.append(
+            id,
+            json!({"op":"github","fields":{"kind":"issue",
+            "status":"done","closed_at":"2026-12-25T10:32:53Z"}}),
+        )?;
+        source.append(id, json!({"op":"github","fields":{"status":"todo"}}))?;
+        source.append(
+            id,
+            json!({"op":"github","fields":{"status":"done",
+            "closed_at":"2026-12-26T01:20:00Z"}}),
+        )?;
+        source.append(
+            id,
+            json!({"op":"comment","note":"Follow-up","at":"2026-12-27T11:00:00Z"}),
+        )?;
+        let events = source.delta(&json!({}))?;
+        peer.apply(json!([events[2], events[0]]))?;
+        peer.apply(json!([events[3], events[1]]))?;
+        peer.apply(events)?;
+        assert_eq!(peer.get(id)?, source.get(id)?);
+        let card = peer.get(id)?.unwrap();
+        assert_eq!(card["closed_at"], "2026-12-26T01:20:00Z");
+        assert_eq!(card["updated_at"], "2026-12-27T11:00:00Z");
+        Ok(())
+    }
+
+    #[test]
     fn gap_survives_restart_and_releases_all_affected_cards() -> Result<()> {
         let mut source = memory("win")?;
         source.append("R1", create("Hello"))?;

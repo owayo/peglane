@@ -148,6 +148,10 @@ The `resolve-github-issues` skill checks claims automatically when `peglane` is 
 
 The board starts with **To do**, **In progress** and **In review**. Turn on **Show done** to add a fourth column and search completed cards updated in the last 30 days. Switch between **Together**, **By PC** and **By repository**. Click a row heading to collapse or expand it.
 
+**Recently closed issues** groups closures by minute and shows the three most recent groups, newest first, alongside today's total. Click a time to see which issues closed that minute. Click a repository and issue number to open the issue on GitHub.
+
+Times and dates use this computer's local time. The summary counts closed issues across the whole board with a known GitHub closure time, regardless of search, filters or **Show done**. Reopened issues drop out of the count. The summary stays hidden when no issues qualify.
+
 In rows with issues, the hint below each column heading explains how Peglane groups issues. Both **In progress** and **In review** correspond to open GitHub issues. The difference is whether the card has a linked PR.
 
 | Column | GitHub issue | What Peglane tracks |

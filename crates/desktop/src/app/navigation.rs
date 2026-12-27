@@ -113,6 +113,7 @@ impl Screen {
                 .primary(),
             );
         }
+        let show_closures = self.page == Page::Board && !self.closures.groups.is_empty();
         let mut header = col()
             .gap_0()
             .flex_none()
@@ -125,7 +126,8 @@ impl Screen {
                     .px_4()
                     .py_2()
                     .justify_between()
-                    .child(heading)
+                    .child(heading.when(show_closures, |el| el.min_w(gpui::relative(0.2))))
+                    .when(show_closures, |el| el.child(self.recent_closures(cx)))
                     .child(actions),
             );
         if let Some(results) = results {

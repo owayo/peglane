@@ -897,7 +897,8 @@ fn created_refresh_reopens_only_the_same_accounts_completed_issue() -> Result<()
     let p = json!({"card":"org/repo#2", "github_state":authored(2)});
     let mut release = app.claim(&p, &a, false)?;
     release["completed"] = json!(true);
-    release["github_state"] = json!({"kind":"issue", "state":"closed"});
+    release["github_state"] = json!({"kind":"issue", "state":"closed",
+        "closed_at":"2026-12-26T10:32:53Z"});
     // A response already in flight at completion is too old to reopen this card.
     let stale = app.refresh_created(|| {
         assert_eq!(app.task("task_release", &release, &a, false)?["ok"], true);
@@ -906,6 +907,7 @@ fn created_refresh_reopens_only_the_same_accounts_completed_issue() -> Result<()
     assert_eq!(stale["created_ids"], json!([]));
     let done = app.shared.lock().card(&p)?;
     assert_eq!(done["status"], "done");
+    assert_eq!(done["closed_at"], "2026-12-26T10:32:53Z");
     let other = app.refresh_created(|| Ok(("Other".into(), vec![authored(2)])))?;
     assert_eq!(other["created_ids"], json!([]));
     assert_eq!(app.shared.lock().card(&p)?, done);
@@ -913,6 +915,7 @@ fn created_refresh_reopens_only_the_same_accounts_completed_issue() -> Result<()
     assert_eq!(app.refresh_created(fetch)?, imported);
     let reopened = app.shared.lock().card(&p)?;
     assert_eq!(reopened["status"], "todo");
+    assert!(reopened["closed_at"].is_null());
     for key in ["id", "thread", "generation", "created_feed"] {
         assert_eq!(reopened[key], done[key]);
     }
@@ -1381,6 +1384,25 @@ fn poll_repo(app: &App, expected: &[u64], rows: Vec<Value>) -> Result<()> {
         assert_eq!(numbers, expected);
         Ok(rows)
     })
+}
+
+#[test]
+fn repository_sync_tracks_the_last_issue_closure_across_reopening() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let open = authored(14);
+    poll_repo(&app, &[], vec![open.clone()])?;
+    for at in ["2026-12-26T10:32:53Z", "2026-12-27T01:40:00Z"] {
+        let mut closed = open.clone();
+        closed["state"] = json!("closed");
+        closed["closed_at"] = json!(at);
+        poll_repo(&app, &[14], vec![closed])?;
+        assert_eq!(board(&app)?[0]["closed_at"], at);
+        poll_repo(&app, &[], vec![open.clone()])?;
+        let reopened = &board(&app)?[0];
+        assert_eq!(reopened["status"], "todo");
+        assert!(reopened["closed_at"].is_null());
+    }
+    Ok(())
 }
 
 #[test]

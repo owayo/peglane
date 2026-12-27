@@ -225,6 +225,7 @@ fn merge_fields(card: &mut Value, fields: &Value) {
                     | "pr"
                     | "pr_repo"
                     | "merged"
+                    | "closed_at"
                     | "to"
                     | "creator"
                     | "approved"
@@ -399,6 +400,9 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
                     return Some(c);
                 }
                 c["status"] = json!("done");
+                if c["kind"] == "issue" && a["closed_at"].is_string() {
+                    c["closed_at"] = a["closed_at"].clone();
+                }
             }
             clear_claim(&mut c);
             if c["kind"] == "request" {
@@ -470,6 +474,9 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
                 }
             }
             merge_fields(&mut c, &a["fields"]);
+            if c["status"] != "done" {
+                c.as_object_mut()?.remove("closed_at");
+            }
         }
         "comment" => {}
         _ => return Some(c),

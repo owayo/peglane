@@ -48,11 +48,11 @@ fn github_state(account: &github::Account, p: &Value, repo: &str, number: u64) -
     Ok(data.clone())
 }
 
-fn completed_on_github(account: &github::Account, card: &Value, p: &Value) -> Result<bool> {
+fn github_completion(account: &github::Account, card: &Value, p: &Value) -> Result<Option<Value>> {
     // A merged PR may have addressed just part of its linked Issue. Always
     // verify the canonical card, even if the caller supplied its PR alias.
     let Some(kind @ ("issue" | "pr")) = card["kind"].as_str() else {
-        return Ok(false);
+        return Ok(None);
     };
     let data = github_state(
         account,
@@ -60,8 +60,9 @@ fn completed_on_github(account: &github::Account, card: &Value, p: &Value) -> Re
         text(card, "repo")?,
         card["number"].as_u64().context("Missing card number")?,
     )?;
-    Ok(data.get("kind").is_none_or(|k| *k == card["kind"])
-        && github::is_complete(kind, text(&data, "state")?))
+    let complete = data.get("kind").is_none_or(|k| *k == card["kind"])
+        && github::is_complete(kind, text(&data, "state")?);
+    Ok(complete.then_some(data))
 }
 
 // A PR can close several Issues. A claim for one must not borrow another
@@ -468,18 +469,25 @@ impl App {
             "task_verify" if mine => return Ok(granted(&card, &[])),
             "task_release" if mine => {
                 let completed = p["completed"] == true;
-                if completed
-                    && (expected.is_none()
-                        || card["conflict"] == true
-                        || !completed_on_github(&self.github, &card, p)?)
-                {
+                let completion = if completed && expected.is_some() && card["conflict"] != true {
+                    github_completion(&self.github, &card, p)?
+                } else {
+                    None
+                };
+                if completed && completion.is_none() {
                     return Ok(denied(
                         &id,
                         &card["holder"],
                         "Completion requires the current, uncontested generation and a closed Issue or merged PR",
                     ));
                 }
-                json!({"op":"release","completed":completed,"note":p["reason"].as_str().unwrap_or(if completed {"Completed"} else {"Released"})})
+                let mut release = json!({"op":"release","completed":completed,"note":p["reason"].as_str().unwrap_or(if completed {"Completed"} else {"Released"})});
+                if card["kind"] == "issue"
+                    && let Some(at) = completion.as_ref().and_then(github::closed_at)
+                {
+                    release["closed_at"] = json!(at);
+                }
+                release
             }
             "force_release" if gui && expected.is_some() => {
                 if !p["stamp"].is_object() || p["stamp"] != card["stamp"] {

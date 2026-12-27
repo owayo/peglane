@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 const ISSUE: &str = r#"
 fragment IssueFields on Issue {
-  __typename number title url state
+  __typename number title url state closedAt
   assignees(first: 100) { nodes { login } }
   labels(first: 100) { nodes { name } }
   linkedBranches(first: 1) { totalCount }
@@ -101,6 +101,7 @@ struct Node {
     url: String,
     #[serde(alias = "prState")]
     state: String,
+    closed_at: Option<String>,
     assignees: Nodes<User>,
     labels: Nodes<Label>,
     linked_branches: Option<Branches>,
@@ -161,6 +162,9 @@ fn project(repo: &str, viewer: &str, input: Value) -> Result<Value> {
         "labels": node.labels.nodes.into_iter().map(|l| l.name).collect::<Vec<_>>(),
         "branch": branch, "issue": null, "pr": null,
     });
+    if is_issue && node.state == "CLOSED" {
+        output["closed_at"] = json!(node.closed_at);
+    }
     if let Some(link) = link {
         let field = if is_issue { "pr" } else { "issue" };
         output[field] = json!(link.number);
@@ -386,6 +390,14 @@ pub fn is_complete(kind: &str, state: &str) -> bool {
         "pr" => state.eq_ignore_ascii_case("merged"),
         _ => false,
     }
+}
+
+// A caller-provided completion snapshot may predate support for closed_at.
+// Never substitute the time of the poll or of a later edit.
+pub fn closed_at(data: &Value) -> Option<&str> {
+    data["closed_at"]
+        .as_str()
+        .filter(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
 }
 
 pub fn unstarted(row: &Value) -> bool {
@@ -648,6 +660,18 @@ mod tests {
         );
         item["assignees"] = Value::Null;
         assert!(project("org/repo", "me", item).is_err());
+    }
+
+    #[test]
+    fn issue_projection_keeps_the_github_closure_time_only_while_closed() {
+        let mut item = issue(8);
+        item["closedAt"] = json!("2026-12-26T10:32:53Z");
+        item["state"] = json!("CLOSED");
+        let closed = project("org/repo", "me", item.clone()).unwrap();
+        assert_eq!(closed_at(&closed), Some("2026-12-26T10:32:53Z"));
+        item["state"] = json!("OPEN");
+        assert_eq!(closed_at(&project("org/repo", "me", item).unwrap()), None);
+        assert_eq!(closed_at(&json!({"closed_at":"invalid"})), None);
     }
 
     #[test]
