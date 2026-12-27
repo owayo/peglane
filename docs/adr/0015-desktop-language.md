@@ -1,4 +1,4 @@
-# 0013. Resolve the display language on each desktop
+# 0015. Resolve the display language on each desktop
 
 **Accepted · 2026-12-27**
 
