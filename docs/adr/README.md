@@ -20,7 +20,8 @@
 | 0016 | [Use GitHub closure times for the board summary](0016-issue-closure-times.md) | Accepted |
 | 0017 | [Let PR holders negotiate a voluntary release](0017-pr-coordination.md) | Accepted |
 | 0018 | [Bind a Codex MCP process to a local run](0018-codex-mcp-binding.md) | Accepted |
-| 0019 | [Render board cards by visible row](0019-board-rows.md) | Accepted |
+| 0019 | [Render board cards by visible row](0019-board-rows.md) | Accepted, shared rows superseded by [0021](0021-board-columns.md) |
 | 0020 | [Wait for network events and local updates](0020-wait-for-network-events.md) | Accepted |
+| 0021 | [Stack cards independently in each board column](0021-board-columns.md) | Accepted |
 
 [Development guide](../development.md)

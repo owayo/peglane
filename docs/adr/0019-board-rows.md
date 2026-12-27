@@ -2,6 +2,8 @@
 
 **Accepted · 2026-12-27**
 
+[ADR 0021](0021-board-columns.md) supersedes the shared card rows on the board. The inbox still uses one list item per card.
+
 ## Context
 
 A single PC or repository can hold thousands of cards. Building every tile on each redraw makes selection and typing depend on the size of that group. The board needs a common scroll position and drop targets even for empty computers.
