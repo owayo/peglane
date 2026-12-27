@@ -347,6 +347,7 @@ struct Screen {
     worker: Worker,
     data: Value,
     board_state: board::BoardState,
+    card_index: CardIndex,
     installed: Vec<String>,
     setup: SetupReport,
     alerts: Notices,
@@ -440,6 +441,7 @@ impl Screen {
             worker: Worker::start(),
             data: Value::Null,
             board_state: Default::default(),
+            card_index: Default::default(),
             alerts: Notices::new(),
             installed: Vec::new(),
             setup: SetupReport::default(),
@@ -478,9 +480,10 @@ impl Screen {
     fn close_hidden_card(&mut self) {
         if self.page.has_cards()
             && !self.selected.is_empty()
-            && !list(&self.data, "cards")
-                .iter()
-                .any(|card| card["id"] == self.selected && self.filters.includes(card))
+            && !self
+                .card_index
+                .get(&self.data, &self.selected)
+                .is_some_and(|card| self.filters.includes(card))
         {
             self.select("");
         }
@@ -579,6 +582,7 @@ impl Screen {
                         }
                         self.alerts = alerts;
                         self.data = snapshot;
+                        self.card_index.update(&self.data);
                         self.board_state.invalidate();
                         cards_changed |= full;
                         self.close_hidden_card();
@@ -672,9 +676,7 @@ impl Render for Screen {
                         .unwrap_or_else(|| t!("connecting").into_owned()),
                 );
         }
-        let has_detail = list(&self.data, "cards")
-            .iter()
-            .any(|card| card["id"] == self.selected);
+        let has_detail = self.card_index.get(&self.data, &self.selected).is_some();
         if self.fields.is_none() && (has_detail || matches!(self.page, Page::New | Page::Settings))
         {
             self.fields = Some(forms::Fields::new(self, window, cx));
@@ -706,7 +708,9 @@ impl Render for Screen {
         let sidebar;
         if self.page.has_cards() {
             self.ensure_search(window, cx);
-            let results = self.filters.results(&self.data, self.page == Page::Inbox);
+            let results =
+                self.card_index
+                    .results(&self.data, &self.filters, self.page == Page::Inbox);
             sidebar = self.sidebar(Some(&results), cx);
             workspace = workspace
                 .child(self.header(Some(&results), cx))

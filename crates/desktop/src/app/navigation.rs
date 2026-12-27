@@ -294,12 +294,7 @@ impl Screen {
             (Page::Settings, IconName::Settings),
         ] {
             let count = match page {
-                Page::Inbox => list(&self.data, "cards")
-                    .iter()
-                    .filter(|card| {
-                        self.filters.includes(card) && inbox(card, &self.data["settings"])
-                    })
-                    .count(),
+                Page::Inbox => self.card_index.inbox_count(self.filters.show_done),
                 Page::Agents => list(&self.data, "sessions").len(),
                 _ => 0,
             };

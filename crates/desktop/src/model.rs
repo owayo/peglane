@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use rust_i18n::t;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::mpsc,
     thread,
     time::Duration,
@@ -178,21 +178,6 @@ pub struct CardResults<'a> {
 }
 
 impl CardResults<'_> {
-    fn destination_key(&mut self, to: &Value, data: &Value) -> String {
-        let node = s(to, "node");
-        if matches!(node, "" | "any") {
-            return address(to, data);
-        }
-        // Keep the three fields distinct even when an ID contains punctuation.
-        let parts = [node, s(to, "os"), s(to, "provider")].map(|v| if v == "any" { "" } else { v });
-        let key = serde_json::to_string(&parts).unwrap();
-        if !self.destination_labels.contains_key(&key) {
-            self.destination_labels
-                .insert(key.clone(), address(to, data));
-        }
-        key
-    }
-
     pub fn label(&self, field: &str, value: &str) -> String {
         match field {
             "pc" => self.pc_labels.get(value),
@@ -213,78 +198,231 @@ impl CardFilters {
         self.show_done || card["status"] != "done"
     }
 
-    pub fn results<'a>(&self, data: &'a Value, inbox_only: bool) -> CardResults<'a> {
-        let query = self.query.to_lowercase();
-        let terms: Vec<_> = query.split_whitespace().collect();
-        let mut text = String::new();
-        let mut results = CardResults {
-            cards: Vec::new(),
-            total: 0,
-            options: BTreeMap::new(),
-            pc_labels: BTreeMap::new(),
-            destination_labels: BTreeMap::new(),
-        };
-        for card in list(data, "cards") {
-            if !self.includes(card) || (inbox_only && !inbox(card, &data["settings"])) {
-                continue;
-            }
-            results.total += 1;
-            let holder = &card["holder"];
-            let to = card_destination(card);
-            let destination = results.destination_key(to, data);
-            let pc = holder["node_id"].as_str().unwrap_or(s(holder, "node"));
-            if !pc.is_empty() && !results.pc_labels.contains_key(pc) {
-                results
-                    .pc_labels
-                    .insert(pc.to_owned(), holder_label(holder, data));
-            }
-            // Search the displayed address in matches_query, never the serialized key.
-            let fields = [s(card, "repo"), pc, provider_name(s(holder, "provider"))];
-            let values = fields.into_iter().chain([destination.as_str()]);
-            let mut matches = true;
-            for (field, value) in FILTER_FIELDS.into_iter().zip(values) {
-                if !value.is_empty() {
-                    let values = results.options.entry(field).or_default();
-                    if let Some(count) = values.get_mut(value) {
-                        *count += 1;
-                    } else {
-                        values.insert(value.to_owned(), 1);
-                    }
-                }
-                if self
-                    .values
-                    .get(field)
-                    .is_some_and(|selected| selected != value)
-                {
-                    matches = false;
-                }
-            }
-            if matches
-                && (terms.is_empty() || matches_query(card, to, &fields, &terms, data, &mut text))
-            {
-                results.cards.push(card);
-            }
-        }
-        results
+    #[cfg(test)]
+    fn results<'a>(&self, data: &'a Value, inbox_only: bool) -> CardResults<'a> {
+        let mut index = CardIndex::default();
+        index.update(data);
+        index.results(data, self, inbox_only)
     }
 }
 
-fn matches_query(
-    card: &Value,
-    to: &Value,
-    fields: &[&str],
-    terms: &[&str],
-    data: &Value,
-    text: &mut String,
-) -> bool {
+// Keep positions, never cloned cards or references into a previous snapshot.
+#[derive(Default)]
+pub struct CardIndex {
+    display: Option<DisplayKey>,
+    positions: HashMap<Box<str>, usize>,
+    rows: Vec<CardRow>,
+    inbox_counts: [usize; 2],
+    scope: Option<FilterScope>,
+}
+
+#[derive(PartialEq)]
+struct DisplayKey {
+    version: String,
+    local: [String; 5],
+    peers: Vec<[String; 3]>,
+}
+
+struct CardRow {
+    inbox: bool,
+    text: Option<Box<str>>,
+}
+
+impl CardIndex {
+    /// Called when installing a snapshot. Legacy daemons lack a version, so
+    /// even equal-length arrays must be reindexed on each replacement.
+    pub fn update(&mut self, data: &Value) {
+        let cards = list(data, "cards");
+        let settings = &data["settings"];
+        let display = data["cards_version"].as_str().map(|version| DisplayKey {
+            version: version.to_owned(),
+            local: ["node_id", "name", "emoji", "os", "language"]
+                .map(|k| s(settings, k).to_owned()),
+            peers: list(data, "peers")
+                .iter()
+                .map(|peer| ["node_id", "name", "emoji"].map(|k| s(peer, k).to_owned()))
+                .collect(),
+        });
+        if display.is_some() && display == self.display && cards.len() == self.rows.len() {
+            return;
+        }
+        self.display = display;
+        self.scope = None;
+        self.rows.clear();
+        self.positions.clear();
+        self.inbox_counts = [0; 2];
+        self.rows.reserve(cards.len());
+        self.positions.reserve(cards.len());
+        for (i, card) in cards.iter().enumerate() {
+            let id = s(card, "id");
+            if !id.is_empty() {
+                self.positions.entry(id.into()).or_insert(i);
+            }
+            let inbox = inbox(card, settings);
+            if inbox {
+                self.inbox_counts[0] += usize::from(card["status"] != "done");
+                self.inbox_counts[1] += 1;
+            }
+            self.rows.push(CardRow { inbox, text: None });
+        }
+    }
+
+    pub fn get<'a>(&self, data: &'a Value, id: &str) -> Option<&'a Value> {
+        if id.is_empty() {
+            return None;
+        }
+        list(data, "cards").get(*self.positions.get(id)?)
+    }
+
+    pub fn inbox_count(&self, show_done: bool) -> usize {
+        self.inbox_counts[usize::from(show_done)]
+    }
+
+    pub fn results<'a>(
+        &mut self,
+        data: &'a Value,
+        filters: &CardFilters,
+        inbox_only: bool,
+    ) -> CardResults<'a> {
+        if self.scope.as_ref().is_none_or(|scope| {
+            scope.show_done != filters.show_done || scope.inbox_only != inbox_only
+        }) {
+            self.scope = Some(FilterScope::new(data, &self.rows, filters, inbox_only));
+        }
+        let scope = self.scope.as_mut().unwrap();
+        let cards = list(data, "cards");
+        if scope.values.as_ref() != Some(&filters.values) {
+            scope.values = Some(filters.values.clone());
+            scope.query.clear();
+            scope.candidates.clear();
+            let selected = FILTER_FIELDS.map(|field| filters.values.get(field));
+            for (i, destination) in &scope.entries {
+                if filters.values.is_empty()
+                    || filter_fields(&cards[*i], destination)
+                        .into_iter()
+                        .zip(selected)
+                        .all(|(actual, expected)| expected.is_none_or(|v| v == actual))
+                {
+                    scope.candidates.push(*i);
+                }
+            }
+        }
+        let visible = if filters.query.trim().is_empty() {
+            &scope.candidates
+        } else {
+            if scope.query != filters.query {
+                scope.query.clone_from(&filters.query);
+                scope.matches.clear();
+                let query = filters.query.to_lowercase();
+                let terms: Vec<_> = query.split_whitespace().collect();
+                let mut buffer = String::new();
+                for &i in &scope.candidates {
+                    let text = self.rows[i]
+                        .text
+                        .get_or_insert_with(|| search_text(&cards[i], data, &mut buffer));
+                    if terms.iter().all(|term| text.contains(term)) {
+                        scope.matches.push(i);
+                    }
+                }
+            }
+            &scope.matches
+        };
+        CardResults {
+            cards: visible.iter().map(|&i| &cards[i]).collect(),
+            total: scope.entries.len(),
+            options: scope.options.clone(),
+            pc_labels: scope.pc_labels.clone(),
+            destination_labels: scope.destination_labels.clone(),
+        }
+    }
+}
+
+// Counts and labels depend only on the board/inbox scope and Done column.
+// A new query can reuse the rows selected by the four dropdowns.
+#[derive(Default)]
+struct FilterScope {
+    show_done: bool,
+    inbox_only: bool,
+    entries: Vec<(usize, String)>,
+    options: BTreeMap<&'static str, BTreeMap<String, usize>>,
+    pc_labels: BTreeMap<String, String>,
+    destination_labels: BTreeMap<String, String>,
+    values: Option<BTreeMap<&'static str, String>>,
+    candidates: Vec<usize>,
+    query: String,
+    matches: Vec<usize>,
+}
+
+impl FilterScope {
+    fn new(data: &Value, rows: &[CardRow], filters: &CardFilters, inbox_only: bool) -> Self {
+        let mut scope = Self {
+            show_done: filters.show_done,
+            inbox_only,
+            ..Self::default()
+        };
+        for (i, card) in list(data, "cards").iter().enumerate() {
+            if !filters.includes(card) || inbox_only && !rows[i].inbox {
+                continue;
+            }
+            let destination = scope.destination_key(card_destination(card), data);
+            let values = filter_fields(card, &destination);
+            let pc = values[1];
+            if !pc.is_empty() && !scope.pc_labels.contains_key(pc) {
+                scope
+                    .pc_labels
+                    .insert(pc.to_owned(), holder_label(&card["holder"], data));
+            }
+            for (field, value) in FILTER_FIELDS.into_iter().zip(values) {
+                if !value.is_empty() {
+                    let counts = scope.options.entry(field).or_default();
+                    if let Some(count) = counts.get_mut(value) {
+                        *count += 1;
+                    } else {
+                        counts.insert(value.to_owned(), 1);
+                    }
+                }
+            }
+            scope.entries.push((i, destination));
+        }
+        scope
+    }
+
+    fn destination_key(&mut self, to: &Value, data: &Value) -> String {
+        let node = s(to, "node");
+        if matches!(node, "" | "any") {
+            return address(to, data);
+        }
+        // Keep the three fields distinct even when an ID contains punctuation.
+        let parts = [node, s(to, "os"), s(to, "provider")].map(|v| if v == "any" { "" } else { v });
+        let key = serde_json::to_string(&parts).unwrap();
+        if !self.destination_labels.contains_key(&key) {
+            self.destination_labels
+                .insert(key.clone(), address(to, data));
+        }
+        key
+    }
+}
+
+fn filter_fields<'a>(card: &'a Value, destination: &'a str) -> [&'a str; 4] {
+    let holder = &card["holder"];
+    let pc = holder["node_id"].as_str().unwrap_or(s(holder, "node"));
+    [
+        s(card, "repo"),
+        pc,
+        provider_name(s(holder, "provider")),
+        destination,
+    ]
+}
+
+fn search_text(card: &Value, data: &Value, text: &mut String) -> Box<str> {
     use std::fmt::Write;
-    // カードごとの検索対象だけを入れ替え、バッファと検索語は一覧全体で再利用する。
+    // Search the displayed address, never the serialized destination key.
     text.clear();
-    for value in fields.iter().copied().chain([
+    let destination = address(card_destination(card), data);
+    for value in filter_fields(card, &destination).into_iter().chain([
         s(card, "title"),
         s(card, "id"),
         holder_label(&card["holder"], data).as_str(),
-        address(to, data).as_str(),
         s(&card["holder"], "session"),
         s(&card["holder"], "branch"),
     ]) {
@@ -295,8 +433,7 @@ fn matches_query(
         let repo = card["pr_repo"].as_str().unwrap_or(s(card, "repo"));
         write!(text, "\n{repo}#{pr}").unwrap();
     }
-    let text = text.to_lowercase();
-    terms.iter().all(|term| text.contains(term))
+    text.to_lowercase().into_boxed_str()
 }
 
 /// The manual refresh reports matches, including cards already on the board.
@@ -793,9 +930,154 @@ mod tests {
     }
 
     #[test]
+    fn card_index_reuses_text_but_tracks_display_changes_without_a_new_version() {
+        let mut data = json!({"cards_version":"one",
+            "settings":{"node_id":"a","name":"Desk","emoji":"🐱","os":"macos","language":"ja"},
+            "peers":[{"node_id":"b","name":"Remote","emoji":"🦊"}],
+            "cards":[{"id":"R1","kind":"request","status":"todo","to":{"node":"a","os":"macos"},
+                "holder":{"node_id":"b","provider":"codex"}}]});
+        let mut index = CardIndex::default();
+        let mut filters = CardFilters::default();
+        index.update(&data);
+        assert_eq!(index.inbox_count(false), 1);
+        assert_eq!(index.results(&data, &filters, false).total, 1);
+        assert!(index.rows[0].text.is_none());
+        filters.query = "🐱 desk 🦊 remote".into();
+        assert_eq!(index.results(&data, &filters, true).cards.len(), 1);
+        data["peers"][0]["online"] = json!(true);
+        data["sessions"] = json!([{"state":"waiting"}]);
+        index.update(&data);
+        assert!(index.rows[0].text.is_some());
+        data["settings"]["language"] = json!("en");
+        index.update(&data);
+        assert!(index.rows[0].text.is_none());
+        data["peers"][0]["name"] = json!("Laptop");
+        data["peers"][0]["emoji"] = json!("🍎");
+        index.update(&data);
+        assert!(index.results(&data, &filters, false).cards.is_empty());
+        filters.query = "laptop 🍎".into();
+        assert_eq!(index.results(&data, &filters, false).cards.len(), 1);
+        data["settings"]["name"] = json!("Office");
+        data["settings"]["os"] = json!("windows");
+        index.update(&data);
+        assert_eq!(index.inbox_count(true), 0);
+        filters.query = "Office 🍎".into();
+        assert_eq!(index.results(&data, &filters, false).cards.len(), 1);
+    }
+
+    #[test]
+    fn card_index_preserves_order_counts_and_selection_across_input_and_replacement() {
+        let mut data = json!({"cards_version":"one","settings":{"os":"windows"},"cards":[
+            {"id":"R2","repo":"org/a","title":"設定","to":{"os":"macos"}},
+            {"id":"R1","repo":"org/b","title":"設定","status":"done","conflict":true},
+            {"id":"R3","repo":"org/b","title":"設定","status":"doing","handoff":{"approved":true,"to":{"os":"windows"}}}
+        ]});
+        let mut index = CardIndex::default();
+        index.update(&data);
+        assert!(index.get(&data, "").is_none());
+        assert_eq!(index.get(&data, "R1"), Some(&data["cards"][1]));
+        assert_eq!((index.inbox_count(false), index.inbox_count(true)), (1, 2));
+        let mut filters = CardFilters::default();
+        for (query, count) in [("設", 2), ("設定 mac", 1), ("other", 0), ("", 2)] {
+            filters.query = query.into();
+            let result = index.results(&data, &filters, false);
+            assert_eq!((result.cards.len(), result.total), (count, 2));
+            assert_eq!(result.options["repo"]["org/b"], 1);
+            if count > 0 {
+                assert!(std::ptr::eq(result.cards[0], &data["cards"][0]));
+            }
+        }
+        filters.show_done = true;
+        filters.query = "windows".into();
+        filters.values.insert("repo", "org/a".into());
+        assert!(index.results(&data, &filters, true).cards.is_empty());
+        filters.values.clear();
+        let inbox = index.results(&data, &filters, true);
+        assert_eq!(inbox.cards, [&data["cards"][2]]);
+        assert_eq!(inbox.options["repo"]["org/b"], 2);
+        data["cards_version"] = json!("two");
+        data["cards"][2]["handoff"]["to"]["os"] = json!("macos");
+        data["cards"][1]["id"] = json!("R4");
+        index.update(&data);
+        assert!(index.get(&data, "R1").is_none());
+        assert_eq!(index.inbox_count(true), 1);
+        assert!(index.results(&data, &filters, true).cards.is_empty());
+        data["cards_version"] = Value::Null;
+        index.update(&data);
+        data["cards"][2]["handoff"]["to"]["os"] = json!("windows");
+        index.update(&data);
+        assert_eq!(index.results(&data, &filters, true).cards.len(), 1);
+    }
+
+    #[test]
     #[ignore = "ボードの絞り込みをリリースビルドで計測する"]
     fn measure_card_filters() {
         use std::{hint::black_box, time::Instant};
+
+        fn samples(repeats: usize, mut pass: impl FnMut()) -> [f64; 7] {
+            let mut run = || {
+                let start = Instant::now();
+                for _ in 0..repeats {
+                    pass();
+                }
+                start.elapsed().as_secs_f64() * 1_000_000.0 / repeats as f64
+            };
+            run();
+            std::array::from_fn(|_| run())
+        }
+
+        // Estimate retained cache storage, excluding allocator and map bookkeeping,
+        // the original snapshot and temporary results returned to the renderer.
+        fn retained_bytes(index: &CardIndex) -> usize {
+            let display = index.display.as_ref().unwrap();
+            let scope = index.scope.as_ref().unwrap();
+            let labels = scope
+                .pc_labels
+                .iter()
+                .chain(&scope.destination_labels)
+                .map(|(k, v)| size_of::<(String, String)>() + k.capacity() + v.capacity())
+                .sum::<usize>();
+            let options = scope
+                .options
+                .values()
+                .map(|values| {
+                    size_of::<(&str, BTreeMap<String, usize>)>()
+                        + values
+                            .keys()
+                            .map(|k| size_of::<(String, usize)>() + k.capacity())
+                            .sum::<usize>()
+                })
+                .sum::<usize>();
+            size_of::<CardIndex>()
+                + display.version.capacity()
+                + display.local.iter().map(String::capacity).sum::<usize>()
+                + display.peers.capacity() * size_of::<[String; 3]>()
+                + display
+                    .peers
+                    .iter()
+                    .flatten()
+                    .map(String::capacity)
+                    .sum::<usize>()
+                + index.positions.capacity() * size_of::<(Box<str>, usize)>()
+                + index.positions.keys().map(|id| id.len()).sum::<usize>()
+                + index.rows.capacity() * size_of::<CardRow>()
+                + index
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.text.as_ref())
+                    .map(|s| s.len())
+                    .sum::<usize>()
+                + scope.entries.capacity() * size_of::<(usize, String)>()
+                + scope
+                    .entries
+                    .iter()
+                    .map(|(_, v)| v.capacity())
+                    .sum::<usize>()
+                + (scope.candidates.capacity() + scope.matches.capacity()) * size_of::<usize>()
+                + scope.query.capacity()
+                + labels
+                + options
+        }
 
         for count in [30, 3_000] {
             let cards: Vec<_> = (0..count)
@@ -812,27 +1094,59 @@ mod tests {
                     card
                 })
                 .collect();
-            let data = json!({"cards":cards,"settings":{"node_id":"desk","name":"Desk"},
+            let data = json!({"cards_version":"one","cards":cards,"settings":{"node_id":"desk","name":"Desk"},
                 "peers":[{"node_id":"laptop","name":"Laptop"}]});
+            let mut other = data.clone();
+            other["cards_version"] = json!("two");
+            other["cards"].as_array_mut().unwrap().reverse();
             let repeats = 30_000 / count;
             for query in ["", "設定 codex laptop"] {
+                let mut index = CardIndex::default();
+                index.update(&data);
                 let filters = CardFilters {
                     query: query.into(),
                     ..Default::default()
                 };
                 let expected = if query.is_empty() { count } else { count / 5 };
-                let run = || {
-                    let start = Instant::now();
-                    for _ in 0..repeats {
-                        let result = filters.results(black_box(&data), false);
-                        assert_eq!(black_box(result).cards.len(), expected);
-                    }
-                    start.elapsed().as_micros() as f64 / repeats as f64
-                };
-                run();
-                let samples = std::array::from_fn::<_, 7, _>(|_| run());
-                println!("{count} cards, query={query:?}, µs/pass {samples:?}");
+                let redraw = samples(repeats, || {
+                    let result = index.results(black_box(&data), &filters, false);
+                    assert_eq!(black_box(result).cards.len(), expected);
+                });
+                println!("{count} cards, query={query:?}, µs/pass {redraw:?}");
+                let mut swap = false;
+                let replace = samples(repeats, || {
+                    swap = !swap;
+                    let next = black_box(if swap { &other } else { &data });
+                    index.update(next);
+                    let result = index.results(next, &filters, false);
+                    assert_eq!(black_box(result).cards.len(), expected);
+                });
+                println!(
+                    "{count} cards, query={query:?}, replace µs/pass {replace:?}, estimated cache {} B",
+                    retained_bytes(&index)
+                );
             }
+            let mut index = CardIndex::default();
+            let mut filters = CardFilters::default();
+            index.update(&data);
+            let mut inputs = ["設", "設定", "設定 co", "設定 codex", "設定 codex laptop"]
+                .into_iter()
+                .cycle();
+            let typing = samples(repeats, || {
+                let query = inputs.next().unwrap();
+                query.clone_into(&mut filters.query);
+                let result = index.results(black_box(&data), &filters, false);
+                let expected = if query.ends_with("laptop") {
+                    count / 5
+                } else {
+                    count
+                };
+                assert_eq!(black_box(result).cards.len(), expected);
+            });
+            println!(
+                "{count} cards, typing µs/pass {typing:?}, estimated cache {} B",
+                retained_bytes(&index)
+            );
         }
     }
 

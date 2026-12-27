@@ -794,13 +794,14 @@ mod tests {
             {"status":"done"}
         ]});
         let state = BoardState::default();
-        let rows = |inbox, show_done| {
-            let cards = CardFilters {
+        let mut index = CardIndex::default();
+        index.update(&data);
+        let mut rows = |inbox, show_done| {
+            let filters = CardFilters {
                 show_done,
                 ..Default::default()
-            }
-            .results(&data, inbox)
-            .cards;
+            };
+            let cards = index.results(&data, &filters, inbox).cards;
             state.rows(
                 &data,
                 cards,
