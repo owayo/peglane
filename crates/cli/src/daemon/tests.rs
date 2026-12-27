@@ -108,7 +108,13 @@ fn status_reports_the_lock_wait_before_the_session_can_be_resolved() -> Result<(
                 &trace,
             )
         });
-        for expected in [Received, CheckingCaller, CallerChecked, WaitingForState] {
+        for expected in [
+            Received,
+            CheckingCaller,
+            CallerChecked,
+            ResolvingSession,
+            WaitingForState,
+        ] {
             assert_eq!(rx.recv_timeout(Duration::from_secs(10))?.2, expected);
         }
         assert!(rx.try_recv().is_err());
@@ -118,7 +124,6 @@ fn status_reports_the_lock_wait_before_the_session_can_be_resolved() -> Result<(
             rx.try_iter().map(|event| event.2).collect::<Vec<_>>(),
             [
                 StateLocked,
-                ResolvingSession,
                 SessionResolved,
                 ObservingRun,
                 RunObserved,
@@ -150,6 +155,124 @@ fn github_credentials_are_desktop_only_and_optional() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn delayed_caller_lookup_allows_board_reads_and_votes() -> Result<()> {
+    use std::sync::mpsc;
+    let (app, _dir) = sandbox()?;
+    let app = &app;
+    let (started, waiting) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    thread::scope(|scope| -> Result<()> {
+        let slow = scope.spawn(move || {
+            app.dispatch_with_probes(
+                std::process::id(),
+                "whoami",
+                json!({}),
+                &StatusTrace::default(),
+                &mut |_, _| {
+                    started.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(30)).unwrap();
+                    None
+                },
+                |_| unreachable!(),
+            )
+        });
+        waiting.recv_timeout(Duration::from_secs(10))?;
+        if app.shared.0.try_lock().is_err() {
+            release.send(())?;
+            bail!("caller lookup holds the board lock");
+        }
+        let board = app.snapshot("board_list", &json!({}), &actor("other"))?;
+        assert_eq!(board["cards"], json!([]));
+        let vote = app.shared.vote(json!({"card":"gh:org/repo#1","base":0,
+            "holder":actor("other"),"stamp":{"millis":1,"counter":0,"node":"other"}}))?;
+        assert_eq!(vote["ok"], true);
+        release.send(())?;
+        assert_eq!(slow.join().unwrap()?["ok"], true);
+        Ok(())
+    })
+}
+
+#[test]
+fn an_end_delayed_during_identification_does_not_end_the_next_run() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let pid = std::process::id();
+    // A hook from a manually started agent has no PEGLANE_RUN.
+    let hook = |event| json!({"provider":"codex","event":event,"session_id":"chat"});
+    app.dispatch(pid, "hook", hook("SessionStart"))?;
+    let mut resumed = None;
+    app.dispatch_with_probes(
+        pid,
+        "hook",
+        hook("SessionEnd"),
+        &StatusTrace::default(),
+        &mut |pids, kind| {
+            if resumed.is_none() {
+                assert!(app.shared.0.try_lock().is_ok());
+                app.dispatch(pid, "hook", hook("SessionEnd")).unwrap();
+                app.dispatch(pid, "hook", hook("SessionStart")).unwrap();
+                resumed = Some(app.shared.lock().sessions.list());
+            }
+            sessions::inspect(pids, kind)
+        },
+        |_| unreachable!(),
+    )?;
+    let resumed = resumed.unwrap();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(app.shared.lock().sessions.list(), resumed);
+    Ok(())
+}
+
+#[test]
+fn failed_or_stale_occupancy_checks_cannot_displace_a_session() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let pid = std::process::id();
+    let mut owner = actor("old");
+    owner["session"] = json!("chat");
+    owner["pid"] = json!(pid);
+    owner["started"] = json!(1);
+    app.shared.lock().sessions.restore(&owner);
+    for replace in [false, true] {
+        let mut probes = 0;
+        let reply = app.dispatch_with_probes(
+            pid,
+            "hook",
+            json!({"event":"SessionStart", "session_id":"chat", "provider":"codex"}),
+            &StatusTrace::default(),
+            &mut |pids, kind| {
+                probes += 1;
+                if probes == 1 {
+                    // Resolve the caller from its provider hint.
+                    return None;
+                }
+                let mut state = app.shared.0.try_lock().expect("occupancy probe under lock");
+                if !replace {
+                    return None;
+                }
+                // The PID was recycled, but the other conversation already resumed.
+                state.sessions.remove("old");
+                owner["run_id"] = json!("new");
+                state.sessions.restore(&owner);
+                drop(state);
+                sessions::inspect(pids, kind)
+            },
+            |_| unreachable!(),
+        );
+        assert_eq!(probes, 2);
+        assert!(
+            reply
+                .unwrap_err()
+                .to_string()
+                .contains("active in another process")
+        );
+        assert_eq!(
+            app.shared.lock().sessions.list(),
+            std::slice::from_ref(&owner)
+        );
+    }
+    Ok(())
+}
+
 fn while_git_waits(app: &App, hook: Value, check: impl FnOnce() -> Result<()>) -> Result<()> {
     use std::sync::mpsc;
     let pid = std::process::id();
@@ -157,16 +280,23 @@ fn while_git_waits(app: &App, hook: Value, check: impl FnOnce() -> Result<()>) -
     let (release, resume) = mpsc::channel();
     thread::scope(|scope| -> Result<()> {
         let slow = scope.spawn(move || {
-            app.dispatch_with_worktree(pid, "hook", hook, &StatusTrace::default(), move |_| {
-                started.send(()).unwrap();
-                resume
-                    .recv_timeout(Duration::from_secs(30))
-                    .expect("board and hooks should finish before Git is released");
-                sessions::Worktree {
-                    repo: Some("sample/old".into()),
-                    branch: "old".into(),
-                }
-            })
+            app.dispatch_with_probes(
+                pid,
+                "hook",
+                hook,
+                &StatusTrace::default(),
+                &mut sessions::inspect,
+                move |_| {
+                    started.send(()).unwrap();
+                    resume
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("board and hooks should finish before Git is released");
+                    sessions::Worktree {
+                        repo: Some("sample/old".into()),
+                        branch: "old".into(),
+                    }
+                },
+            )
         });
         waiting.recv_timeout(Duration::from_secs(10))?;
         check()?;
@@ -185,17 +315,23 @@ fn delayed_stop_allows_board_reads_and_preserves_the_newer_branch() -> Result<()
         let board = app.snapshot("board_list", &json!({}), &actor("other"))?;
         assert_eq!(board["cards"], json!([]));
         assert_eq!(app.shared.lock().sessions.list()[0]["state"], "waiting");
-        app.dispatch_with_worktree(pid, "hook", stop.clone(), &StatusTrace::default(), |_| {
-            sessions::Worktree {
+        app.dispatch_with_probes(
+            pid,
+            "hook",
+            stop.clone(),
+            &StatusTrace::default(),
+            &mut sessions::inspect,
+            |_| sessions::Worktree {
                 repo: Some("sample/new".into()),
                 branch: "new".into(),
-            }
-        })?;
-        app.dispatch_with_worktree(
+            },
+        )?;
+        app.dispatch_with_probes(
             pid,
             "hook",
             json!({"session_id":"chat","event":"UserPromptSubmit","cwd":dir.path()}),
             &StatusTrace::default(),
+            &mut sessions::inspect,
             |_| panic!("unchanged worktree should be reused"),
         )?;
         Ok(())

@@ -13,7 +13,9 @@ use crate::launch;
 const PROCESS_INTERVAL: Duration = Duration::from_secs(30);
 const START_TIMEOUT: i64 = 60;
 
-fn inspect(pids: &[Pid], kind: ProcessRefreshKind) -> Option<System> {
+pub type ProcessProbe<'a> = dyn FnMut(&[Pid], ProcessRefreshKind) -> Option<System> + 'a;
+
+pub fn inspect(pids: &[Pid], kind: ProcessRefreshKind) -> Option<System> {
     // PID の再利用を見分けるため、毎回新しいスナップショットを使う。
     let mut system = System::new().ok()?;
     system.refresh_processes_specifics(ProcessesToUpdate::Some(pids), true, kind);
@@ -78,7 +80,7 @@ struct McpPeer {
 }
 
 #[derive(Clone, Copy)]
-struct Caller {
+pub struct Caller {
     pid: u32,
     started: u64,
     provider: &'static str,
@@ -86,7 +88,7 @@ struct Caller {
 }
 
 impl Caller {
-    fn identify(peer: u32, params: &Value, hook: bool) -> Self {
+    pub fn identify(peer: u32, params: &Value, hook: bool, probe: &mut ProcessProbe<'_>) -> Self {
         let hint = if hook {
             params["provider"].as_str()
         } else {
@@ -105,7 +107,7 @@ impl Caller {
         let mut child_started = u64::MAX;
         let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
         for depth in 0..32 {
-            let snapshot = inspect(&[pid], kind);
+            let snapshot = probe(&[pid], kind);
             let Some(process) = snapshot.as_ref().and_then(|s| s.process(pid)) else {
                 break;
             };
@@ -149,6 +151,15 @@ impl Caller {
             && holder["pid"] == self.pid
             && holder["started"] == self.started
             && holder["provider"] == self.provider
+    }
+
+    fn session(self, params: &Value, hook: bool) -> Option<&str> {
+        if hook && let Some(id) = nonempty(&params["session_id"]) {
+            return Some(id);
+        }
+        (self.provider == "codex")
+            .then(|| nonempty(&params["thread_id"]))
+            .flatten()
     }
 }
 
@@ -209,20 +220,44 @@ fn nonempty(value: &Value) -> Option<&str> {
 }
 
 impl Sessions {
+    /// A manually started agent can send SessionEnd without a run ID. Its
+    /// provider is not known until the parent process lookup finishes.
+    pub fn end_targets(&self, params: &Value) -> Vec<String> {
+        self.live
+            .iter()
+            .filter(|(_, h)| h["session"] == params["session_id"])
+            .map(|(run, _)| run.clone())
+            .collect()
+    }
+
+    pub fn occupant(&self, caller: Caller, params: &Value, hook: bool) -> Option<&Value> {
+        let id = caller.session(params, hook)?;
+        self.live.values().find(|h| {
+            h["session"] == id
+                && h["provider"] == caller.provider
+                && !caller.matches(h)
+                && !(h["state"] == "starting" && params["run_id"] == h["run_id"])
+        })
+    }
+
     pub fn resolve(
         &mut self,
-        peer: u32,
+        caller: Caller,
         settings: &Value,
         params: &Value,
         method: &str,
+        departed: Option<&Value>,
     ) -> (Value, Option<Uuid>) {
         let hook = method == "hook";
-        let mut actor = self.bind(
-            Caller::identify(peer, params, hook),
-            settings,
-            params,
-            method,
-        );
+        // A new run, reservation or conversation may have appeared during the probe.
+        // Forget only the observed exit. Bind against the latest state below.
+        if let Some(old) = departed
+            && let Some(run) = nonempty(&old["run_id"])
+            && self.live.get(run) == Some(old)
+        {
+            self.remove(run);
+        }
+        let mut actor = self.bind(caller, settings, params, method);
         let request = self.request_worktree(&mut actor, params, hook);
         (actor, request)
     }
@@ -261,25 +296,6 @@ impl Sessions {
             worktree.apply(live);
         }
         (live["session"] == actor["session"]).then(|| live.clone())
-    }
-
-    fn occupied(&mut self, caller: Caller, id: &str, run: Option<&str>) -> bool {
-        let Some((key, holder)) = self.live.iter().find(|(_, h)| {
-            h["session"] == id && h["provider"] == caller.provider && !caller.matches(h)
-        }) else {
-            return false;
-        };
-        if holder["state"] == "starting" {
-            return run != Some(key.as_str());
-        }
-        // 次の定期確認より先に再開する場合も元のプロセスを再確認する。確認不能なら占有を保つ。
-        if let Some(pid) = pid(holder)
-            && inspect(&[pid], ProcessRefreshKind::nothing()).is_none_or(|s| alive(&s, holder))
-        {
-            return true;
-        }
-        self.remove(&key.clone());
-        false
     }
 
     fn select(
@@ -370,17 +386,12 @@ impl Sessions {
         let hook = method == "hook";
         let event = if hook { params["event"].as_str() } else { None };
         let is_codex = caller.provider == "codex";
-        let thread = is_codex.then(|| nonempty(&params["thread_id"])).flatten();
-        let session = if hook {
-            nonempty(&params["session_id"]).or(thread)
-        } else {
-            thread
-        };
+        let session = caller.session(params, hook);
         let run = nonempty(&params["run_id"]);
         if is_codex && caller.bridge.is_some_and(|peer| peer.started == 0) {
             return json!({"session_error":"Cannot identify the Codex MCP process. Reconnect MCP."});
         }
-        if session.is_some_and(|id| self.occupied(caller, id, run)) {
+        if self.occupant(caller, params, hook).is_some() {
             let mut rejected = new_holder(settings, caller.provider);
             rejected["state"] = json!("interrupted");
             rejected["session_conflict"] = json!(true);
@@ -530,6 +541,25 @@ impl Sessions {
 impl Sessions {
     pub fn iter(&self) -> impl Iterator<Item = &Value> {
         self.live.values()
+    }
+}
+
+/// Before the next periodic refresh, allow a resume only after a successful
+/// check of the previous process. Missing metadata is not proof of exit.
+pub fn process_exited(holder: &Value, probe: &mut ProcessProbe<'_>) -> bool {
+    let Some(pid) = pid(holder) else { return false };
+    let Some(system) = probe(&[pid], ProcessRefreshKind::nothing()) else {
+        return false;
+    };
+    match system.process(pid) {
+        None => true,
+        Some(p) => {
+            matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie)
+                || p.start_time() != 0
+                    && holder["started"]
+                        .as_u64()
+                        .is_some_and(|start| start != 0 && start != p.start_time())
+        }
     }
 }
 
@@ -886,14 +916,21 @@ mod tests {
         let mut sessions = Sessions::default();
         let hook = json!({"event":"SessionStart","session_id":"chat"});
         let active = sessions.bind(owner, &Value::Null, &hook, "hook");
-        let rejected = sessions.bind(AGENT, &Value::Null, &hook, "hook");
+        let old = sessions.occupant(AGENT, &hook, true).unwrap().clone();
+        assert!(!process_exited(&old, &mut inspect));
+        assert!(!process_exited(&old, &mut |_, _| None));
+        let rejected = sessions.resolve(AGENT, &Value::Null, &hook, "hook", None).0;
         assert_eq!(rejected["session_conflict"], true);
         assert_eq!(sessions.list(), std::slice::from_ref(&active));
         sessions
             .live
             .get_mut(active["run_id"].as_str().unwrap())
             .unwrap()["started"] = json!(1);
-        let resumed = sessions.bind(AGENT, &Value::Null, &hook, "hook");
+        let old = sessions.occupant(AGENT, &hook, true).unwrap().clone();
+        assert!(process_exited(&old, &mut inspect));
+        let resumed = sessions
+            .resolve(AGENT, &Value::Null, &hook, "hook", Some(&old))
+            .0;
         assert_ne!(resumed["run_id"], active["run_id"]);
         assert_eq!(resumed["session"], "chat");
         assert_eq!(sessions.list(), [resumed]);
@@ -913,7 +950,8 @@ mod tests {
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
-            let (result, _) = sessions.resolve(client.id(), &Value::Null, &Value::Null, "whoami");
+            let caller = Caller::identify(client.id(), &Value::Null, false, &mut inspect);
+            let (result, _) = sessions.resolve(caller, &Value::Null, &Value::Null, "whoami", None);
             assert!(client.wait().unwrap().success());
             result
         };

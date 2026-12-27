@@ -600,15 +600,23 @@ impl App {
         p: Value,
         trace: &StatusTrace,
     ) -> Result<Value> {
-        self.dispatch_with_worktree(pid, method, p, trace, sessions::Worktree::read)
+        self.dispatch_with_probes(
+            pid,
+            method,
+            p,
+            trace,
+            &mut sessions::inspect,
+            sessions::Worktree::read,
+        )
     }
 
-    fn dispatch_with_worktree(
+    fn dispatch_with_probes(
         &self,
         pid: u32,
         method: &str,
         p: Value,
         trace: &StatusTrace,
+        probe: &mut sessions::ProcessProbe<'_>,
         read: impl FnOnce(&std::path::Path) -> sessions::Worktree,
     ) -> Result<Value> {
         ensure!(p.is_object(), "Expected named parameters");
@@ -684,24 +692,46 @@ impl App {
             _ => {}
         }
         let actor = {
+            let hook = method == "hook";
+            let ending = (!gui && hook && p["event"] == "SessionEnd")
+                .then(|| self.shared.lock().sessions.end_targets(&p));
+            let caller = (!gui).then(|| {
+                trace.mark(StatusStage::ResolvingSession);
+                sessions::Caller::identify(pid, &p, hook, probe)
+            });
             trace.mark(StatusStage::WaitingForState);
             let mut s = self.shared.lock();
             trace.mark(StatusStage::StateLocked);
-            let settings = s.settings.clone();
-            if gui {
-                json!({"node":settings["name"],"node_id":settings["node_id"],"provider":"human","session":"desktop","os":settings["os"]})
-            } else {
+            if let Some(caller) = caller {
+                let occupant = s
+                    .sessions
+                    .occupant(caller, &p, hook)
+                    .filter(|h| h["state"] != "starting")
+                    .cloned();
+                let departed = if let Some(old) = occupant {
+                    drop(s);
+                    let exited = sessions::process_exited(&old, probe);
+                    s = self.shared.lock();
+                    exited.then_some(old)
+                } else {
+                    None
+                };
                 // A delayed end for the previous run must not resolve to the
                 // resumed conversation in the same host process.
-                if method == "hook"
-                    && p["event"] == "SessionEnd"
-                    && let Some(id) = p["run_id"].as_str()
-                    && s.store.run_ended(id)?
-                {
-                    return Ok(json!({"ok":true}));
+                if let Some(targets) = ending {
+                    if targets != s.sessions.end_targets(&p) {
+                        return Ok(json!({"ok":true}));
+                    }
+                    if let Some(id) = p["run_id"].as_str()
+                        && s.store.run_ended(id)?
+                    {
+                        return Ok(json!({"ok":true}));
+                    }
                 }
-                trace.mark(StatusStage::ResolvingSession);
-                let (mut actor, request) = s.sessions.resolve(pid, &settings, &p, method);
+                let settings = s.settings.clone();
+                let (mut actor, request) =
+                    s.sessions
+                        .resolve(caller, &settings, &p, method, departed.as_ref());
                 trace.mark(StatusStage::SessionResolved);
                 if let Some(reason) = actor["session_error"].as_str() {
                     bail!("{reason}");
@@ -728,6 +758,9 @@ impl App {
                 s.observe_run(&actor)?;
                 trace.mark(StatusStage::RunObserved);
                 actor
+            } else {
+                let settings = &s.settings;
+                json!({"node":settings["name"],"node_id":settings["node_id"],"provider":"human","session":"desktop","os":settings["os"]})
             }
         };
         let result = match method {
