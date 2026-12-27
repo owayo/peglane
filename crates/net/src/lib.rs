@@ -119,6 +119,7 @@ struct Runtime {
     paused: AtomicBool,
     stopped: AtomicBool,
     dirty: AtomicBool,
+    wake: Option<discovery::Wake>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -222,6 +223,7 @@ impl Network {
             paused: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             dirty: AtomicBool::new(true),
+            wake: discovery::Wake::new().ok(),
         });
         let shared = runtime.clone();
         let listener = thread::Builder::new()
@@ -250,7 +252,15 @@ impl Network {
     pub fn notify(&self) {
         self.runtime.dirty.store(true, Ordering::Release);
         if let Some(handle) = self.listener.lock().unwrap().as_ref() {
-            handle.thread().unpark();
+            self.wake_listener(handle);
+        }
+    }
+
+    fn wake_listener(&self, handle: &JoinHandle<()>) {
+        // Unpark the fallback path as well as signalling the socket wait.
+        handle.thread().unpark();
+        if let Some(wake) = &self.runtime.wake {
+            wake.signal();
         }
     }
 
@@ -262,7 +272,7 @@ impl Network {
     pub fn shutdown(&self) {
         self.runtime.stopped.store(true, Ordering::Release);
         if let Some(handle) = self.listener.lock().unwrap().take() {
-            handle.thread().unpark();
+            self.wake_listener(&handle);
             let _ = handle.join();
         }
     }

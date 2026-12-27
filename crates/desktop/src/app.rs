@@ -126,6 +126,7 @@ pub fn run(login: bool) {
             show(screen.clone(), cx);
         }
         cx.spawn(async move |cx| {
+            let mut activity = tray::Activity::default();
             loop {
                 let mut open = reopen.replace(false);
                 let mut quit = false;
@@ -158,10 +159,10 @@ pub fn run(login: bool) {
                         }
                         cx.notify();
                     }
-                    app.tick(cx);
+                    app.tick(&mut activity, cx);
                     if let Ok(icon) = &mut tray
                         && let Err(e) = icon.refresh(
-                            app.activity(),
+                            activity.with_error(app.has_error()),
                             app.data["paused"] == true,
                             &*rust_i18n::locale() == "ja",
                         )
@@ -519,13 +520,10 @@ impl Screen {
     fn toggle(&mut self) {
         self.submit("pause", json!({"paused": self.data["paused"] != true}));
     }
-    fn activity(&self) -> tray::Activity {
-        tray::Activity::new(
-            &self.alerts,
-            self.disconnected.is_some()
-                || self.error.is_some()
-                || !list(&self.data, "warnings").is_empty(),
-        )
+    fn has_error(&self) -> bool {
+        self.disconnected.is_some()
+            || self.error.is_some()
+            || !list(&self.data, "warnings").is_empty()
     }
     fn inform(&mut self, key: &'static str) {
         // The settings snapshot can change the language after a successful save.
@@ -538,7 +536,7 @@ impl Screen {
             self.search = None;
         }
     }
-    fn tick(&mut self, cx: &mut Context<Self>) {
+    fn tick(&mut self, activity: &mut tray::Activity, cx: &mut Context<Self>) {
         if self
             .flash
             .as_ref()
@@ -575,6 +573,9 @@ impl Screen {
                             self.navigate(Page::Settings);
                         }
                         let alerts = notices(&snapshot);
+                        if self.alerts != alerts {
+                            *activity = tray::Activity::new(&alerts);
+                        }
                         let changed: BTreeSet<_> = alerts
                             .difference(&self.alerts)
                             .map(|(kind, _)| *kind)

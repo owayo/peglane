@@ -1,4 +1,8 @@
 use super::{INTERVAL, PORT, Runtime, endpoint, private};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd as AsSocket, RawFd as Socket};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawSocket as AsSocket, RawSocket as Socket};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
@@ -136,6 +140,85 @@ impl SyncQueue {
     }
 }
 
+// pollfd and WSAPOLLFD have the same fields but different socket types and read flags.
+#[repr(C)]
+struct PollFd {
+    fd: Socket,
+    events: i16,
+    revents: i16,
+}
+
+impl PollFd {
+    fn read(socket: &impl AsSocket) -> Self {
+        #[cfg(unix)]
+        let (fd, events) = (socket.as_raw_fd(), 0x0001); // POLLIN
+        #[cfg(windows)]
+        let (fd, events) = (socket.as_raw_socket(), 0x0100); // POLLRDNORM
+        Self {
+            fd,
+            events,
+            revents: 0,
+        }
+    }
+}
+
+#[cfg_attr(windows, link(name = "ws2_32"))]
+unsafe extern "system" {
+    #[cfg_attr(windows, link_name = "WSAPoll")]
+    fn poll(fds: *mut PollFd, count: PollCount, timeout_ms: i32) -> i32;
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+type PollCount = u32;
+#[cfg(not(any(windows, target_os = "macos")))]
+type PollCount = usize;
+
+// A connected loopback socket makes local changes visible to the same wait as TCP and UDP.
+pub(super) struct Wake(UdpSocket);
+
+impl Wake {
+    pub(super) fn new() -> io::Result<Self> {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.connect(socket.local_addr()?)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self(socket))
+    }
+
+    pub(super) fn signal(&self) {
+        // The flags and completion channel carry the state, so signals can coalesce.
+        let _ = self.0.send(&[1]);
+    }
+
+    fn wait(
+        &self,
+        tcp: &TcpListener,
+        udp: Option<&UdpSocket>,
+        timeout: Duration,
+    ) -> io::Result<bool> {
+        let mut fds = [
+            PollFd::read(&self.0),
+            PollFd::read(tcp),
+            PollFd::read(udp.unwrap_or(&self.0)),
+        ];
+        let count = if udp.is_some() { 3 } else { 2 };
+        let ms = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
+        // SAFETY: count covers only initialized entries, and the borrowed sockets
+        // remain open while the OS writes the readiness flags into this array.
+        let ready = unsafe { poll(fds.as_mut_ptr(), count, ms as i32) };
+        if ready < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if fds[0].revents != 0 {
+            for _ in 0..64 {
+                if self.0.recv(&mut [0]).is_err() {
+                    break;
+                }
+            }
+        }
+        Ok(ready > 0)
+    }
+}
+
 pub(super) fn bind() -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT))?;
     socket.set_nonblocking(true)?;
@@ -215,6 +298,9 @@ pub(super) fn listen(runtime: Arc<Runtime>, tcp: TcpListener, udp: Option<UdpSoc
                     // Ignore unauthenticated traffic and interrupted requests.
                     if let Ok(Some(address)) = shared.respond(socket) {
                         let _ = tx.send(Completion::IncomingBacklog(address));
+                        if let Some(wake) = &shared.wake {
+                            wake.signal();
+                        }
                     }
                 }) {
                     serving.push(job);
@@ -261,6 +347,9 @@ pub(super) fn listen(runtime: Arc<Runtime>, tcp: TcpListener, udp: Option<UdpSoc
                 if thread::Builder::new()
                     .spawn(move || {
                         let _ = tx.send(Completion::Dial(address, shared.sync(address)));
+                        if let Some(wake) = &shared.wake {
+                            wake.signal();
+                        }
                     })
                     .is_err()
                 {
@@ -268,7 +357,24 @@ pub(super) fn listen(runtime: Arc<Runtime>, tcp: TcpListener, udp: Option<UdpSoc
                 }
             }
         }
-        thread::park_timeout(Duration::from_millis(30));
+        // While paused, reject incoming TCP requests without polling discovery.
+        // Cap the wait in case the loopback signal cannot be delivered.
+        let limit = Duration::from_millis(500);
+        let (beacons, timeout) = if active {
+            (
+                udp.as_ref(),
+                next.saturating_duration_since(Instant::now()).min(limit),
+            )
+        } else {
+            (None, limit)
+        };
+        if runtime
+            .wake
+            .as_ref()
+            .is_none_or(|wake| wake.wait(&tcp, beacons, timeout).is_err())
+        {
+            thread::park_timeout(timeout.min(Duration::from_millis(30)));
+        }
     }
 }
 
@@ -408,6 +514,26 @@ mod tests {
             // Immediate failures at 0, 8, 24, 56 seconds, then every 64 s.
             assert_eq!(attempts, vec![59; count]);
         }
+    }
+
+    #[test]
+    fn listener_wakes_for_local_updates_tcp_and_optional_discovery() -> io::Result<()> {
+        let local = (Ipv4Addr::LOCALHOST, 0);
+        let tcp = TcpListener::bind(local)?;
+        tcp.set_nonblocking(true)?;
+        let udp = UdpSocket::bind(local)?;
+        let wake = Wake::new()?;
+        let wait = Duration::from_secs(2);
+        wake.signal();
+        assert!(wake.wait(&tcp, None, wait)?);
+        assert!(!wake.wait(&tcp, None, Duration::ZERO)?);
+        let _peer = std::net::TcpStream::connect(tcp.local_addr()?)?;
+        assert!(wake.wait(&tcp, None, wait)?);
+        tcp.accept()?;
+        udp.send_to(&[1], udp.local_addr()?)?;
+        assert!(wake.wait(&tcp, Some(&udp), wait)?);
+        assert!(!wake.wait(&tcp, None, Duration::ZERO)?);
+        Ok(())
     }
 
     #[test]
