@@ -417,30 +417,74 @@ impl Runtime {
         Ok((remote, conn.read_json()?))
     }
 
-    fn sync(&self, address: SocketAddrV4) -> Result<()> {
+    fn apply_sync(
+        &self,
+        peer: &Peer,
+        before: &Value,
+        target: &Value,
+        delta: Value,
+    ) -> Result<bool> {
+        self.check_active()?;
+        self.handler.apply(&peer.node_id, delta)?;
+        // An idle exchange must not take the daemon lock a second time.
+        if before == target {
+            return Ok(false);
+        }
+        Ok(progress_with_backlog(
+            before,
+            target,
+            &self.handler.summary(),
+        ))
+    }
+
+    fn sync(&self, address: SocketAddrV4) -> Result<bool> {
         let (mut conn, peer) = self.connect(address, "", IO_TIMEOUT)?;
-        conn.write_json(&Request::Sync(self.handler.summary()))?;
-        let summary = conn.read_json()?;
-        let delta = self.handler.delta(summary)?;
+        let local = self.handler.summary();
+        conn.write_json(&Request::Sync(local.clone()))?;
+        let summary: Value = conn.read_json()?;
+        let delta = self.handler.delta(summary.clone())?;
         // Fixed direction avoids both ends blocking on large writes.
         let remote = conn.read_json()?;
         conn.write_json(&delta)?;
-        self.check_active()?;
-        self.handler.apply(&peer.node_id, remote)
+        self.apply_sync(&peer, &local, &summary, remote)
     }
 
-    fn respond(&self, stream: TcpStream) -> Result<()> {
+    fn respond(&self, stream: TcpStream) -> Result<Option<SocketAddrV4>> {
         let (mut conn, peer) = self.handshake(stream, false, IO_TIMEOUT)?;
         match conn.read_json()? {
             Request::Sync(summary) => {
-                conn.write_json(&self.handler.summary())?;
-                conn.write_json(&self.handler.delta(summary)?)?;
+                let local = self.handler.summary();
+                conn.write_json(&local)?;
+                conn.write_json(&self.handler.delta(summary.clone())?)?;
                 let remote = conn.read_json()?;
-                self.check_active()?;
-                self.handler.apply(&peer.node_id, remote)
+                if self.apply_sync(&peer, &local, &summary, remote)? {
+                    return Ok(Some(endpoint(&peer.address)?));
+                }
             }
-            Request::Vote(request) => conn.write_json(&self.handler.vote(request)?),
-            Request::Fetch { hash, size } => conn.upload(&hash, size),
+            Request::Vote(request) => conn.write_json(&self.handler.vote(request)?)?,
+            Request::Fetch { hash, size } => conn.upload(&hash, size)?,
         }
+        Ok(None)
     }
+}
+
+// Summaries are the contiguous sequence numbers for every origin (including
+// forwarded events). A batch may fill the last gap for one origin and leave
+// only another origin outstanding, regardless of the batch's count or bytes.
+fn progress_with_backlog(before: &Value, target: &Value, after: &Value) -> bool {
+    let Some(cursors) = target.as_object() else {
+        return false;
+    };
+    let mut advanced = false;
+    let mut remaining = false;
+    for (origin, end) in cursors {
+        let Some(end) = end.as_u64() else {
+            return false;
+        };
+        let start = before[origin].as_u64().unwrap_or_default();
+        let current = after[origin].as_u64().unwrap_or_default();
+        advanced |= start < end && start < current;
+        remaining |= current < end;
+    }
+    advanced && remaining
 }
