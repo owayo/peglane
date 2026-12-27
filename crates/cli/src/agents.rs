@@ -2,8 +2,25 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Availability {
+    Missing,
+    SetupOnly,
+    Launchable,
+}
+
+const PATH_TTL: Duration = Duration::from_secs(30);
+
+struct PathStatus {
+    path: OsString,
+    checked: Instant,
+    agents: [Availability; Agent::ALL.len()],
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Agent {
@@ -57,35 +74,58 @@ impl Agent {
             .join(default))
     }
 
-    fn find_in(self, path: &OsStr) -> Option<PathBuf> {
-        #[cfg(windows)]
-        let suffixes = &[".exe", ".cmd", ".bat", ".ps1"];
-        #[cfg(not(windows))]
-        let suffixes = &[""];
-        self.search(path, suffixes)
-    }
-
     // カードの引数を渡す起動は .exe と .ps1 に限る。固定引数の設定時はバッチも使える。
-    fn launcher_in(self, path: &OsStr) -> Option<PathBuf> {
+    fn candidates(self, path: &OsStr) -> impl Iterator<Item = (PathBuf, bool)> {
         #[cfg(windows)]
-        return self.search(path, &[".exe", ".ps1"]);
+        let suffixes = [
+            (".exe", true),
+            (".cmd", false),
+            (".bat", false),
+            (".ps1", true),
+        ];
         #[cfg(not(windows))]
-        self.find_in(path)
-    }
-
-    fn search(self, path: &OsStr, suffixes: &[&str]) -> Option<PathBuf> {
+        let suffixes = [("", true)];
         env::split_paths(path)
             .filter(|dir| dir.is_absolute())
-            .find_map(|dir| {
-                suffixes
-                    .iter()
-                    .map(|suffix| dir.join(format!("{}{suffix}", self.command())))
-                    .find(|file| executable_file(file))
+            .flat_map(move |dir| {
+                suffixes.into_iter().map(move |(suffix, launch)| {
+                    (dir.join(format!("{}{suffix}", self.command())), launch)
+                })
             })
+    }
+
+    fn find_in(self, path: &OsStr) -> Option<PathBuf> {
+        self.candidates(path)
+            .find_map(|(file, _)| executable_file(&file).then_some(file))
+    }
+
+    fn launcher_in(self, path: &OsStr) -> Option<PathBuf> {
+        self.candidates(path)
+            .find_map(|(file, launch)| (launch && executable_file(&file)).then_some(file))
+    }
+
+    fn availability(self, path: &OsStr) -> Availability {
+        let mut status = Availability::Missing;
+        for (file, launch) in self.candidates(path) {
+            if (launch || status == Availability::Missing) && executable_file(&file) {
+                if launch {
+                    return Availability::Launchable;
+                }
+                status = Availability::SetupOnly;
+            }
+        }
+        status
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PATH_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn executable_file(path: &Path) -> bool {
+    #[cfg(test)]
+    PATH_PROBES.set(PATH_PROBES.get() + 1);
     let Ok(meta) = path.metadata() else {
         return false;
     };
@@ -201,12 +241,39 @@ pub fn edit_folders(agent: Agent, saved: &Value, edit: &Value, home: &Path) -> R
 }
 
 pub fn snapshot(folders: &Value) -> Value {
-    snapshot_in(folders, &env::var_os("PATH").unwrap_or_default())
+    // 表示用の判定だけを共有し、起動・設定時の実行ファイルは毎回探す。
+    static CACHE: Mutex<Option<PathStatus>> = Mutex::new(None);
+    let path = env::var_os("PATH").unwrap_or_default();
+    let agents = {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        availability_at(&mut cache, &path, Instant::now())
+    };
+    describe(folders, agents)
 }
 
-fn snapshot_in(folders: &Value, path: &OsStr) -> Value {
+fn availability_at(
+    cache: &mut Option<PathStatus>,
+    path: &OsStr,
+    now: Instant,
+) -> [Availability; Agent::ALL.len()] {
+    if let Some(entry) = cache
+        && entry.path == path
+        && now.duration_since(entry.checked) < PATH_TTL
+    {
+        return entry.agents;
+    }
+    let agents = Agent::ALL.map(|agent| agent.availability(path));
+    *cache = Some(PathStatus {
+        path: path.to_owned(),
+        checked: now,
+        agents,
+    });
+    agents
+}
+
+fn describe(folders: &Value, agents: [Availability; Agent::ALL.len()]) -> Value {
     let mut result = json!({});
-    for agent in Agent::ALL {
+    for (agent, status) in Agent::ALL.into_iter().zip(agents) {
         let provider = agent.provider();
         let rows: Vec<_> = profiles(&folders[provider]).iter().map(|selected| {
             let folder = agent.folder(selected);
@@ -216,11 +283,10 @@ fn snapshot_in(folders: &Value, path: &OsStr) -> Value {
                 "valid":folder.is_ok()
             })
         }).collect();
-        let installed = agent.find_in(path).is_some();
         let primary = rows.first().unwrap_or(&Value::Null);
         result[provider] = json!({
-            "installed":installed,
-            "can_launch":installed && (!cfg!(windows) || agent.launcher_in(path).is_some()),
+            "installed":status != Availability::Missing,
+            "can_launch":status == Availability::Launchable,
             "custom":primary["custom"],"folder":primary["folder"],"valid":primary["valid"],
             "folders":rows
         });
@@ -333,6 +399,10 @@ fn destinations(
 mod tests {
     use super::*;
     use std::fs;
+
+    fn snapshot_in(folders: &Value, path: &OsStr) -> Value {
+        describe(folders, availability_at(&mut None, path, Instant::now()))
+    }
 
     fn stub(bin: &Path, agent: Agent) -> Result<PathBuf> {
         #[cfg(windows)]
@@ -529,6 +599,96 @@ mod tests {
         assert!(targets_in(Some(Agent::Claude), &folders, None, path, home.path()).is_err());
         assert!(!claude.try_exists()?);
         assert!(targets_in(Some(Agent::Codex), &folders, None, path, home.path()).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_snapshots_do_not_scan_path_for_each_profile_or_poll() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dirs: Vec<_> = (0..50).map(|i| root.path().join(i.to_string())).collect();
+        let path = env::join_paths(&dirs)?;
+        let folders = json!({"codex":[dirs[0],dirs[1]]});
+        let mut cache = None;
+        let now = Instant::now();
+        let mut poll = |at| describe(&folders, availability_at(&mut cache, &path, at));
+        PATH_PROBES.set(0);
+        let state = poll(now);
+        assert_eq!(state["codex"]["installed"], false);
+        assert_eq!(state["codex"]["folders"][0]["valid"], false);
+        let expected = 2 * dirs.len() * if cfg!(windows) { 4 } else { 1 };
+        assert_eq!(PATH_PROBES.get(), expected);
+        fs::create_dir(&dirs[0])?;
+        let next = poll(now + Duration::from_secs(2));
+        assert_eq!(next["codex"]["folders"][0]["valid"], true);
+        assert_eq!(next["codex"]["folders"][1]["valid"], false);
+        assert_eq!(PATH_PROBES.get(), expected);
+        let installed = stub(&dirs[0], Agent::Codex)?;
+        assert_eq!(poll(now + PATH_TTL)["codex"]["installed"], true);
+        assert!(PATH_PROBES.get() > expected);
+        fs::remove_file(installed)?;
+        assert_eq!(Agent::Codex.find_in(&path), None);
+        assert_eq!(Agent::Codex.launcher_in(&path), None);
+        assert_eq!(poll(now + PATH_TTL * 2)["codex"]["installed"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_path_bypasses_cached_availability() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin)?;
+        stub(&bin, Agent::Codex)?;
+        let mut cache = None;
+        let now = Instant::now();
+        let mut poll = |path: &Path| {
+            describe(
+                &Value::Null,
+                availability_at(&mut cache, path.as_os_str(), now),
+            )
+        };
+        assert_eq!(poll(root.path())["codex"]["installed"], false);
+        assert_eq!(poll(&bin)["codex"]["installed"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_distinguishes_setup_and_launch_in_path_order() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let first = root.path().join("first");
+        let last = root.path().join("last");
+        fs::create_dir(&first)?;
+        fs::create_dir(&last)?;
+        let path = env::join_paths([&first, &last])?;
+        let preferred = stub(&first, Agent::Codex)?;
+        let other = stub(&last, Agent::Codex)?;
+        #[cfg(windows)]
+        {
+            let bat = last.join("codex.bat");
+            fs::rename(&other, &bat)?;
+            let state = snapshot_in(&Value::Null, last.as_os_str());
+            assert_eq!(state["codex"]["installed"], true);
+            assert_eq!(state["codex"]["can_launch"], false);
+            let script = last.join("codex.ps1");
+            fs::write(&script, "")?;
+            assert_eq!(Agent::Codex.find_in(&path), Some(preferred));
+            assert_eq!(Agent::Codex.launcher_in(&path), Some(script));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(Agent::Codex.find_in(&path), Some(preferred.clone()));
+            fs::set_permissions(&preferred, fs::Permissions::from_mode(0o600))?;
+            let state = snapshot_in(&Value::Null, first.as_os_str());
+            assert_eq!(state["codex"]["installed"], false);
+            assert_eq!(state["codex"]["can_launch"], false);
+            assert_eq!(Agent::Codex.launcher_in(&path), Some(other));
+        }
+        PATH_PROBES.set(0);
+        let state = snapshot_in(&Value::Null, &path);
+        assert_eq!(state["codex"]["installed"], true);
+        assert_eq!(state["codex"]["can_launch"], true);
+        // Windows skips remaining batch wrappers after finding the first one.
+        assert_eq!(PATH_PROBES.get(), if cfg!(windows) { 5 + 8 } else { 2 + 2 });
         Ok(())
     }
 
