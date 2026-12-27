@@ -76,7 +76,7 @@ pub(super) fn created_feeds(cards: &[Value], node: &str) -> HashSet<String> {
 
 #[derive(Default)]
 struct AttachmentPrefetch {
-    revision: Value,
+    revision: Option<u64>,
     pc: Value,
     pending: HashSet<(String, u64)>,
     fetched: HashSet<String>,
@@ -84,13 +84,12 @@ struct AttachmentPrefetch {
 
 impl AttachmentPrefetch {
     fn changes(&mut self, store: &Store, settings: &Value) -> Result<Option<Vec<Value>>> {
-        // The per-node cursors advance when a contiguous batch becomes visible.
-        let revision = store.summary()?;
+        let revision = Some(store.attachment_revision());
         let pc = json!({"node":settings["name"],"os":settings["os"],"node_id":settings["node_id"]});
         if self.revision == revision && self.pc == pc {
             return Ok(None);
         }
-        let cards = store.cards()?;
+        let cards = store.attachment_candidates()?;
         self.revision = revision;
         self.pc = pc;
         Ok(Some(cards))
@@ -159,10 +158,15 @@ fn idle_prefetch_skips_card_reads() -> Result<()> {
     store.append("R1", json!({"op":"create","fields":{"kind":"request"}}))?;
     poll(&store, &settings)?;
     settings["language"] = json!("ja");
-    for _ in 0..12 {
+    for minute in 0..12 {
+        let at = format!("2026-12-01T00:{minute:02}:00Z");
+        store.append(
+            "sync:org/repo",
+            json!({"op":"github","fields":{"kind":"sync","last_sync":at},"at":at}),
+        )?;
         poll(&store, &settings)?;
     }
-    assert_eq!(scans, 2);
+    assert_eq!(scans, 1);
     Ok(())
 }
 
@@ -170,7 +174,7 @@ fn idle_prefetch_skips_card_reads() -> Result<()> {
 fn prefetch_retries_after_reconnect_without_reloading_cards() -> Result<()> {
     let mut store = Store::open(std::path::Path::new(":memory:"), "one")?;
     let mut peer = Store::open(std::path::Path::new(":memory:"), "two")?;
-    let settings = json!({"name":"Desk","node_id":"one","os":"macos"});
+    let mut settings = json!({"name":"Desk","node_id":"one","os":"macos"});
     let mut prefetch = AttachmentPrefetch::default();
     let cards = prefetch.changes(&store, &settings)?.unwrap();
     prefetch.update(cards);
@@ -191,6 +195,12 @@ fn prefetch_retries_after_reconnect_without_reloading_cards() -> Result<()> {
         anyhow::bail!("offline")
     });
     store.apply(delta)?;
+    let at = "2026-12-01T00:00:00Z";
+    peer.append(
+        "sync:org/repo",
+        json!({"op":"github","fields":{"kind":"sync","last_sync":at},"at":at}),
+    )?;
+    store.apply(peer.delta(&store.summary()?)?)?;
     assert!(prefetch.changes(&store, &settings)?.is_none());
     prefetch.retry(|hash, size| {
         assert_eq!((hash, size), ("file", 4));
@@ -200,9 +210,54 @@ fn prefetch_retries_after_reconnect_without_reloading_cards() -> Result<()> {
     assert_eq!(attempts, 2);
     assert!(prefetch.pending.is_empty());
     store.append("R2", json!({"op":"create","fields":{"kind":"request"}}))?;
+    assert!(prefetch.changes(&store, &settings)?.is_none());
+    settings["name"] = json!("Other");
     let cards = prefetch.changes(&store, &settings)?.unwrap();
     prefetch.update(cards);
     prefetch.retry(|_, _| panic!("already fetched"));
+    Ok(())
+}
+
+#[test]
+fn prefetch_rechecks_shared_files_after_gap_fill_and_last_removal() -> Result<()> {
+    let mut store = Store::open(std::path::Path::new(":memory:"), "one")?;
+    let mut peer = Store::open(std::path::Path::new(":memory:"), "two")?;
+    let settings = json!({"name":"Desk","node_id":"one","os":"macos"});
+    let mut prefetch = AttachmentPrefetch::default();
+    let initial = prefetch.changes(&store, &settings)?.unwrap();
+    prefetch.update(initial);
+    let request = json!({"op":"create","fields":{
+        "kind":"request","to":{"node":"one"},"attachments":[{"hash":"shared","size":4}]
+    }});
+    peer.append("other", json!({"op":"create","fields":{"kind":"request"}}))?;
+    peer.append("R1", request.clone())?;
+    peer.append("R2", request)?;
+    let batch = peer.delta(&store.summary()?)?;
+    store.apply(json!([batch[1], batch[2]]))?;
+    assert!(prefetch.changes(&store, &settings)?.is_none());
+    store.apply(json!([batch[0]]))?;
+    let cards = prefetch.changes(&store, &settings)?.unwrap();
+    assert_eq!(cards.len(), 2);
+    prefetch.update(cards);
+    let mut attempts = 0;
+    let mut retry = |hash: &str, size| {
+        assert_eq!((hash, size), ("shared", 4));
+        attempts += 1;
+        anyhow::bail!("offline")
+    };
+    prefetch.retry(&mut retry);
+    store.apply(batch)?;
+    store.append("other", json!({"op":"patch","fields":{"title":"Updated"}}))?;
+    assert!(prefetch.changes(&store, &settings)?.is_none());
+    for (id, remaining) in [("R1", 1), ("R2", 0)] {
+        store.append(id, json!({"op":"patch","fields":{"attachments":[]}}))?;
+        let cards = prefetch.changes(&store, &settings)?.unwrap();
+        assert_eq!(cards.len(), remaining);
+        prefetch.update(cards);
+        prefetch.retry(&mut retry);
+    }
+    assert_eq!(attempts, 2);
+    assert!(prefetch.pending.is_empty());
     Ok(())
 }
 

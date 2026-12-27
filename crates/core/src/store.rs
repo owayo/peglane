@@ -117,9 +117,16 @@ struct Event {
     action: Value,
 }
 
+#[derive(Default)]
+struct Revisions {
+    cards: u64,
+    attachments: u64,
+}
+
 pub struct Store {
     db: Connection,
     clock: Stamp,
+    revisions: Revisions,
 }
 
 impl Store {
@@ -161,6 +168,8 @@ impl Store {
                 WHERE json_extract(value, '$.kind') = 'request'
                   AND json_extract(value, '$.status') = 'todo'
                   AND json_extract(value, '$.approved') = 1;
+             CREATE INDEX IF NOT EXISTS cards_with_attachments ON cards (id)
+                WHERE json_array_length(value, '$.attachments') > 0;
              CREATE INDEX IF NOT EXISTS feed_selectors ON cards (id)
                 WHERE json_extract(value, '$.kind') = 'sync'
                   AND json_extract(value, '$.created_feed') IS NOT NULL;
@@ -208,6 +217,7 @@ impl Store {
             .unwrap_or_default();
         Ok(Self {
             db,
+            revisions: Revisions::default(),
             clock: Stamp {
                 millis,
                 counter,
@@ -276,7 +286,28 @@ impl Store {
             };
             insert(&tx, &event, false)?;
         }
-        materialize(tx, [self.clock.node.as_str()])
+        materialize(tx, [self.clock.node.as_str()], &mut self.revisions)
+    }
+
+    /// Local invalidation token for the lifetime of this store. Replication
+    /// still uses the complete per-node cursors, including sync timestamps.
+    pub fn card_revision(&self) -> u64 {
+        self.revisions.cards
+    }
+
+    /// Changes when a card with attachments is inserted, updated or removed.
+    pub fn attachment_revision(&self) -> u64 {
+        self.revisions.attachments
+    }
+
+    /// Prefetch only uses stored routing and approval fields. Derived PR
+    /// conflicts in current_cards do not affect file eligibility.
+    pub fn attachment_candidates(&self) -> Result<Vec<Value>> {
+        self.query_cards(
+            "SELECT value FROM cards INDEXED BY cards_with_attachments
+             WHERE json_array_length(value, '$.attachments') > 0 ORDER BY id",
+            [],
+        )
     }
 
     pub fn get(&self, card: &str) -> Result<Option<Value>> {
@@ -401,7 +432,7 @@ impl Store {
             next.observe(&event.stamp);
             nodes.insert(event.stamp.node);
         }
-        materialize(tx, nodes.iter().map(String::as_str))?;
+        materialize(tx, nodes.iter().map(String::as_str), &mut self.revisions)?;
         self.clock = next;
         Ok(())
     }
@@ -523,9 +554,37 @@ fn replay_sync_tail(db: &Connection, card: &str, added: (&str, i64)) -> Result<O
     Ok(None)
 }
 
+// Check both sides of the write: a repository marker may replace a visible
+// card or remove a feed selector or a pending attachment from an older row.
+fn plain_sync_update(db: &Connection, card: &str, current: Option<&Value>) -> Result<bool> {
+    let plain = |row: &Value| {
+        row["id"] == card
+            && row["kind"] == "sync"
+            && row["last_sync"].is_string()
+            && row["last_sync"] == row["updated_at"]
+            && row["created_feed"].is_null()
+            && row["holder"].is_null()
+            && row["pr"].is_null()
+            && row["pr_repo"].is_null()
+            && row["attachments"].as_array().is_some_and(Vec::is_empty)
+    };
+    if !current.is_some_and(plain) {
+        return Ok(false);
+    }
+    let previous: Option<String> = db
+        .prepare_cached("SELECT value FROM cards WHERE id = ?1")?
+        .query_row([card], |row| row.get(0))
+        .optional()?;
+    Ok(previous.is_none_or(|text| serde_json::from_str(&text).is_ok_and(|row| plain(&row))))
+}
+
 /// Only expose a contiguous prefix. Filling a gap can make events for several
 /// cards visible, including cards absent from the current packet.
-fn materialize<'a>(tx: Transaction<'_>, nodes: impl IntoIterator<Item = &'a str>) -> Result<()> {
+fn materialize<'a>(
+    tx: Transaction<'_>,
+    nodes: impl IntoIterator<Item = &'a str>,
+    revisions: &mut Revisions,
+) -> Result<()> {
     let mut dirty = BTreeMap::new();
     for node in nodes {
         let old = cursor(&tx, node)?;
@@ -553,16 +612,36 @@ fn materialize<'a>(tx: Transaction<'_>, nodes: impl IntoIterator<Item = &'a str>
             )?;
         }
     }
+    let mut only_sync = true;
+    let mut attachments_changed = false;
     for (card, single) in dirty {
+        let repository_sync = card
+            .strip_prefix("sync:")
+            .is_some_and(|repo| crate::validate_repo(repo).is_ok());
         let current = if let Some(added) = single
-            && let Some(repo) = card.strip_prefix("sync:")
-            && crate::validate_repo(repo).is_ok()
+            && repository_sync
             && let Some(updated) = replay_sync_tail(&tx, &card, added)?
         {
             Some(updated)
         } else {
             replay_history(&tx, &card)?
         };
+        only_sync =
+            only_sync && repository_sync && plain_sync_update(&tx, &card, current.as_ref())?;
+        // The previous row may have lost its last attachment. Probe the
+        // partial index before replacing it, without decoding its body.
+        if !attachments_changed {
+            attachments_changed = current.as_ref().is_some_and(|row| {
+                row["attachments"]
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty())
+            }) || tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM cards INDEXED BY cards_with_attachments
+                 WHERE id = ?1 AND json_array_length(value, '$.attachments') > 0)",
+                )?
+                .query_row([&card], |row| row.get::<_, bool>(0))?;
+        }
         if let Some(value) = current {
             tx.execute(
                 "INSERT INTO cards (id, value) VALUES (?1, ?2)
@@ -574,6 +653,12 @@ fn materialize<'a>(tx: Transaction<'_>, nodes: impl IntoIterator<Item = &'a str>
         }
     }
     tx.commit()?;
+    if !only_sync {
+        revisions.cards = revisions.cards.wrapping_add(1);
+    }
+    if attachments_changed {
+        revisions.attachments = revisions.attachments.wrapping_add(1);
+    }
     Ok(())
 }
 
@@ -749,6 +834,84 @@ mod tests {
     fn synced(n: i64) -> Value {
         let at = DateTime::from_timestamp(n * 300, 0).unwrap().to_rfc3339();
         json!({"op":"github","fields":{"kind":"sync","last_sync":at},"at":at})
+    }
+
+    #[test]
+    fn card_revision_tracks_materialized_rows_across_sync_and_gaps() -> Result<()> {
+        let mut source = memory("one")?;
+        let mut other = memory("two")?;
+        let initial = other.card_revision();
+        source.append_many((1..=2).map(|n| (SYNC.to_owned(), synced(n))))?;
+        other.apply(source.delta(&other.summary()?)?)?;
+        assert_eq!(other.summary()?, json!({"one":2}));
+        assert_eq!(other.get(SYNC)?.unwrap()["last_sync"], synced(2)["at"]);
+        assert_eq!(other.card_revision(), initial);
+
+        source.append_many([
+            (SYNC.to_owned(), synced(3)),
+            ("R1".to_owned(), create("Remote")),
+        ])?;
+        let packet = source.delta(&other.summary()?)?;
+        other.apply(json!([packet[1]]))?;
+        assert_eq!(other.card_revision(), initial);
+        assert!(other.get("R1")?.is_none());
+        // Only a timestamp arrives, but it also exposes the pending request.
+        other.apply(json!([packet[0]]))?;
+        assert_ne!(other.card_revision(), initial);
+        let revision = other.card_revision();
+        assert_eq!(other.cards()?, source.cards()?);
+        other.apply(packet)?;
+        assert_eq!(other.card_revision(), revision);
+        other.append_many([
+            ("R1".to_owned(), patch("Local")),
+            (SYNC.to_owned(), synced(4)),
+        ])?;
+        assert_ne!(other.card_revision(), revision);
+        Ok(())
+    }
+
+    #[test]
+    fn only_plain_repository_sync_rows_can_skip_invalidation() -> Result<()> {
+        let mut plain = memory("one")?;
+        plain.append(SYNC, synced(0))?;
+        for field in ["holder", "pr", "pr_repo"] {
+            let mut linked = plain.get(SYNC)?.unwrap();
+            linked[field] = json!(1);
+            assert!(!plain_sync_update(&plain.db, SYNC, Some(&linked))?);
+        }
+        let mut feed = synced(0);
+        feed["created_feed"] = json!("alice");
+        let mut attached = synced(0);
+        attached["fields"]["attachments"] = json!([{"hash":"file","size":4}]);
+        for action in [create("Visible"), feed, attached] {
+            let mut store = memory("one")?;
+            let initial = store.card_revision();
+            store.append(SYNC, action)?;
+            assert_ne!(store.card_revision(), initial);
+            let revision = store.card_revision();
+            let mut plain = synced(1);
+            plain["fields"]["attachments"] = json!([]);
+            store.append(SYNC, plain)?;
+            assert_ne!(store.card_revision(), revision);
+            let revision = store.card_revision();
+            store.append(SYNC, synced(2))?;
+            assert_eq!(store.card_revision(), revision);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_materialization_does_not_advance_card_revision() -> Result<()> {
+        let mut store = memory("one")?;
+        let initial = store.card_revision();
+        store.db.execute_batch(
+            "CREATE TEMP TRIGGER reject_card BEFORE INSERT ON cards
+             BEGIN SELECT RAISE(ABORT, 'reject card'); END;",
+        )?;
+        assert!(store.append("R1", create("Rejected")).is_err());
+        assert_eq!(store.card_revision(), initial);
+        assert_eq!(store.summary()?, json!({}));
+        Ok(())
     }
 
     #[test]
