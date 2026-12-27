@@ -468,7 +468,20 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
                 return Some(c);
             }
             if op == "github" {
-                if let Some(login) = a["created_feed"].as_str() {
+                if let Some(observed) = a.get("close_issue") {
+                    // The direct lookup can complete a claimed Issue. Preserve
+                    // its Created feed so the same account can reopen it later.
+                    if c["kind"] != "issue"
+                        || c["status"] == "done"
+                        || a["fields"]["status"] != "done"
+                        || a["base"] != c["generation"]
+                        || a["owner"] != c["stamp"]
+                        || *observed != c["updated_at"]
+                    {
+                        return Some(c);
+                    }
+                    c.as_object_mut()?.remove("created_hidden");
+                } else if let Some(login) = a["created_feed"].as_str() {
                     // A late author search from another PC must never replace
                     // an independently tracked card or overwrite ongoing work.
                     if let Some(completed_at) = a.get("reopen") {
@@ -553,6 +566,32 @@ mod tests {
                 "fields":{"title":"fallback title","pr":37,"pr_repo":"owner/fork"}
             }),
         )
+    }
+
+    #[test]
+    fn manual_closure_only_applies_to_the_observed_issue() {
+        let mut card = claimed_issue();
+        card["created_feed"] = json!("me");
+        card["updated_at"] = json!("2026-01-01T00:00:00Z");
+        let close = json!({"op":"github","close_issue":card["updated_at"],
+            "owner":card["stamp"],"base":card["generation"],
+            "fields":{"status":"done","closed_at":"2026-01-02T03:04:05Z"},
+            "at":"2026-01-03T00:00:00Z"});
+        let done = apply(card.clone(), close.clone());
+        assert_eq!(done["status"], "done");
+        assert_eq!(done["created_feed"], "me");
+        assert!(done["holder"].is_null());
+        assert_eq!(apply(done.clone(), close.clone()), done);
+        for (key, value) in [
+            ("updated_at", json!("2026-01-02T00:00:00Z")),
+            ("generation", json!(generation(&card) + 1)),
+            ("stamp", json!({"millis":3,"counter":1,"node":"another"})),
+            ("kind", json!("pr")),
+        ] {
+            let mut newer = card.clone();
+            newer[key] = value;
+            assert_eq!(apply(newer.clone(), close.clone()), newer);
+        }
     }
 
     #[test]

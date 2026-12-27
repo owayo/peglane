@@ -706,9 +706,12 @@ impl App {
                 return Ok(json!({"ok":true,"github":self.github.status()}));
             }
             "refresh" => {
-                return self
-                    .github
-                    .with_client(|client| self.refresh_created(|| client.created()));
+                return self.github.with_client(|client| {
+                    self.refresh_issues(
+                        || client.created(),
+                        |repo, numbers| client.by_number(repo, numbers),
+                    )
+                });
             }
             "launch" => return self.launch(&p),
             _ => {}
