@@ -1,5 +1,10 @@
 use super::*;
-use std::{cell::RefCell, ops::Range};
+use gpui::{ListOffset, Pixels};
+use std::{cell::RefCell, collections::HashMap, ops::Range};
+
+const CARD_GAP: Pixels = px(10.);
+const ESTIMATED_HEIGHT: Pixels = px(104.);
+const OVERDRAW: Pixels = px(160.);
 
 const COLUMNS: [(&str, IconName, u32); 4] = [
     ("todo", IconName::CircleDashed, SUB),
@@ -11,13 +16,15 @@ const COLUMNS: [(&str, IconName, u32); 4] = [
 pub(super) struct BoardState {
     list: gpui::ListState,
     rows: RefCell<Option<Rc<BoardRows>>>,
+    heights: HashMap<Box<str>, Pixels>,
 }
 
 impl Default for BoardState {
     fn default() -> Self {
         Self {
-            list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(160.)),
+            list: gpui::ListState::new(0, gpui::ListAlignment::Top, OVERDRAW),
             rows: RefCell::default(),
+            heights: HashMap::new(),
         }
     }
 }
@@ -28,7 +35,7 @@ struct BoardRows {
     show_done: bool,
     collapsed: BTreeSet<String>,
     indices: Vec<usize>,
-    lanes: Vec<Lane>,
+    lanes: Vec<Rc<Lane>>,
 }
 
 struct Lane {
@@ -38,24 +45,83 @@ struct Lane {
     collapsed: bool,
     has_issues: bool,
     columns: [Vec<usize>; COLUMNS.len()],
+    layout: [RefCell<ColumnLayout>; COLUMNS.len()],
     range: Range<usize>,
 }
 
+// Offsets include the gap after each card. GPUI lays out the visible slice
+// with its natural heights. Only the padding outside that slice is estimated.
+#[derive(Default)]
+struct ColumnLayout {
+    offsets: Vec<Pixels>,
+}
+
+impl ColumnLayout {
+    fn push(&mut self, height: Pixels) {
+        self.offsets.push(self.end() + height + CARD_GAP);
+    }
+
+    fn end(&self) -> Pixels {
+        self.offsets.last().copied().unwrap_or_default()
+    }
+
+    fn offset(&self, index: usize) -> Pixels {
+        index.checked_sub(1).map_or(px(0.), |i| self.offsets[i])
+    }
+
+    fn visible(&self, viewport: Range<Pixels>) -> Range<usize> {
+        let start = self
+            .offsets
+            .partition_point(|&y| y <= viewport.start - OVERDRAW);
+        let end = self
+            .offsets
+            .partition_point(|&y| y < viewport.end + OVERDRAW);
+        start..(end + 1).min(self.offsets.len())
+    }
+
+    fn measure(&mut self, start: usize, bounds: &[Bounds<Pixels>]) -> bool {
+        let end = start + bounds.len();
+        let old_end = self.offset(end);
+        let mut y = self.offset(start);
+        for (offset, card) in self.offsets[start..end].iter_mut().zip(bounds) {
+            y += card.size.height + CARD_GAP;
+            *offset = y;
+        }
+        if y == old_end {
+            return false;
+        }
+        for offset in &mut self.offsets[end..] {
+            *offset += y - old_end;
+        }
+        true
+    }
+}
+
 impl Lane {
-    fn render_tiles<T>(
-        &self,
-        offset: usize,
-        mut render: impl FnMut(usize) -> T,
-    ) -> [Option<T>; COLUMNS.len()] {
-        self.columns
-            .each_ref()
-            .map(|items| items.get(offset).copied().map(&mut render))
+    fn viewport(&self, top: ListOffset, height: Pixels) -> Range<Pixels> {
+        let end = self
+            .layout
+            .iter()
+            .map(|column| column.borrow().end())
+            .max()
+            .unwrap_or_default();
+        // GPUI can also fill the viewport backwards from the end of the list.
+        // Use the tallest column for that boundary, never each column's bottom.
+        let y = if self.range.end <= top.item_ix {
+            end
+        } else if self.range.start == top.item_ix {
+            top.offset_in_item.min(end)
+        } else {
+            px(0.)
+        };
+        y.min((end - height).max(px(0.)))..y + height
     }
 }
 
 impl BoardState {
-    pub(super) fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self, data: &Value, index: &CardIndex) {
         *self.rows.get_mut() = None;
+        self.heights.retain(|id, _| index.get(data, id).is_some());
     }
 
     fn rows(
@@ -103,10 +169,18 @@ impl BoardState {
             indices,
             lanes: Vec::new(),
         };
-        let count = rows.group_cards(data);
+        let count = rows.group_cards(data, &self.heights);
         let top = self.list.logical_scroll_top();
         self.list.reset(count);
-        self.list.scroll_to(top);
+        // A pixel offset inside a whole group cannot anchor an individual inbox card.
+        if self
+            .rows
+            .borrow()
+            .as_ref()
+            .is_none_or(|old| old.group == group && old.inbox == inbox)
+        {
+            self.list.scroll_to(top);
+        }
         let rows = Rc::new(rows);
         self.rows.replace(Some(rows.clone()));
         rows
@@ -114,7 +188,7 @@ impl BoardState {
 }
 
 impl BoardRows {
-    fn group_cards(&mut self, data: &Value) -> usize {
+    fn group_cards(&mut self, data: &Value, heights: &HashMap<Box<str>, Pixels>) -> usize {
         let all = list(data, "cards");
         let mut groups = BTreeMap::<String, Vec<usize>>::new();
         let mut names = BTreeMap::<String, String>::new();
@@ -173,6 +247,7 @@ impl BoardRows {
             let collapsed = self.group != Group::Flat && self.collapsed.contains(&group);
             let count = cards.len();
             let mut columns: [Vec<usize>; COLUMNS.len()] = Default::default();
+            let mut layout: [RefCell<ColumnLayout>; COLUMNS.len()] = Default::default();
             let mut has_issues = false;
             if !collapsed {
                 if self.inbox {
@@ -193,29 +268,39 @@ impl BoardRows {
                             .position(|(state, _, _)| card["status"] == *state)
                         {
                             columns[column].push(index);
+                            let height = heights
+                                .get(s(card, "id"))
+                                .copied()
+                                .unwrap_or(ESTIMATED_HEIGHT);
+                            layout[column].get_mut().push(height);
                         }
                     }
                 }
             }
-            // Even an empty PC or a collapsed group needs a drop target.
-            let height = columns.iter().map(Vec::len).max().unwrap_or(0).max(1);
-            self.lanes.push(Lane {
+            // A board group shares one scroll position across its columns.
+            // The single-column inbox still uses one list item per card.
+            let height = if self.inbox {
+                columns[0].len().max(1)
+            } else {
+                1
+            };
+            self.lanes.push(Rc::new(Lane {
                 key: group,
                 caption,
                 count,
                 collapsed,
                 has_issues,
                 columns,
+                layout,
                 range: start..start + height,
-            });
+            }));
             start += height;
         }
         start
     }
 
-    fn row(&self, index: usize) -> (&Lane, usize) {
-        let lane = &self.lanes[self.lanes.partition_point(|lane| lane.range.end <= index)];
-        (lane, index - lane.range.start)
+    fn lane(&self, index: usize) -> &Rc<Lane> {
+        &self.lanes[self.lanes.partition_point(|lane| lane.range.end <= index)]
     }
 }
 
@@ -361,12 +446,14 @@ impl Screen {
             &self.collapsed,
         );
         let width = if self.filters.show_done { 816. } else { 600. };
+        let top = self.board_state.list.logical_scroll_top();
         board.child(
             gpui::list(
                 self.board_state.list.clone(),
-                cx.processor(move |app, index, _, cx| {
-                    let (lane, offset) = rows.row(index);
-                    app.board_row(lane, offset, index, cx).into_any_element()
+                cx.processor(move |app, index, window, cx| {
+                    let lane = rows.lane(index);
+                    app.board_row(lane, index, top, window.viewport_size().height, cx)
+                        .into_any_element()
                 }),
             )
             .flex_1()
@@ -378,12 +465,13 @@ impl Screen {
 
     fn board_row(
         &self,
-        group: &Lane,
-        offset: usize,
+        group: &Rc<Lane>,
         index: usize,
+        top: ListOffset,
+        height: Pixels,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let first = offset == 0;
+        let first = index == group.range.start;
         let last = index + 1 == group.range.end;
         let mut lane = col().w_full().id(("lane", index));
         if first && self.group != Group::Flat {
@@ -437,22 +525,19 @@ impl Screen {
                     cx.notify();
                 }));
         }
-        let cards = list(&self.data, "cards");
         if !group.collapsed {
-            let mut tiles = group
-                .render_tiles(offset, |i| self.tile(&cards[i], cx))
-                .into_iter();
             if self.page == Page::Inbox {
-                if let Some(tile) = tiles.next().flatten() {
-                    lane = lane.child(tile);
+                if let Some(&i) = group.columns[0].get(index - group.range.start) {
+                    lane = lane.child(self.tile(&list(&self.data, "cards")[i], cx));
                 }
                 if !last {
                     lane = lane.pb_2();
                 }
             } else {
+                let viewport = group.viewport(top, height);
                 let mut columns = div().flex().gap_3().w_full();
-                for (((state, icon, color), items), tile) in
-                    COLUMNS.into_iter().zip(&group.columns).zip(tiles)
+                for (col_ix, ((state, icon, color), items)) in
+                    COLUMNS.into_iter().zip(&group.columns).enumerate()
                 {
                     if state == "done" && !self.filters.show_done {
                         continue;
@@ -462,38 +547,36 @@ impl Screen {
                         .flex_1()
                         .min_w_0()
                         .bg(rgb(0xe9eef6))
-                        .gap(px(10.))
-                        .px_2()
-                        .pt(px(10.))
-                        .when(last, |el| el.pb_2().rounded_b(px(8.)));
-                    if first {
-                        let heading = row()
-                            .child(div().text_size(px(17.)).text_color(rgb(color)).child(icon))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(t!(state).into_owned()),
-                            )
-                            .child(
-                                small(items.len().to_string())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .rounded_full()
-                                    .px_2()
-                                    .bg(rgb(WHITE)),
-                            );
-                        column = column.min_h(px(120.)).rounded_t(px(8.)).pt_2().child(
-                            col().gap_0().px_1().py_1().child(heading).when(
-                                group.has_issues,
-                                |el| {
-                                    let key = format!("issue_hint.{state}");
-                                    el.child(small(t!(&key).into_owned()).line_height(px(18.)))
-                                },
-                            ),
+                        .gap(CARD_GAP)
+                        .p_2()
+                        .min_h(px(120.))
+                        .rounded(px(8.));
+                    let heading = row()
+                        .child(div().text_size(px(17.)).text_color(rgb(color)).child(icon))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(t!(state).into_owned()),
+                        )
+                        .child(
+                            small(items.len().to_string())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .rounded_full()
+                                .px_2()
+                                .bg(rgb(WHITE)),
                         );
-                        if items.is_empty() {
-                            column =
-                                column.child(small(t!("empty").into_owned()).p_3().text_center());
-                        }
+                    column = column.child(col().gap_0().px_1().py_1().child(heading).when(
+                        group.has_issues,
+                        |el| {
+                            let key = format!("issue_hint.{state}");
+                            el.child(small(t!(&key).into_owned()).line_height(px(18.)))
+                        },
+                    ));
+                    if items.is_empty() {
+                        column = column.child(small(t!("empty").into_owned()).p_3().text_center());
+                    } else {
+                        column =
+                            column.child(self.column_tiles(group, col_ix, viewport.clone(), cx));
                     }
                     if state == "todo" {
                         column = column
@@ -514,15 +597,48 @@ impl Screen {
                                 cx.notify();
                             }));
                     }
-                    if let Some(tile) = tile {
-                        column = column.child(tile);
-                    }
                     columns = columns.child(column);
                 }
                 lane = lane.child(columns);
             }
         }
         lane.when(last, |el| el.pb_4())
+    }
+
+    fn column_tiles(
+        &self,
+        group: &Rc<Lane>,
+        column: usize,
+        viewport: Range<Pixels>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let layout = group.layout[column].borrow();
+        let range = layout.visible(viewport);
+        let start = range.start;
+        let cards = list(&self.data, "cards");
+        let items = &group.columns[column][range.clone()];
+        let group = group.clone();
+        col()
+            .gap(CARD_GAP)
+            .pt(layout.offset(start))
+            .pb(layout.end() - layout.offset(range.end))
+            .children(items.iter().map(|&i| self.tile(&cards[i], cx)))
+            .on_children_prepainted(cx.processor(
+                move |app, bounds: Vec<Bounds<Pixels>>, window, _| {
+                    if group.layout[column].borrow_mut().measure(start, &bounds) {
+                        // A resize can shorten every visible title. Fill any newly exposed space.
+                        window.request_animation_frame();
+                    }
+                    let cards = list(&app.data, "cards");
+                    let heights = &mut app.board_state.heights;
+                    for (&i, bounds) in group.columns[column][start..].iter().zip(bounds) {
+                        let id = s(&cards[i], "id");
+                        if heights.get(id) != Some(&bounds.size.height) {
+                            heights.insert(id.into(), bounds.size.height);
+                        }
+                    }
+                },
+            ))
     }
 
     fn tile(&self, card: &Value, cx: &Context<Self>) -> impl IntoElement {
@@ -724,7 +840,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_row_only_visits_its_cards_even_in_one_long_column() {
+    fn each_column_uses_its_own_card_heights_and_the_same_gap() {
+        let data = json!({"cards":[
+            {"status":"todo"}, {"status":"todo"}, {"status":"todo"},
+            {"status":"doing"}, {"status":"doing"}
+        ]});
+        let state = BoardState::default();
+        let rows = state.rows(
+            &data,
+            list(&data, "cards").iter().collect(),
+            Group::Flat,
+            false,
+            false,
+            &BTreeSet::new(),
+        );
+        let lane = rows.lane(0);
+        let card = |height| Bounds::new(Default::default(), size(px(320.), px(height)));
+        let mut todo = lane.layout[0].borrow_mut();
+        let mut doing = lane.layout[1].borrow_mut();
+        todo.measure(0, &[card(124.), card(124.)]);
+        doing.measure(0, &[card(153.), card(153.)]);
+        assert_eq!(todo.offset(1), px(134.));
+        assert_eq!(doing.offset(1), px(163.));
+        assert_eq!(todo.offset(2), px(268.));
+        // A shorter title after resizing moves only the following cards in that column.
+        assert!(todo.measure(1, &[card(102.)]));
+        assert_eq!(todo.offset(2), px(246.));
+        assert_eq!(todo.end(), px(246.) + ESTIMATED_HEIGHT + CARD_GAP);
+        assert_eq!(doing.offset(1), px(163.));
+    }
+
+    #[test]
+    fn long_columns_only_render_the_viewport_and_overdraw() {
         for count in [30, 300, 3_000] {
             let data = json!({"cards": vec![json!({"status":"todo","repo":"org/repo","kind":"request","approved":false}); count]});
             let cards = list(&data, "cards");
@@ -743,14 +890,25 @@ mod tests {
                     false,
                     &BTreeSet::new(),
                 );
-                assert_eq!(state.list.item_count(), count);
+                assert_eq!(state.list.item_count(), if inbox { count } else { 1 });
+                let step = ESTIMATED_HEIGHT + CARD_GAP;
                 for start in [0, count / 2, count - 6] {
-                    let mut rendered = Vec::new();
-                    for index in start..start + 6 {
-                        let (lane, offset) = rows.row(index);
-                        lane.render_tiles(offset, |i| rendered.push(i));
+                    if inbox {
+                        for index in start..start + 6 {
+                            let lane = rows.lane(index);
+                            assert_eq!(lane.columns[0][index - lane.range.start], index);
+                        }
+                        continue;
                     }
-                    assert_eq!(rendered, (start..start + 6).collect::<Vec<_>>());
+                    let lane = rows.lane(0);
+                    let top = ListOffset {
+                        item_ix: 0,
+                        offset_in_item: step * start as f32,
+                    };
+                    let viewport = lane.viewport(top, step * 6.);
+                    let range = lane.layout[0].borrow().visible(viewport);
+                    assert!(range.len() <= 10);
+                    assert!(range.start <= start && range.end >= start + 6);
                 }
             }
         }
@@ -774,11 +932,11 @@ mod tests {
             &BTreeSet::from(["home".to_owned()]),
         );
         assert_eq!(state.list.item_count(), 2);
-        let (home, _) = rows.row(0);
+        let home = rows.lane(0);
         assert!(home.collapsed);
         assert_eq!(home.count, 2);
         assert!(home.columns.iter().all(Vec::is_empty));
-        let (work, _) = rows.row(1);
+        let work = rows.lane(1);
         assert_eq!(work.key, "work");
         assert_eq!(work.count, 0);
         assert!(!work.collapsed);
@@ -811,13 +969,14 @@ mod tests {
                 &BTreeSet::new(),
             )
         };
-        assert_eq!(rows(true, false).row(0).0.columns[0], [2, 3, 1, 0]);
+        assert_eq!(rows(true, false).lane(0).columns[0], [2, 3, 1, 0]);
+        assert_eq!(state.list.item_count(), 4);
         assert_eq!(
-            rows(false, false).row(0).0.columns,
+            rows(false, false).lane(0).columns,
             [vec![2, 3], vec![0], vec![1], vec![]]
         );
-        assert_eq!(rows(false, true).row(0).0.columns[3], [4]);
-        assert_eq!(state.list.item_count(), 2);
+        assert_eq!(rows(false, true).lane(0).columns[3], [4]);
+        assert_eq!(state.list.item_count(), 1);
     }
 
     #[test]
@@ -829,18 +988,27 @@ mod tests {
             state.rows(data, cards, Group::Flat, false, false, &BTreeSet::new())
         };
         let original = rows(&state, &data, 0);
-        let anchor = gpui::ListOffset {
-            item_ix: 3,
-            offset_in_item: px(12.),
+        let anchor = ListOffset {
+            item_ix: 0,
+            offset_in_item: px(354.),
         };
         state.list.scroll_to(anchor);
         assert!(Rc::ptr_eq(&original, &rows(&state, &data, 0)));
         let filtered = rows(&state, &data, 2);
-        assert_eq!(filtered.row(3).0.columns[0][3], 5);
+        assert_eq!(filtered.lane(0).columns[0][3], 5);
         assert_eq!(state.list.logical_scroll_top(), anchor);
         data["cards"][5]["status"] = json!("doing");
-        state.invalidate();
-        assert_eq!(rows(&state, &data, 2).row(0).0.columns[1], [5]);
+        state.invalidate(&data, &CardIndex::default());
+        assert_eq!(rows(&state, &data, 2).lane(0).columns[1], [5]);
         assert_eq!(state.list.logical_scroll_top(), anchor);
+        state.rows(
+            &data,
+            list(&data, "cards").iter().collect(),
+            Group::Flat,
+            true,
+            false,
+            &BTreeSet::new(),
+        );
+        assert_eq!(state.list.logical_scroll_top().offset_in_item, px(0.));
     }
 }

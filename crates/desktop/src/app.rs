@@ -593,7 +593,7 @@ impl Screen {
                         self.alerts = alerts;
                         self.data = snapshot;
                         self.card_index.update(&self.data);
-                        self.board_state.invalidate();
+                        self.board_state.invalidate(&self.data, &self.card_index);
                         cards_changed |= full;
                         self.close_hidden_card();
                     }
