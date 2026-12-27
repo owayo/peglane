@@ -28,7 +28,7 @@ pub fn load(home: &Path) -> Result<Value> {
         "os":std::env::consts::OS,
         "name":sysinfo::System::host_name().unwrap_or_else(|_|"Peglane".into()),
         "emoji":"",
-        "language":if std::env::var("LANG").unwrap_or_default().starts_with("en") {"en"} else {"ja"},
+        "language":"auto",
         "group_key":new_key()?,
         "manual_peers":[],"roots":[],"repos":[],
         "configured":false,"port":PORT,"discovery":true,"notify_waiting":false,
@@ -75,7 +75,7 @@ fn validate(s: &Value) -> Result<()> {
         peglane_core::validate_repo(repo.as_str().unwrap())?;
     }
     ensure!(
-        matches!(s["language"].as_str(), Some("ja" | "en")),
+        matches!(s["language"].as_str(), Some("auto" | "ja" | "en")),
         "Invalid language"
     );
     ensure!(
@@ -131,6 +131,24 @@ pub fn network(home: &Path, s: &Value) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_defaults_to_auto_and_preserves_saved_choices() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut settings = load(home.path())?;
+        assert_eq!(settings["language"], "auto");
+        for language in ["ja", "en", "auto"] {
+            settings = update(&settings, &json!({"language":language}))?;
+            save(home.path(), &settings)?;
+            settings = load(home.path())?;
+            assert_eq!(settings["language"], language);
+        }
+        assert!(update(&settings, &json!({"language":"fr"})).is_err());
+        settings.as_object_mut().unwrap().remove("language");
+        save(home.path(), &settings)?;
+        assert_eq!(load(home.path())?["language"], "auto");
+        Ok(())
+    }
 
     #[test]
     fn emoji_is_optional_and_independent_of_identity_and_group_setup() -> Result<()> {

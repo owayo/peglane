@@ -6,6 +6,8 @@
   "settings": "設定",
   "worker_error": "バックグラウンド処理が終了しました",
   "success": "反映しました",
+  "verify_claude_mcp": "該当フォルダの既存 MCP サーバーを確認してください。",
+  "copied_group_key": "参加キーをコピーしました。",
   "connecting": "デーモンに接続中…",
   "busy": "処理中…",
   "now": "たった今",

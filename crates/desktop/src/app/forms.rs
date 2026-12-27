@@ -55,7 +55,7 @@ struct Preferences {
     repos: Entity<TextareaState>,
     roots: Entity<TextareaState>,
     peers: Entity<TextareaState>,
-    ja: bool,
+    language: Language,
     notify: bool,
     confirm_group: bool,
 }
@@ -162,7 +162,7 @@ impl Fields {
                         .masked(true)
                         .placeholder("github_pat_…")
                 }),
-                ja: settings["language"] == "ja",
+                language: Language::read(settings),
                 notify: settings["notify_waiting"] == true,
                 confirm_group: false,
             }
@@ -322,7 +322,7 @@ impl Preferences {
         let mut values = json!({
             "name":self.name.read(cx).value().trim(),
             "emoji":self.emoji.read(cx).value().trim(),
-            "language":if self.ja {"ja"} else {"en"},
+            "language":self.language.key(),
             "notify_waiting":self.notify,
         });
         for (key, input) in [
@@ -509,9 +509,7 @@ impl Screen {
                             cx.write_to_clipboard(ClipboardItem::new_string(
                                 s(&app.data["settings"], "group_key").to_owned(),
                             ));
-                            app.inform(
-                                tr("参加キーをコピーしました。", "Group key copied.").to_owned(),
-                            );
+                            app.inform("copied_group_key");
                         },
                     ))
                     .child(btn(
@@ -1002,13 +1000,21 @@ impl Screen {
     }
 
     fn preferences_panel(&self, prefs: &Preferences, cx: &Context<Self>) -> Div {
-        let languages = [(true, "lang-ja", "日本語"), (false, "lang-en", "English")];
-        let controls = languages.map(|(ja, id, label)| {
+        let languages = [
+            (Language::Auto, "lang-auto", tr("自動判定", "Auto")),
+            (Language::Japanese, "lang-ja", "日本語"),
+            (Language::English, "lang-en", "English"),
+        ];
+        let controls = languages.map(|(language, id, label)| {
             Toggle::new(id)
                 .label(label)
-                .checked(prefs.ja == ja)
+                .checked(prefs.language == language)
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    app.prefs_mut().ja = ja;
+                    app.prefs_mut().language = language;
+                    // Reselecting Auto doesn't change the saved settings or trigger a snapshot.
+                    if language == Language::Auto && app.data["settings"]["language"] == "auto" {
+                        app.apply_language(language);
+                    }
                     cx.notify();
                 }))
         });

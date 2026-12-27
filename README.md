@@ -118,6 +118,12 @@ Use `make run` to install and open the app, or `make uninstall` to remove it whi
 4. Open **Settings → Agent integration** and check the configuration folder for each agent you use. If the daemon cannot find `claude` or `codex` on PATH, the setup and skill buttons for that agent are disabled.
 5. Select **Register MCP and hooks** and **Install skill** for that agent. Restart the client and review its hooks. In Codex, use `/hooks`. Peglane preserves local edits to the [Peglane skill](integrations/peglane/SKILL.md).
 
+### Display language
+
+In **Settings → This PC → Language**, choose **Auto**, **日本語** or **English**, then select **Save settings**. Updates preserve the language you already saved. New installations and older settings without a language use **Auto**.
+
+At startup, **Auto** uses the first Japanese or English entry in the operating system’s preferred languages. If neither appears, Peglane uses English. To check again after changing your OS preferences, select **Auto** again. This setting applies to the desktop, tray and notifications on this PC. It leaves card text and agent sessions unchanged.
+
 ### Use multiple configuration folders
 
 In **Settings → Agent integration**, select **Add folders** for Claude Code or Codex. You can select several folders you use for `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. On macOS, press ⌘⇧G in the picker to enter a hidden path such as `~/.claude-private`.

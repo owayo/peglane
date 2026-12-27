@@ -1,4 +1,4 @@
-use crate::{model::*, tray};
+use crate::{language::Language, model::*, tray};
 use gpui::{
     App, Bounds, ClipboardItem, Context, Div, Entity, FontWeight, GraphicalEnvironment, KeyBinding,
     PathPromptOptions, QuitMode, SharedString, TitlebarOptions, Window, WindowBounds,
@@ -55,6 +55,8 @@ pub fn run(login: bool) {
     app.on_reopen(move |_| request.set(true));
     app.run(move |cx| {
         gpui_component::init(cx);
+        // Use the OS preference while waiting for the daemon's saved choice.
+        gpui_component::set_locale(Language::Auto.locale());
         Theme::change(ThemeMode::Light, None, cx);
         let theme = Theme::global_mut(cx);
         theme.colors.primary = rgb(BLUE).into();
@@ -162,7 +164,7 @@ pub fn run(login: bool) {
                         && let Err(e) = icon.refresh(
                             app.activity(),
                             app.data["paused"] == true,
-                            app.data["settings"]["language"] == "ja",
+                            &*rust_i18n::locale() == "ja",
                         )
                         && app.tray_error.is_none()
                     {
@@ -322,15 +324,12 @@ impl SetupReport {
         }
     }
 
-    fn summary(&self) -> String {
+    fn summary_key(&self) -> &'static str {
         if self.verify_claude_mcp.is_empty() {
-            return t!("success").into_owned();
+            "success"
+        } else {
+            "verify_claude_mcp"
         }
-        forms::tr(
-            "該当フォルダの既存 MCP サーバーを確認してください。",
-            "Check the existing MCP server in each marked folder.",
-        )
-        .to_owned()
     }
 
     fn notice(&self, provider: &str, folder: &str) -> Option<&'static str> {
@@ -362,7 +361,7 @@ struct Screen {
     error: Option<String>,
     tray_error: Option<String>,
     disconnected: Option<String>,
-    flash: Option<(String, Instant)>,
+    flash: Option<(&'static str, Instant)>,
     refreshed: Option<IssueRefresh>,
 }
 
@@ -517,8 +516,16 @@ impl Screen {
                 || !list(&self.data, "warnings").is_empty(),
         )
     }
-    fn inform(&mut self, message: String) {
-        self.flash = Some((message, Instant::now() + Duration::from_secs(4)));
+    fn inform(&mut self, key: &'static str) {
+        // The settings snapshot can change the language after a successful save.
+        self.flash = Some((key, Instant::now() + Duration::from_secs(4)));
+    }
+    fn apply_language(&mut self, language: Language) {
+        let locale = language.locale();
+        if &*rust_i18n::locale() != locale {
+            gpui_component::set_locale(locale);
+            self.search = None;
+        }
     }
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self
@@ -538,15 +545,8 @@ impl Screen {
                         else {
                             continue;
                         };
-                        let language = if snapshot["settings"]["language"] == "ja" {
-                            "ja"
-                        } else {
-                            "en"
-                        };
-                        rust_i18n::set_locale(language);
-                        gpui_component::set_locale(language);
                         if self.data["settings"]["language"] != snapshot["settings"]["language"] {
-                            self.search = None;
+                            self.apply_language(Language::read(&snapshot["settings"]));
                         }
                         if self.data["local_agents"] != snapshot["local_agents"] {
                             self.installed.clear();
@@ -585,7 +585,7 @@ impl Screen {
                 match reply {
                     Ok(reply) if method == "setup" => {
                         self.setup = SetupReport::from_reply(&reply);
-                        self.inform(self.setup.summary());
+                        self.inform(self.setup.summary_key());
                     }
                     Ok(reply) if method == "refresh" => {
                         if self.page == Page::Board {
@@ -600,14 +600,11 @@ impl Screen {
                     }
                     Ok(reply) if matches!(method, "github_connect" | "github_disconnect") => {
                         self.data["github"] = reply["github"].clone();
-                        self.inform(
-                            t!(if method == "github_connect" {
-                                "github_connected"
-                            } else {
-                                "github_disconnected"
-                            })
-                            .into_owned(),
-                        );
+                        self.inform(if method == "github_connect" {
+                            "github_connected"
+                        } else {
+                            "github_disconnected"
+                        });
                     }
                     Err(reason) if matches!(method, "github_connect" | "github_disconnect") => {
                         self.error = Some(t!("github_failed", reason = reason).into_owned());
@@ -630,7 +627,7 @@ impl Screen {
                             self.navigate(Page::Board);
                         }
                         if method != "task_get" {
-                            self.inform(t!("success").into_owned());
+                            self.inform("success");
                         }
                     }
                     Err(e) => self.error = Some(e),
@@ -727,12 +724,12 @@ mod tests {
     #[test]
     fn setup_notice_marks_only_the_claude_folders_that_need_verification() {
         let ordinary = SetupReport::from_reply(&json!({"ok":true,"claude":"Restart Claude Code"}));
-        assert_eq!(ordinary.summary(), t!("success"));
+        assert_eq!(ordinary.summary_key(), "success");
         assert!(ordinary.notice("claude-code", "work").is_none());
 
         for folders in [vec!["work"], vec!["work", "個人 用"]] {
             let report = SetupReport::from_reply(&json!({"ok":true,"verify_claude_mcp":folders}));
-            assert_ne!(report.summary(), t!("success"));
+            assert_eq!(report.summary_key(), "verify_claude_mcp");
             for folder in folders {
                 let notice = report.notice("claude-code", folder).unwrap();
                 assert!(notice.contains("claude mcp get peglane"));

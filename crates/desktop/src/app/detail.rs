@@ -36,7 +36,7 @@ impl Screen {
                     .child(
                         btn("copy-id", t!("copy_id").into_owned(), cx, |app, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(app.selected.clone()));
-                            app.inform(t!("copied_id").into_owned());
+                            app.inform("copied_id");
                         })
                         .ghost(),
                     )

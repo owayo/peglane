@@ -15,5 +15,6 @@
 | 0011 | [Wait for Windows pipe operations to complete](0011-wait-for-windows-pipe-io.md) | Accepted |
 | 0012 | [Package the desktop and CLI together for Microsoft Store](0012-microsoft-store.md) | Accepted |
 | 0013 | [Track changes to board data separately from replication](0013-board-revisions.md) | Accepted |
+| 0015 | [Resolve the display language on each desktop](0015-desktop-language.md) | Accepted |
 
 [Development guide](../development.md)

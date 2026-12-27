@@ -5,6 +5,8 @@ rust_i18n::i18n!("locales", fallback = "en");
 #[cfg(any(windows, target_os = "macos"))]
 mod app;
 #[cfg(any(windows, target_os = "macos"))]
+mod language;
+#[cfg(any(windows, target_os = "macos"))]
 mod model;
 #[cfg(any(windows, target_os = "macos"))]
 mod tray;
