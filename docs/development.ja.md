@@ -43,7 +43,7 @@ macOS ではリポジトリ直下で次を実行します。
 make install
 ```
 
-`sudo` を使わず、署名済みのリリースビルドを `/Applications` に直接配置します。書き込めない場合は `make install INSTALL_DIR="$HOME/Applications"` を使ってください。必要に応じて `~/.local/bin` を PATH に追加します。[PKG 版](../packaging/README.md)がある場合は先に削除してください。配置先を変更するときは元の `INSTALL_DIR` を指定して `make uninstall` を実行してから入れ直します。
+`sudo` を使わず、署名済みのリリースビルドを `/Applications` に直接配置します。書き込めない場合は `make install INSTALL_DIR="$HOME/Applications"` を使ってください。必要に応じて `~/.local/bin` を PATH に追加します。[Homebrew や PKG で導入した版](../packaging/README.md#homebrew)がある場合は先に削除してください。配置先を変更するときは元の `INSTALL_DIR` を指定して `make uninstall` を実行してから入れ直します。
 
 Windows では `mise exec -- make install` を実行します。インストーラーが現在のユーザーの PATH に `%LOCALAPPDATA%\Programs\Peglane` を追加します。
 
@@ -58,6 +58,12 @@ Windows では `mise exec -- make install` を実行します。インストー�
 既定ブランチから [Release](../.github/workflows/release.yml) を手動で実行します。**既定では公開します。** 試すときは `dry_run` を選択してください。コミットやタグを push せず、リリースも公開せずに配布物を検査できます。
 
 公開時は `prepare-release` が日本時間で `yy.m.counter` 形式の版を決め、ワークスペースの版とロックファイルを更新します。コミットと注釈付きタグをまとめて push し、そのコミットの SHA をビルド、インストーラーの検査、Store への提出に使います。公開後にインストーラー 2 点、アーカイブ 2 点、`SHA256SUMS-<バージョン>.txt` を確認してください。
+
+### Homebrew
+
+Release が公開した配布物を検証すると、[Update Homebrew](../.github/workflows/homebrew.yml) が Apple Silicon 用の PKG をダウンロードし、同じタグの `SHA256SUMS-<バージョン>.txt` と照合します。一致したら [Cask](https://github.com/owayo/homebrew-peglane/blob/main/Casks/peglane.rb) の版と SHA-256 を更新します。続いて [tap の CI](https://github.com/owayo/homebrew-peglane/actions/workflows/test.yml) がインストール、デーモンへの接続、削除を検証します。`dry_run` では公開しません。
+
+GitHub の環境 `homebrew` は `main` ブランチだけに許可し、tap に書き込める Deploy Key の秘密鍵を環境の Secret `HOMEBREW_TAP_KEY` に登録します。新しいタグを作らずに公開済みの最新版を反映するには、`main` で **Update Homebrew** を実行してください。版と SHA-256 が一致すれば変更しません。古い版への更新と、同じ版で SHA-256 が異なる場合はエラーになります。設計の経緯は [ADR 0022](adr/0022-homebrew-cask.md) にあります。
 
 ## Microsoft Store
 

@@ -23,5 +23,6 @@
 | 0019 | [Render board cards by visible row](0019-board-rows.md) | Accepted, shared rows superseded by [0021](0021-board-columns.md) |
 | 0020 | [Wait for network events and local updates](0020-wait-for-network-events.md) | Accepted |
 | 0021 | [Stack cards independently in each board column](0021-board-columns.md) | Accepted |
+| 0022 | [Install the Apple silicon PKG with Homebrew Cask](0022-homebrew-cask.md) | Accepted |
 
 [Development guide](../development.md)

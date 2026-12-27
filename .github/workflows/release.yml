@@ -289,6 +289,8 @@ jobs:
           body: |
             Run the Windows x64 setup EXE or the Apple Silicon PKG to install the desktop app and CLI and start the daemon at login.
 
+            On Apple silicon, you can also install the PKG with `brew install --cask owayo/peglane/peglane`. See the [Homebrew tap](https://github.com/owayo/homebrew-peglane) for updates and removal.
+
             Save edits before upgrading. Setup and `make install` automatically close your running copy at the destination, including the tray, daemon, CLI and MCP servers. Reconnect MCP after the update.
 
             The installers are unsigned. The macOS app is ad-hoc signed and has not been notarized.
@@ -310,6 +312,13 @@ jobs:
           else
             echo "::warning::No published digests to compare"
           fi
+
+  update-homebrew:
+    needs: [prepare-release, release]
+    if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' && github.repository == 'owayo/peglane' }}
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      tag: ${{ needs.prepare-release.outputs.tag }}
 
   store:
     name: Submit to Microsoft Store
@@ -347,7 +356,7 @@ jobs:
 
   release-summary:
     if: ${{ !cancelled() }}
-    needs: [prepare-release, build, installers, release, store]
+    needs: [prepare-release, build, installers, release, update-homebrew, store]
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.prepare-release.outputs.tag }}
@@ -356,6 +365,7 @@ jobs:
       BUILD: ${{ needs.build.result }}
       INSTALLERS: ${{ needs.installers.result }}
       RELEASE: ${{ needs.release.result }}
+      HOMEBREW: ${{ needs.update-homebrew.result }}
       STORE: ${{ needs.store.result }}
       ASSETS: ${{ needs.release.outputs.assets }}
     steps:
@@ -365,6 +375,7 @@ jobs:
             echo "## Peglane $TAG"
             echo "Dry run — $DRY_RUN"
             echo "Prepare — $PREPARE / Build — $BUILD / Installers — $INSTALLERS / Release — $RELEASE"
+            echo "[Homebrew Cask](https://github.com/owayo/homebrew-peglane) — $HOMEBREW"
             echo "Microsoft Store submission — $STORE"
             if [ "$RELEASE" = success ]; then
               echo "[Release]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)"
