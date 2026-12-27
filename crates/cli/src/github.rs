@@ -39,6 +39,7 @@ query Open($owner: String!, $name: String!, $endCursor: String) {
   viewer { login }
   repository(owner: $owner, name: $name) {
     issues(states: OPEN, first: 50, after: $endCursor) {
+      totalCount
       nodes { ...IssueFields }
       pageInfo { hasNextPage endCursor }
     }
@@ -377,40 +378,49 @@ impl Client {
             .map_err(|_| anyhow::anyhow!("Invalid GitHub API response"))
     }
 
-    fn query(&self, repo: Option<&str>, document: &str, paginate: bool) -> Result<Value> {
-        query_pages(repo, paginate, |variables| {
-            let page = self.post(document, variables)?;
-            ensure!(
-                viewer(&page)?.eq_ignore_ascii_case(&self.login),
-                "GitHub account changed. Reconnect in Settings."
-            );
-            Ok(page)
-        })
+    fn query(&self, document: &str, variables: &Value) -> Result<Value> {
+        let page = self.post(document, variables)?;
+        ensure!(
+            viewer(&page)?.eq_ignore_ascii_case(&self.login),
+            "GitHub account changed. Reconnect in Settings."
+        );
+        Ok(page)
     }
 }
 
+fn repo_variables(repo: &str) -> Result<Value> {
+    peglane_core::validate_repo(repo)?;
+    let (owner, name) = repo.split_once('/').context("expected owner/repo")?;
+    Ok(json!({"owner":owner,"name":name}))
+}
+
+// Project each node before requesting the next page. The caller keeps its
+// rows private until the unique issue count matches the entire connection.
 fn query_pages(
     repo: Option<&str>,
-    paginate: bool,
     mut post: impl FnMut(&Value) -> Result<Value>,
-) -> Result<Value> {
-    let mut variables = json!({});
-    let root = if let Some(repo) = repo {
-        peglane_core::validate_repo(repo)?;
-        let (owner, name) = repo.split_once('/').context("expected owner/repo")?;
-        variables = json!({"owner":owner,"name":name});
-        "repository"
-    } else {
-        "viewer"
+    mut visit: impl FnMut(&str, Value) -> Result<()>,
+) -> Result<(String, u64)> {
+    let (root, mut variables) = match repo {
+        Some(repo) => ("repository", repo_variables(repo)?),
+        None => ("viewer", json!({})),
     };
-    let mut pages = Vec::new();
+    let mut first = None;
     let mut cursors = HashSet::new();
     loop {
-        let page = post(&variables)?;
-        if !paginate {
-            return Ok(page);
-        }
-        let info = &page["data"][root]["issues"]["pageInfo"];
+        let mut page = post(&variables)?;
+        let user = viewer(&page)?;
+        let issues = &page["data"][root]["issues"];
+        let count = issues["totalCount"]
+            .as_u64()
+            .context("missing GitHub issue count")?;
+        let (login, total) = first.get_or_insert_with(|| (user.to_owned(), count));
+        ensure!(
+            user.eq_ignore_ascii_case(login),
+            "GitHub account changed during refresh"
+        );
+        ensure!(*total == count, "GitHub issue count changed during refresh");
+        let info = &issues["pageInfo"];
         let more = info["hasNextPage"]
             .as_bool()
             .context("missing GitHub pagination")?;
@@ -422,9 +432,14 @@ fn query_pages(
             ensure!(cursors.insert(cursor.to_owned()), "repeated GitHub cursor");
             variables["endCursor"] = json!(cursor);
         }
-        pages.push(page);
+        let Value::Array(nodes) = page["data"][root]["issues"]["nodes"].take() else {
+            anyhow::bail!("missing GitHub issues");
+        };
+        for node in nodes {
+            visit(login, node)?;
+        }
         if !more {
-            return Ok(Value::Array(pages));
+            return Ok((login.clone(), count));
         }
     }
 }
@@ -464,7 +479,7 @@ impl Client {
         doc.push_str(" } }");
         doc.push_str(ISSUE);
         doc.push_str(PULL_REQUEST);
-        let (viewer, mut result) = read_page(self.query(Some(repo), &doc, false)?)?;
+        let (viewer, mut result) = read_page(self.query(&doc, &repo_variables(repo)?)?)?;
         let mut rows = Vec::new();
         for n in numbers {
             let item = result[format!("n{n}")].take();
@@ -496,21 +511,25 @@ impl Client {
             }}
         }}"
         );
-        let (_, data) = read_page(self.query(Some(repo), &doc, false)?)?;
+        let (_, data) = read_page(self.query(&doc, &repo_variables(repo)?)?)?;
         coordination_target(repo, number, &data)
     }
 
     pub fn refresh(&self, repo: &str, tracked: &[u64]) -> Result<Vec<Value>> {
-        let pages = self.query(Some(repo), &format!("{OPEN}{ISSUE}"), true)?;
-        collect(repo, tracked, pages, |repo, numbers| {
-            self.by_number(repo, numbers)
-        })
+        let document = format!("{OPEN}{ISSUE}");
+        collect_repo(
+            repo,
+            tracked,
+            |vars| self.query(&document, vars),
+            |repo, numbers| self.by_number(repo, numbers),
+        )
     }
 
     /// Return the active github.com account and its open issues across repositories.
     /// The daemon also checks local claims before showing an issue as unstarted.
     pub fn created(&self) -> Result<(String, Vec<Value>)> {
-        collect_created(self.query(None, &format!("{CREATED}{ISSUE}"), true)?)
+        let document = format!("{CREATED}{ISSUE}");
+        collect_created(|vars| self.query(&document, vars))
     }
 }
 
@@ -577,79 +596,49 @@ pub fn unstarted(row: &Value) -> bool {
         && row.get("pr").is_some_and(Value::is_null)
 }
 
-fn collect_created(pages: Value) -> Result<(String, Vec<Value>)> {
-    let pages: Vec<Value> = serde_json::from_value(pages)?;
-    let first = pages.first().context("empty GitHub response")?;
-    let login = viewer(first)?.to_owned();
-    let count = first["data"]["viewer"]["issues"]["totalCount"]
-        .as_u64()
-        .context("missing GitHub issue count")?;
-    let page_count = pages.len();
+fn collect_created(post: impl FnMut(&Value) -> Result<Value>) -> Result<(String, Vec<Value>)> {
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
-    // A truncated list must never be used to retire previously imported cards.
-    for (index, mut page) in pages.into_iter().enumerate() {
-        ensure!(
-            viewer(&page)?.eq_ignore_ascii_case(&login),
-            "GitHub account changed during refresh"
-        );
-        let issues = &mut page["data"]["viewer"]["issues"];
-        ensure!(
-            issues["totalCount"] == count,
-            "GitHub issue count changed during refresh"
-        );
-        let more = index + 1 < page_count;
-        let info = &issues["pageInfo"];
-        ensure!(
-            info["hasNextPage"] == more
-                && (!more || info["endCursor"].as_str().is_some_and(|s| !s.is_empty())),
-            "incomplete GitHub issue pagination"
-        );
-        let nodes: Vec<Value> = serde_json::from_value(issues["nodes"].take())?;
-        for node in nodes {
-            let repo = node["repository"]["nameWithOwner"]
-                .as_str()
-                .context("missing GitHub repository")?
-                .to_ascii_lowercase();
-            peglane_core::validate_repo(&repo)?;
-            let author = node["author"]["login"]
-                .as_str()
-                .context("missing GitHub issue author")?;
-            let number = node["number"]
-                .as_u64()
-                .context("missing GitHub issue number")?;
-            if seen.insert((repo.clone(), number)) && author.eq_ignore_ascii_case(&login) {
-                let row = project(&repo, &login, node)?;
-                if row["kind"] == "issue" && row["state"] == "open" {
-                    rows.push(row);
-                }
+    let (login, count) = query_pages(None, post, |login, node| {
+        let repo = node["repository"]["nameWithOwner"]
+            .as_str()
+            .context("missing GitHub repository")?
+            .to_ascii_lowercase();
+        peglane_core::validate_repo(&repo)?;
+        let author = node["author"]["login"]
+            .as_str()
+            .context("missing GitHub issue author")?;
+        let number = node["number"]
+            .as_u64()
+            .context("missing GitHub issue number")?;
+        if seen.insert((repo.clone(), number)) && author.eq_ignore_ascii_case(login) {
+            let row = project(&repo, login, node)?;
+            if row["kind"] == "issue" && row["state"] == "open" {
+                rows.push(row);
             }
         }
-    }
+        Ok(())
+    })?;
     ensure!(seen.len() as u64 == count, "incomplete GitHub issue list");
     Ok((login, rows))
 }
 
-fn collect(
+fn collect_repo(
     repo: &str,
     tracked: &[u64],
-    pages: Value,
+    post: impl FnMut(&Value) -> Result<Value>,
     lookup: impl Fn(&str, &[u64]) -> Result<Vec<Value>>,
 ) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
-    let pages: Vec<Value> = serde_json::from_value(pages)?;
-    ensure!(!pages.is_empty(), "empty GitHub response");
-    for page in pages {
-        let (viewer, mut result) = read_page(page)?;
-        let items: Vec<Value> = serde_json::from_value(result["issues"]["nodes"].take())?;
-        for item in items {
-            let row = project(repo, &viewer, item)?;
-            if seen.insert(row["number"].as_u64().context("missing number")?) {
-                rows.push(row);
-            }
+    let (_, count) = query_pages(Some(repo), post, |viewer, item| {
+        let row = project(repo, viewer, item)?;
+        if seen.insert(row["number"].as_u64().context("missing number")?) {
+            rows.push(row);
         }
-    }
+        Ok(())
+    })?;
+    ensure!(seen.len() as u64 == count, "incomplete GitHub issue list");
     let missing: Vec<_> = tracked
         .iter()
         .copied()
@@ -724,23 +713,36 @@ mod tests {
             } else {
                 "viewer"
             };
-            let pages = query_pages(repo, true, |vars| {
-                let first = vars["endCursor"].is_null();
-                if repo.is_some() {
-                    assert_eq!(vars["owner"], "org");
-                    assert_eq!(vars["name"], "project");
-                }
-                if !first {
-                    assert_eq!(vars["endCursor"], "a/+==");
-                }
-                Ok(
-                    json!({"data":{(key):{"issues":{"pageInfo":{"hasNextPage":first,"endCursor":"a/+=="}}}}}),
-                )
-            })?;
-            assert_eq!(pages.as_array().unwrap().len(), 2);
-            assert!(query_pages(repo, true, |_| Ok(pages[0].clone())).is_err());
+            let page = |more| {
+                let mut page = json!({"data":{"viewer":{"login":"Me"}}});
+                page["data"][key]["issues"] = json!({"totalCount":2, "nodes":[issue(1)],
+                    "pageInfo":{"hasNextPage":more, "endCursor":"a/+=="}});
+                page
+            };
+            let projected = std::cell::Cell::new(0);
+            query_pages(
+                repo,
+                |vars| {
+                    let first = vars["endCursor"].is_null();
+                    if repo.is_some() {
+                        assert_eq!(vars["owner"], "org");
+                        assert_eq!(vars["name"], "project");
+                    }
+                    if !first {
+                        assert_eq!(vars["endCursor"], "a/+==");
+                        assert_eq!(projected.get(), 1);
+                    }
+                    Ok(page(first))
+                },
+                |_, _| {
+                    projected.set(projected.get() + 1);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(projected.get(), 2);
+            assert!(query_pages(repo, |_| Ok(page(true)), |_, _| Ok(())).is_err());
         }
-        assert!(query_pages(None, true, |_| Ok(json!({}))).is_err());
+        assert!(query_pages(None, |_| Ok(json!({})), |_, _| Ok(())).is_err());
         Ok(())
     }
 
@@ -776,14 +778,19 @@ mod tests {
         }}}})
     }
 
+    fn replies(pages: impl IntoIterator<Item = Value>) -> impl FnMut(&Value) -> Result<Value> {
+        let mut pages = pages.into_iter();
+        move |_| pages.next().context("unexpected page request")
+    }
+
     #[test]
     fn created_uses_author_and_repository_across_pages() {
         let mine = authored("Org/Repo", 7, "me");
         let other = authored("Org/Repo", 8, "someone-else");
         let external = authored("Another/Project", 7, "ME");
-        let (login, rows) = collect_created(json!([
+        let (login, rows) = collect_created(replies([
             created_page(3, true, vec![mine, other]),
-            created_page(3, false, vec![external])
+            created_page(3, false, vec![external]),
         ]))
         .unwrap();
         assert_eq!(login, "Me");
@@ -796,7 +803,7 @@ mod tests {
                 .all(|r| r.get("body").is_none() && r.get("comments").is_none())
         );
         assert_eq!(
-            collect_created(json!([created_page(0, false, vec![])]))
+            collect_created(replies([created_page(0, false, vec![])]))
                 .unwrap()
                 .1,
             Vec::<Value>::new()
@@ -814,7 +821,7 @@ mod tests {
         nodes[3]["closedByPullRequestsReferences"]["nodes"] = json!([link]);
         link["state"] = json!("MERGED");
         nodes[4]["closedByPullRequestsReferences"]["nodes"] = json!([link]);
-        let (_, rows) = collect_created(json!([created_page(5, false, nodes)])).unwrap();
+        let (_, rows) = collect_created(replies([created_page(5, false, nodes)])).unwrap();
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[3]["pr_repo"], "org/fork");
         assert_eq!(
@@ -830,15 +837,18 @@ mod tests {
     fn created_rejects_truncation_errors_and_account_changes() {
         let first = created_page(2, true, vec![authored("Org/Repo", 1, "Me")]);
         let mut last = created_page(2, false, vec![authored("Org/Repo", 2, "Me")]);
-        assert!(collect_created(json!([])).is_err());
-        assert!(collect_created(json!([first])).is_err());
-        assert!(collect_created(json!([last])).is_err());
-        assert!(collect_created(json!([first, {"errors":[{}]}])).is_err());
+        assert!(collect_created(replies([])).is_err());
+        assert!(collect_created(replies([first.clone()])).is_err());
+        assert!(collect_created(replies([last.clone()])).is_err());
+        assert!(collect_created(replies([first.clone(), json!({"errors":[{}]})])).is_err());
         last["data"]["viewer"]["login"] = json!("another");
-        assert!(collect_created(json!([first, last])).is_err());
+        assert!(collect_created(replies([first.clone(), last.clone()])).is_err());
         last["data"]["viewer"]["login"] = json!("Me");
+        let mut changed = first.clone();
+        changed["data"]["viewer"]["issues"]["totalCount"] = json!(3);
+        assert!(collect_created(replies([changed, last.clone()])).is_err());
         last["data"]["viewer"]["issues"]["nodes"][0]["assignees"] = Value::Null;
-        assert!(collect_created(json!([first, last])).is_err());
+        assert!(collect_created(replies([first, last])).is_err());
     }
 
     #[test]
@@ -884,13 +894,22 @@ mod tests {
         assert_eq!(row["kind"], "pr");
     }
 
+    fn repo_page(count: u64, more: bool, nodes: Vec<Value>) -> Value {
+        json!({"data":{"viewer":{"login":"me"},"repository":{"issues":{
+            "totalCount":count,"nodes":nodes,
+            "pageInfo":{"hasNextPage":more,"endCursor":"next"}
+        }}}})
+    }
+
     #[test]
     fn checks_disappeared_issues_after_all_pages_and_never_assumes_closure() {
-        let page = |n| json!({"data":{"viewer":{"login":"me"},"repository":{"issues":{"nodes":[issue(n)]}}}});
-        let rows = collect(
+        let rows = collect_repo(
             "org/repo",
-            &[8, 9, 10, 11],
-            json!([page(8), page(9)]),
+            &[8, 9, 10, 11, 10],
+            replies([
+                repo_page(2, true, vec![issue(8)]),
+                repo_page(2, false, vec![issue(8), issue(9)]),
+            ]),
             |_, missing| {
                 assert_eq!(missing, &[10, 11]);
                 Ok(vec![json!({"number":10,"state":"closed"})])
@@ -900,5 +919,33 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2]["number"], 10);
         assert!(read_page(json!({"errors":[{}]})).is_err());
+    }
+
+    #[test]
+    fn invalid_or_incomplete_pages_never_trigger_missing_issue_lookups() {
+        let first = repo_page(2, true, vec![issue(1)]);
+        for pages in [
+            vec![first.clone()],
+            vec![first.clone(), repo_page(2, false, vec![issue(1)])],
+            vec![first.clone(), repo_page(3, false, vec![issue(2), issue(3)])],
+            vec![first, json!({"errors":[{}]})],
+        ] {
+            assert!(collect_repo("org/repo", &[3], replies(pages), |_, _| unreachable!()).is_err());
+        }
+        let mut calls = 0;
+        let result = collect_repo(
+            "org/repo",
+            &[3],
+            |_| {
+                calls += 1;
+                Ok(repo_page(2, true, vec![Value::Null]))
+            },
+            |_, _| unreachable!(),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            calls, 1,
+            "reject invalid items before fetching another page"
+        );
     }
 }

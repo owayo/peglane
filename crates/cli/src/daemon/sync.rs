@@ -585,7 +585,7 @@ impl App {
             .map_err(|_| anyhow::anyhow!("An issue refresh is already running"))?;
         // A search started before a claim was completed cannot prove that
         // the issue reopened. Release the lock before fetching any pages.
-        let before = self.shared.lock().store.cards()?;
+        let before = self.shared.lock().store.issue_refresh_candidates()?;
         let known: HashMap<_, _> = before
             .iter()
             .filter_map(|c| Some((c["id"].as_str()?, c)))

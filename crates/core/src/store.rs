@@ -26,6 +26,15 @@ const REPO_CARDS: &str = "
             AND json_extract(value, '$.created_feed') IS NOT NULL
     ) ORDER BY id";
 
+// Manual refresh can close outstanding issues and reopen completed issues
+// from a Created feed. Keep the predicate in sync with refresh_issue_ids.
+const REFRESH_ISSUES: &str = "
+    SELECT value FROM current_cards WHERE id IN (
+        SELECT id FROM cards WHERE json_extract(value, '$.kind') = 'issue'
+          AND (json_extract(value, '$.status') IS NOT 'done'
+               OR json_extract(value, '$.created_feed') IS NOT NULL)
+    ) ORDER BY id";
+
 // Include unclaimed aliases, unlike the links used to derive conflicts.
 // Use the original JSON digits so a u64 need not fit in a SQLite integer.
 const PR_CARDS: &str = "
@@ -191,6 +200,10 @@ impl Store {
              CREATE INDEX IF NOT EXISTS rebind_conflict ON cards (
                 json_extract(value, '$.conflict'), id
              ) WHERE json_extract(value, '$.conflict') = 1;
+             CREATE INDEX IF NOT EXISTS refresh_issue_ids ON cards(id)
+             WHERE json_extract(value, '$.kind') = 'issue'
+               AND (json_extract(value, '$.status') IS NOT 'done'
+                    OR json_extract(value, '$.created_feed') IS NOT NULL);
              CREATE INDEX IF NOT EXISTS card_repo ON cards (
                 json_extract(value, '$.repo') COLLATE NOCASE, id
              ) WHERE json_extract(value, '$.repo') IS NOT NULL;
@@ -409,6 +422,10 @@ impl Store {
 
     pub fn repo_cards(&self, repo: &str, include_feeds: bool) -> Result<Vec<Value>> {
         self.query_cards(REPO_CARDS, params![repo, include_feeds])
+    }
+
+    pub fn issue_refresh_candidates(&self) -> Result<Vec<Value>> {
+        self.query_cards(REFRESH_ISSUES, [])
     }
 
     fn cursors(&self) -> Result<BTreeMap<String, i64>> {
@@ -978,6 +995,40 @@ mod tests {
         assert_eq!(cards[0]["pr_conflict"], true);
         assert_eq!(store.repo_cards("org/repo", true)?.len(), 2);
         assert!(store.repo_cards("org/empty", false)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn manual_refresh_keeps_open_and_reopenable_issues_only() -> Result<()> {
+        let store = memory("one")?;
+        for (id, kind, status, feed) in [
+            ("a", "issue", "todo", None),
+            ("b", "issue", "doing", Some("other")),
+            ("c", "issue", "review", None),
+            ("d", "issue", "done", Some("viewer")),
+            ("e", "issue", "done", None),
+            ("f", "request", "todo", None),
+            ("g", "sync", "todo", Some("viewer")),
+            ("h", "pr", "review", None),
+        ] {
+            let card = json!({"id":id, "kind":kind, "status":status, "created_feed":feed});
+            store.db.execute(
+                "INSERT INTO cards(id,value) VALUES (?,?)",
+                params![id, card.to_string()],
+            )?;
+        }
+        let cards = store.issue_refresh_candidates()?;
+        let ids: Vec<_> = cards.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["a", "b", "c", "d"]);
+        let plan = store
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {REFRESH_ISSUES}"))?
+            .query_map([], |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            plan.iter().any(|step| step.contains("refresh_issue_ids")),
+            "{plan:?}"
+        );
         Ok(())
     }
 
