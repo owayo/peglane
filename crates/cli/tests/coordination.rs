@@ -249,6 +249,47 @@ impl Drop for Mcp {
 }
 
 #[test]
+fn concurrent_mcp_bridges_keep_pending_requests_in_their_own_conversations() {
+    let mut node = Node::new("Desk", &peglane_net::new_key().unwrap(), 0, None);
+    node.start();
+    node.until(&["status"], |s| s["ok"] == true);
+    let mut clients = ["chat-a", "chat-b"].map(|id| {
+        let mut mcp = Mcp::start(&node, Some(id));
+        mcp.rpc(
+            "initialize",
+            json!({"clientInfo":{"name":"codex","version":"1"},
+                "capabilities":{},"protocolVersion":"2025-06-18"}),
+        );
+        mcp.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        let session = mcp.call("whoami", json!({}))["session"].clone();
+        assert_eq!(session["session"], id);
+        (mcp, session)
+    });
+    let start = Barrier::new(clients.len());
+    thread::scope(|scope| {
+        for (mcp, session) in &mut clients {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                mcp.call(
+                    "request_create",
+                    json!({"title":session["session"],"to":{}}),
+                );
+            });
+        }
+    });
+    for (mcp, session) in &mut clients {
+        let board = mcp.call("board_list", json!({}));
+        assert_eq!(board["cards"].as_array().unwrap().len(), 1);
+        assert_eq!(board["cards"][0]["title"], session["session"]);
+        assert_eq!(
+            mcp.call("whoami", json!({}))["session"]["run_id"],
+            session["run_id"]
+        );
+    }
+}
+
+#[test]
 fn mcp_tools_control_the_same_board_as_the_cli_and_require_human_approval() {
     let mut node = Node::new("Desk", &peglane_net::new_key().unwrap(), 0, None);
     node.start();

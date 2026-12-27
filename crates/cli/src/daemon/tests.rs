@@ -32,6 +32,7 @@ fn sandbox_node(node: &str) -> Result<(App, TempDir)> {
     let network = RwLock::new(Arc::new(Network::start(net, shared.clone())?));
     Ok((
         App {
+            ancestry: sessions::McpAncestry::default(),
             github: github::Account::open(home.path()),
             home: home.path().to_owned(),
             shared,
@@ -222,6 +223,36 @@ fn github_credentials_are_desktop_only_and_optional() -> Result<()> {
             .is_none()
     );
     assert!(app.github.with_client(|_| Ok(())).is_err());
+    Ok(())
+}
+
+#[test]
+fn repeated_mcp_calls_refresh_the_caller_and_parents_in_one_probe() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let pid = std::process::id();
+    let request = |thread: &str, probe: &mut sessions::ProcessProbe<'_>| {
+        app.dispatch_with_probes(
+            pid,
+            "whoami",
+            json!({"clientInfo":{"name":"codex"}, "thread_id":thread}),
+            &StatusTrace::default(),
+            probe,
+            |_| sessions::Worktree::default(),
+        )
+    };
+    let first = request("first", &mut sessions::inspect)?;
+    let mut batches = Vec::new();
+    let second = request("second", &mut |pids, kind| {
+        assert!(app.shared.0.try_lock().is_ok());
+        batches.push(pids.to_vec());
+        sessions::inspect(pids, kind)
+    })?;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0][0].as_u32(), pid);
+    assert!(batches[0].len() >= 2);
+    assert_eq!(first["session"]["session"], "first");
+    assert_eq!(second["session"]["session"], "second");
+    assert_ne!(first["session"]["run_id"], second["session"]["run_id"]);
     Ok(())
 }
 

@@ -91,6 +91,7 @@ impl Shared {
 }
 
 struct App {
+    ancestry: sessions::McpAncestry,
     home: PathBuf,
     github: github::Account,
     shared: Arc<Shared>,
@@ -647,7 +648,8 @@ impl App {
     ) -> Result<Value> {
         ensure!(p.is_object(), "Expected named parameters");
         trace.mark(StatusStage::CheckingCaller);
-        let gui = sessions::is_desktop(pid);
+        let peer = self.ancestry.check_peer(pid, method, &p, probe);
+        let gui = peer.desktop;
         trace.mark(StatusStage::CallerChecked);
         if !gui
             && !matches!(
@@ -727,7 +729,7 @@ impl App {
                 .then(|| self.shared.lock().sessions.end_targets(&p));
             let caller = (!gui).then(|| {
                 trace.mark(StatusStage::ResolvingSession);
-                sessions::Caller::identify(pid, &p, hook, probe)
+                peer.identify(&p, hook, probe)
             });
             trace.mark(StatusStage::WaitingForState);
             let mut s = self.shared.request_lock(method)?;
@@ -859,6 +861,7 @@ pub fn run() -> Result<()> {
     })));
     let network = Arc::new(Network::start(cfg, shared.clone())?);
     let app = Arc::new(App {
+        ancestry: sessions::McpAncestry::default(),
         github: github::Account::open(&dir),
         home: dir.clone(),
         shared,
