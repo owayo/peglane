@@ -117,10 +117,16 @@ struct Event {
     action: Value,
 }
 
+#[derive(Default)]
+struct Revisions {
+    cards: u64,
+    attachments: u64,
+}
+
 pub struct Store {
     db: Connection,
     clock: Stamp,
-    card_revision: u64,
+    revisions: Revisions,
 }
 
 impl Store {
@@ -162,6 +168,8 @@ impl Store {
                 WHERE json_extract(value, '$.kind') = 'request'
                   AND json_extract(value, '$.status') = 'todo'
                   AND json_extract(value, '$.approved') = 1;
+             CREATE INDEX IF NOT EXISTS cards_with_attachments ON cards (id)
+                WHERE json_array_length(value, '$.attachments') > 0;
              CREATE INDEX IF NOT EXISTS feed_selectors ON cards (id)
                 WHERE json_extract(value, '$.kind') = 'sync'
                   AND json_extract(value, '$.created_feed') IS NOT NULL;
@@ -209,7 +217,7 @@ impl Store {
             .unwrap_or_default();
         Ok(Self {
             db,
-            card_revision: 0,
+            revisions: Revisions::default(),
             clock: Stamp {
                 millis,
                 counter,
@@ -278,13 +286,28 @@ impl Store {
             };
             insert(&tx, &event, false)?;
         }
-        materialize(tx, [self.clock.node.as_str()], &mut self.card_revision)
+        materialize(tx, [self.clock.node.as_str()], &mut self.revisions)
     }
 
     /// Local invalidation token for the lifetime of this store. Replication
     /// still uses the complete per-node cursors, including sync timestamps.
     pub fn card_revision(&self) -> u64 {
-        self.card_revision
+        self.revisions.cards
+    }
+
+    /// Changes when a card with attachments is inserted, updated or removed.
+    pub fn attachment_revision(&self) -> u64 {
+        self.revisions.attachments
+    }
+
+    /// Prefetch only uses stored routing and approval fields. Derived PR
+    /// conflicts in current_cards do not affect file eligibility.
+    pub fn attachment_candidates(&self) -> Result<Vec<Value>> {
+        self.query_cards(
+            "SELECT value FROM cards INDEXED BY cards_with_attachments
+             WHERE json_array_length(value, '$.attachments') > 0 ORDER BY id",
+            [],
+        )
     }
 
     pub fn get(&self, card: &str) -> Result<Option<Value>> {
@@ -409,11 +432,7 @@ impl Store {
             next.observe(&event.stamp);
             nodes.insert(event.stamp.node);
         }
-        materialize(
-            tx,
-            nodes.iter().map(String::as_str),
-            &mut self.card_revision,
-        )?;
+        materialize(tx, nodes.iter().map(String::as_str), &mut self.revisions)?;
         self.clock = next;
         Ok(())
     }
@@ -564,7 +583,7 @@ fn plain_sync_update(db: &Connection, card: &str, current: Option<&Value>) -> Re
 fn materialize<'a>(
     tx: Transaction<'_>,
     nodes: impl IntoIterator<Item = &'a str>,
-    card_revision: &mut u64,
+    revisions: &mut Revisions,
 ) -> Result<()> {
     let mut dirty = BTreeMap::new();
     for node in nodes {
@@ -594,6 +613,7 @@ fn materialize<'a>(
         }
     }
     let mut only_sync = true;
+    let mut attachments_changed = false;
     for (card, single) in dirty {
         let repository_sync = card
             .strip_prefix("sync:")
@@ -608,6 +628,20 @@ fn materialize<'a>(
         };
         only_sync =
             only_sync && repository_sync && plain_sync_update(&tx, &card, current.as_ref())?;
+        // The previous row may have lost its last attachment. Probe the
+        // partial index before replacing it, without decoding its body.
+        if !attachments_changed {
+            attachments_changed = current.as_ref().is_some_and(|row| {
+                row["attachments"]
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty())
+            }) || tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM cards INDEXED BY cards_with_attachments
+                 WHERE id = ?1 AND json_array_length(value, '$.attachments') > 0)",
+                )?
+                .query_row([&card], |row| row.get::<_, bool>(0))?;
+        }
         if let Some(value) = current {
             tx.execute(
                 "INSERT INTO cards (id, value) VALUES (?1, ?2)
@@ -620,7 +654,10 @@ fn materialize<'a>(
     }
     tx.commit()?;
     if !only_sync {
-        *card_revision = card_revision.wrapping_add(1);
+        revisions.cards = revisions.cards.wrapping_add(1);
+    }
+    if attachments_changed {
+        revisions.attachments = revisions.attachments.wrapping_add(1);
     }
     Ok(())
 }
