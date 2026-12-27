@@ -346,6 +346,7 @@ impl SetupReport {
 struct Screen {
     worker: Worker,
     data: Value,
+    board_state: board::BoardState,
     installed: Vec<String>,
     setup: SetupReport,
     alerts: Notices,
@@ -438,6 +439,7 @@ impl Screen {
         Self {
             worker: Worker::start(),
             data: Value::Null,
+            board_state: Default::default(),
             alerts: Notices::new(),
             installed: Vec::new(),
             setup: SetupReport::default(),
@@ -577,6 +579,7 @@ impl Screen {
                         }
                         self.alerts = alerts;
                         self.data = snapshot;
+                        self.board_state.invalidate();
                         cards_changed |= full;
                         self.close_hidden_card();
                     }

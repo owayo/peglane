@@ -1,4 +1,5 @@
 use super::*;
+use std::{cell::RefCell, ops::Range};
 
 const COLUMNS: [(&str, IconName, u32); 4] = [
     ("todo", IconName::CircleDashed, SUB),
@@ -6,6 +7,217 @@ const COLUMNS: [(&str, IconName, u32); 4] = [
     ("review", IconName::Hourglass, AMBER),
     ("done", IconName::CircleCheck, TEAL),
 ];
+
+pub(super) struct BoardState {
+    list: gpui::ListState,
+    rows: RefCell<Option<Rc<BoardRows>>>,
+}
+
+impl Default for BoardState {
+    fn default() -> Self {
+        Self {
+            list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(160.)),
+            rows: RefCell::default(),
+        }
+    }
+}
+
+struct BoardRows {
+    group: Group,
+    inbox: bool,
+    show_done: bool,
+    collapsed: BTreeSet<String>,
+    indices: Vec<usize>,
+    lanes: Vec<Lane>,
+}
+
+struct Lane {
+    key: String,
+    caption: String,
+    count: usize,
+    collapsed: bool,
+    has_issues: bool,
+    columns: [Vec<usize>; COLUMNS.len()],
+    range: Range<usize>,
+}
+
+impl Lane {
+    fn render_tiles<T>(
+        &self,
+        offset: usize,
+        mut render: impl FnMut(usize) -> T,
+    ) -> [Option<T>; COLUMNS.len()] {
+        self.columns
+            .each_ref()
+            .map(|items| items.get(offset).copied().map(&mut render))
+    }
+}
+
+impl BoardState {
+    pub(super) fn invalidate(&mut self) {
+        *self.rows.get_mut() = None;
+    }
+
+    fn rows(
+        &self,
+        data: &Value,
+        cards: Vec<&Value>,
+        group: Group,
+        inbox: bool,
+        show_done: bool,
+        collapsed: &BTreeSet<String>,
+    ) -> Rc<BoardRows> {
+        let all = list(data, "cards");
+        if let Some(rows) = self.rows.borrow().as_ref()
+            && rows.group == group
+            && rows.inbox == inbox
+            && rows.show_done == show_done
+            && rows.collapsed == *collapsed
+            && rows.indices.len() == cards.len()
+            && rows
+                .indices
+                .iter()
+                .zip(&cards)
+                .all(|(&i, &card)| std::ptr::eq(&all[i], card))
+        {
+            return rows.clone();
+        }
+
+        // Filters preserve snapshot order. Walk the snapshot once to turn its
+        // borrowed cards into indices for the deferred GPUI row callback.
+        let mut source = all.iter().enumerate();
+        let indices = cards
+            .into_iter()
+            .map(|card| {
+                source
+                    .find(|(_, candidate)| std::ptr::eq(*candidate, card))
+                    .expect("filtered cards are a subsequence of the snapshot")
+                    .0
+            })
+            .collect();
+        let mut rows = BoardRows {
+            group,
+            inbox,
+            show_done,
+            collapsed: collapsed.clone(),
+            indices,
+            lanes: Vec::new(),
+        };
+        let count = rows.group_cards(data);
+        let top = self.list.logical_scroll_top();
+        self.list.reset(count);
+        self.list.scroll_to(top);
+        let rows = Rc::new(rows);
+        self.rows.replace(Some(rows.clone()));
+        rows
+    }
+}
+
+impl BoardRows {
+    fn group_cards(&mut self, data: &Value) -> usize {
+        let all = list(data, "cards");
+        let mut groups = BTreeMap::<String, Vec<usize>>::new();
+        let mut names = BTreeMap::<String, String>::new();
+        let settings = &data["settings"];
+        if self.group == Group::Pc {
+            for node in std::iter::once(settings).chain(list(data, "peers")) {
+                let id = s(node, "node_id").to_owned();
+                if id.is_empty() {
+                    continue;
+                }
+                names.insert(id.clone(), device_label(node));
+                groups.entry(id).or_default();
+            }
+        }
+        for &index in &self.indices {
+            let card = &all[index];
+            let key = match self.group {
+                Group::Flat => "",
+                Group::Pc => {
+                    let holder = &card["holder"];
+                    if let Some(id) = holder["node_id"].as_str() {
+                        names
+                            .entry(id.to_owned())
+                            .or_insert_with(|| s(holder, "node").to_owned());
+                        id
+                    } else {
+                        match s(card_destination(card), "node") {
+                            "any" => "",
+                            id => id,
+                        }
+                    }
+                }
+                Group::Repo => s(card, "repo"),
+            };
+            groups.entry(key.to_owned()).or_default().push(index);
+        }
+        let mut groups = groups.into_iter().collect::<Vec<_>>();
+        if self.group == Group::Pc {
+            // Keep empty PCs as drop targets, but don't let them bury search results.
+            groups.sort_by_key(|(id, cards)| {
+                (
+                    cards.is_empty(),
+                    id != s(settings, "node_id"),
+                    id.is_empty(),
+                    names.get(id),
+                )
+            });
+        }
+        let mut start = 0;
+        for (group, mut cards) in groups {
+            let caption = if group.is_empty() {
+                t!("unassigned").into_owned()
+            } else {
+                names.get(&group).unwrap_or(&group).clone()
+            };
+            let collapsed = self.group != Group::Flat && self.collapsed.contains(&group);
+            let count = cards.len();
+            let mut columns: [Vec<usize>; COLUMNS.len()] = Default::default();
+            let mut has_issues = false;
+            if !collapsed {
+                if self.inbox {
+                    // Use the first column as the single inbox stream.
+                    cards.sort_by_key(|&index| match event(&all[index], settings) {
+                        Some("pending") => 0,
+                        Some("conflict") => 1,
+                        Some(_) => 2,
+                        None => 3,
+                    });
+                    columns[0] = cards;
+                } else {
+                    for index in cards {
+                        let card = &all[index];
+                        has_issues |= card["kind"] == "issue";
+                        if let Some(column) = COLUMNS
+                            .iter()
+                            .position(|(state, _, _)| card["status"] == *state)
+                        {
+                            columns[column].push(index);
+                        }
+                    }
+                }
+            }
+            // Even an empty PC or a collapsed group needs a drop target.
+            let height = columns.iter().map(Vec::len).max().unwrap_or(0).max(1);
+            self.lanes.push(Lane {
+                key: group,
+                caption,
+                count,
+                collapsed,
+                has_issues,
+                columns,
+                range: start..start + height,
+            });
+            start += height;
+        }
+        start
+    }
+
+    fn row(&self, index: usize) -> (&Lane, usize) {
+        let lane = &self.lanes[self.lanes.partition_point(|lane| lane.range.end <= index)];
+        (lane, index - lane.range.start)
+    }
+}
 
 #[derive(Clone)]
 struct Drag {
@@ -110,13 +322,13 @@ impl Screen {
     }
 
     pub(super) fn board(&self, cards: Vec<&Value>, cx: &Context<Self>) -> impl IntoElement {
-        let mut board = col()
+        let board = col()
             .id("board-scroll")
-            .overflow_scroll()
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
             .flex_1()
             .min_h_0()
-            .p_4()
-            .gap_4();
+            .p_4();
         if cards.is_empty() {
             let (icon, heading, hint) = if self.filters.active() {
                 (IconName::SearchX, "no_matches", "no_matches_hint")
@@ -127,7 +339,7 @@ impl Screen {
             } else {
                 (IconName::Kanban, "empty_board", "empty_board_hint")
             };
-            return board.child(
+            return board.overflow_y_scroll().child(
                 col()
                     .items_center()
                     .pt_12()
@@ -140,207 +352,177 @@ impl Screen {
                     }),
             );
         }
-        let mut groups = BTreeMap::<String, Vec<&Value>>::new();
-        let mut names = BTreeMap::<String, String>::new();
-        let settings = &self.data["settings"];
-        if self.group == Group::Pc {
-            for node in std::iter::once(settings).chain(list(&self.data, "peers")) {
-                let id = s(node, "node_id").to_owned();
-                if id.is_empty() {
-                    continue;
-                }
-                names.insert(id.clone(), device_label(node));
-                groups.entry(id).or_default();
-            }
+        let rows = self.board_state.rows(
+            &self.data,
+            cards,
+            self.group,
+            self.page == Page::Inbox,
+            self.filters.show_done,
+            &self.collapsed,
+        );
+        let width = if self.filters.show_done { 816. } else { 600. };
+        board.child(
+            gpui::list(
+                self.board_state.list.clone(),
+                cx.processor(move |app, index, _, cx| {
+                    let (lane, offset) = rows.row(index);
+                    app.board_row(lane, offset, index, cx).into_any_element()
+                }),
+            )
+            .flex_1()
+            .min_h_0()
+            .min_w(px(width))
+            .w_full(),
+        )
+    }
+
+    fn board_row(
+        &self,
+        group: &Lane,
+        offset: usize,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let first = offset == 0;
+        let last = index + 1 == group.range.end;
+        let mut lane = col().w_full().id(("lane", index));
+        if first && self.group != Group::Flat {
+            let key = group.key.clone();
+            let heading = row()
+                .id(("group", index))
+                .h(px(36.))
+                .px_2()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|el| el.bg(rgb(TINT)))
+                .child(if group.collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .child(if self.group == Group::Pc {
+                    IconName::Monitor
+                } else {
+                    IconName::FolderGit2
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(16.))
+                        .child(group.caption.clone()),
+                )
+                .child(tag(group.count.to_string(), BLUE))
+                .when(
+                    self.group == Group::Pc
+                        && !group.key.is_empty()
+                        && group.key == s(&self.data["settings"], "node_id"),
+                    |el| el.child(small(t!("current").into_owned())),
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if !app.collapsed.remove(&key) {
+                        app.collapsed.insert(key.clone());
+                    }
+                    cx.notify();
+                }));
+            lane = lane.child(heading);
         }
-        for card in cards {
-            let key = match self.group {
-                Group::Flat => "",
-                Group::Pc => {
-                    let holder = &card["holder"];
-                    if let Some(id) = holder["node_id"].as_str() {
-                        names
-                            .entry(id.to_owned())
-                            .or_insert_with(|| s(holder, "node").to_owned());
-                        id
-                    } else {
-                        match s(card_destination(card), "node") {
-                            "any" => "",
-                            id => id,
+        if self.group == Group::Pc && !group.key.is_empty() {
+            let group = group.key.clone();
+            lane = lane
+                .drag_over::<Drag>(|style, _, _, _| style.bg(rgb(TINT)))
+                .on_drop(cx.listener(move |app, drag: &Drag, _, cx| {
+                    app.submit("assign", json!({"card":drag.id,"to":{"node":group}}));
+                    cx.notify();
+                }));
+        }
+        let cards = list(&self.data, "cards");
+        if !group.collapsed {
+            let mut tiles = group
+                .render_tiles(offset, |i| self.tile(&cards[i], cx))
+                .into_iter();
+            if self.page == Page::Inbox {
+                if let Some(tile) = tiles.next().flatten() {
+                    lane = lane.child(tile);
+                }
+                if !last {
+                    lane = lane.pb_2();
+                }
+            } else {
+                let mut columns = div().flex().gap_3().w_full();
+                for (((state, icon, color), items), tile) in
+                    COLUMNS.into_iter().zip(&group.columns).zip(tiles)
+                {
+                    if state == "done" && !self.filters.show_done {
+                        continue;
+                    }
+                    let mut column = col()
+                        .id((state, index))
+                        .flex_1()
+                        .min_w_0()
+                        .bg(rgb(0xe9eef6))
+                        .gap(px(10.))
+                        .px_2()
+                        .pt(px(10.))
+                        .when(last, |el| el.pb_2().rounded_b(px(8.)));
+                    if first {
+                        let heading = row()
+                            .child(div().text_size(px(17.)).text_color(rgb(color)).child(icon))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(t!(state).into_owned()),
+                            )
+                            .child(
+                                small(items.len().to_string())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .rounded_full()
+                                    .px_2()
+                                    .bg(rgb(WHITE)),
+                            );
+                        column = column.min_h(px(120.)).rounded_t(px(8.)).pt_2().child(
+                            col().gap_0().px_1().py_1().child(heading).when(
+                                group.has_issues,
+                                |el| {
+                                    let key = format!("issue_hint.{state}");
+                                    el.child(small(t!(&key).into_owned()).line_height(px(18.)))
+                                },
+                            ),
+                        );
+                        if items.is_empty() {
+                            column =
+                                column.child(small(t!("empty").into_owned()).p_3().text_center());
                         }
                     }
+                    if state == "todo" {
+                        column = column
+                            .drag_over::<Drag>(|style, drag, _, _| {
+                                if drag.release.is_some() {
+                                    style.bg(rgb(TINT))
+                                } else {
+                                    style
+                                }
+                            })
+                            .can_drop(|drag, _, _| {
+                                drag.downcast_ref::<Drag>()
+                                    .is_some_and(|d| d.release.is_some())
+                            })
+                            .on_drop(cx.listener(|app, drag: &Drag, _, cx| {
+                                app.select(&drag.id);
+                                app.confirm = drag.release.clone();
+                                cx.notify();
+                            }));
+                    }
+                    if let Some(tile) = tile {
+                        column = column.child(tile);
+                    }
+                    columns = columns.child(column);
                 }
-                Group::Repo => s(card, "repo"),
-            };
-            groups.entry(key.to_owned()).or_default().push(card);
+                lane = lane.child(columns);
+            }
         }
-        let mut groups = groups.into_iter().collect::<Vec<_>>();
-        if self.group == Group::Pc {
-            // Keep empty PCs as drop targets, but don't let them bury search results.
-            groups.sort_by_key(|(id, cards)| {
-                (
-                    cards.is_empty(),
-                    id != s(settings, "node_id"),
-                    id.is_empty(),
-                    names.get(id),
-                )
-            });
-        }
-        for (index, (group, cards)) in groups.into_iter().enumerate() {
-            let caption = if group.is_empty() {
-                t!("unassigned").into_owned()
-            } else {
-                names.get(&group).unwrap_or(&group).clone()
-            };
-            let collapsed = self.group != Group::Flat && self.collapsed.contains(&group);
-            let mut lane = col()
-                .flex_none()
-                .min_w(px(if self.filters.show_done { 816. } else { 600. }))
-                .w_full()
-                .id(("lane", index));
-            if self.group != Group::Flat {
-                let key = group.clone();
-                let heading = row()
-                    .id(("group", index))
-                    .h(px(36.))
-                    .px_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|el| el.bg(rgb(TINT)))
-                    .child(if collapsed {
-                        IconName::ChevronRight
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .child(if self.group == Group::Pc {
-                        IconName::Monitor
-                    } else {
-                        IconName::FolderGit2
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(16.))
-                            .child(caption),
-                    )
-                    .child(tag(cards.len().to_string(), BLUE))
-                    .when(
-                        self.group == Group::Pc
-                            && !group.is_empty()
-                            && group == s(settings, "node_id"),
-                        |el| el.child(small(t!("current").into_owned())),
-                    )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if !app.collapsed.remove(&key) {
-                            app.collapsed.insert(key.clone());
-                        }
-                        cx.notify();
-                    }));
-                lane = lane.child(heading);
-            }
-            if self.group == Group::Pc && !group.is_empty() {
-                lane = lane
-                    .drag_over::<Drag>(|style, _, _, _| style.bg(rgb(TINT)))
-                    .on_drop(cx.listener(move |app, drag: &Drag, _, cx| {
-                        app.submit("assign", json!({"card":drag.id,"to":{"node":group}}));
-                        cx.notify();
-                    }));
-            }
-            if collapsed {
-                board = board.child(lane);
-                continue;
-            }
-            if self.page == Page::Inbox {
-                // A request and an interrupted task can share a board column but
-                // need very different actions. Put approvals first in each group.
-                let mut items = cards;
-                items.sort_by_key(|card| match event(card, settings) {
-                    Some("pending") => 0,
-                    Some("conflict") => 1,
-                    Some(_) => 2,
-                    None => 3,
-                });
-                board = board.child(
-                    lane.gap_2()
-                        .children(items.into_iter().map(|card| self.tile(card, cx))),
-                );
-                continue;
-            }
-            let has_issues = cards.iter().any(|card| card["kind"] == "issue");
-            let mut columns = div().flex().gap_3().w_full();
-            for (state, icon, color) in COLUMNS {
-                if state == "done" && !self.filters.show_done {
-                    continue;
-                }
-                let items: Vec<_> = cards
-                    .iter()
-                    .filter(|card| card["status"] == state)
-                    .collect();
-                let heading = row()
-                    .child(div().text_size(px(17.)).text_color(rgb(color)).child(icon))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t!(state).into_owned()),
-                    )
-                    .child(
-                        small(items.len().to_string())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .rounded_full()
-                            .px_2()
-                            .bg(rgb(WHITE)),
-                    );
-                let mut column = col()
-                    .id((state, index))
-                    .flex_1()
-                    .min_w_0()
-                    .min_h(px(120.))
-                    .rounded_lg()
-                    .bg(rgb(0xe9eef6))
-                    .gap(px(10.))
-                    .p_2()
-                    .child(
-                        col()
-                            .gap_0()
-                            .px_1()
-                            .py_1()
-                            .child(heading)
-                            .when(has_issues, |el| {
-                                let key = format!("issue_hint.{state}");
-                                el.child(small(t!(&key).into_owned()).line_height(px(18.)))
-                            }),
-                    );
-                if state == "todo" {
-                    column = column
-                        .drag_over::<Drag>(|style, drag, _, _| {
-                            if drag.release.is_some() {
-                                style.bg(rgb(TINT))
-                            } else {
-                                style
-                            }
-                        })
-                        .can_drop(|drag, _, _| {
-                            drag.downcast_ref::<Drag>()
-                                .is_some_and(|d| d.release.is_some())
-                        })
-                        .on_drop(cx.listener(|app, drag: &Drag, _, cx| {
-                            app.select(&drag.id);
-                            app.confirm = drag.release.clone();
-                            cx.notify();
-                        }));
-                }
-                if items.is_empty() {
-                    column = column.child(small(t!("empty").into_owned()).p_3().text_center());
-                } else {
-                    column = column.children(items.into_iter().map(|card| self.tile(card, cx)));
-                }
-                columns = columns.child(column);
-            }
-            board = board.child(lane.child(columns));
-        }
-        board
+        lane.when(last, |el| el.pb_4())
     }
 
     fn tile(&self, card: &Value, cx: &Context<Self>) -> impl IntoElement {
@@ -534,5 +716,130 @@ impl Screen {
             }
         }
         view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_only_visits_its_cards_even_in_one_long_column() {
+        for count in [30, 300, 3_000] {
+            let data = json!({"cards": vec![json!({"status":"todo","repo":"org/repo","kind":"request","approved":false}); count]});
+            let cards = list(&data, "cards");
+            let state = BoardState::default();
+            for (group, inbox) in [
+                (Group::Flat, false),
+                (Group::Pc, false),
+                (Group::Repo, false),
+                (Group::Flat, true),
+            ] {
+                let rows = state.rows(
+                    &data,
+                    cards.iter().collect(),
+                    group,
+                    inbox,
+                    false,
+                    &BTreeSet::new(),
+                );
+                assert_eq!(state.list.item_count(), count);
+                for start in [0, count / 2, count - 6] {
+                    let mut rendered = Vec::new();
+                    for index in start..start + 6 {
+                        let (lane, offset) = rows.row(index);
+                        lane.render_tiles(offset, |i| rendered.push(i));
+                    }
+                    assert_eq!(rendered, (start..start + 6).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_pc_and_collapsed_groups_keep_a_drop_target() {
+        let data = json!({
+            "settings":{"node_id":"home","name":"Home"},
+            "peers":[{"node_id":"work","name":"Work"}],
+            "cards":[{"status":"todo","to":{"node":"home"}},{"status":"todo","holder":{"node_id":"home"}}]
+        });
+        let state = BoardState::default();
+        let cards = list(&data, "cards");
+        let rows = state.rows(
+            &data,
+            cards.iter().collect(),
+            Group::Pc,
+            false,
+            false,
+            &BTreeSet::from(["home".to_owned()]),
+        );
+        assert_eq!(state.list.item_count(), 2);
+        let (home, _) = rows.row(0);
+        assert!(home.collapsed);
+        assert_eq!(home.count, 2);
+        assert!(home.columns.iter().all(Vec::is_empty));
+        let (work, _) = rows.row(1);
+        assert_eq!(work.key, "work");
+        assert_eq!(work.count, 0);
+        assert!(!work.collapsed);
+    }
+
+    #[test]
+    fn inbox_uses_stable_priorities_and_board_respects_hidden_done_column() {
+        let data = json!({"cards":[
+            {"status":"doing","holder":{"state":"interrupted"}},
+            {"status":"review","conflict":true},
+            {"status":"todo","kind":"request","approved":false},
+            {"status":"todo","kind":"request","approved":false},
+            {"status":"done"}
+        ]});
+        let state = BoardState::default();
+        let rows = |inbox, show_done| {
+            let cards = CardFilters {
+                show_done,
+                ..Default::default()
+            }
+            .results(&data, inbox)
+            .cards;
+            state.rows(
+                &data,
+                cards,
+                Group::Flat,
+                inbox,
+                show_done,
+                &BTreeSet::new(),
+            )
+        };
+        assert_eq!(rows(true, false).row(0).0.columns[0], [2, 3, 1, 0]);
+        assert_eq!(
+            rows(false, false).row(0).0.columns,
+            [vec![2, 3], vec![0], vec![1], vec![]]
+        );
+        assert_eq!(rows(false, true).row(0).0.columns[3], [4]);
+        assert_eq!(state.list.item_count(), 2);
+    }
+
+    #[test]
+    fn selection_reuses_measurements_and_filtered_rows_keep_the_scroll_anchor() {
+        let mut data = json!({"cards":vec![json!({"status":"todo"}); 10]});
+        let mut state = BoardState::default();
+        let rows = |state: &BoardState, data: &Value, first| {
+            let cards = list(data, "cards")[first..first + 6].iter().collect();
+            state.rows(data, cards, Group::Flat, false, false, &BTreeSet::new())
+        };
+        let original = rows(&state, &data, 0);
+        let anchor = gpui::ListOffset {
+            item_ix: 3,
+            offset_in_item: px(12.),
+        };
+        state.list.scroll_to(anchor);
+        assert!(Rc::ptr_eq(&original, &rows(&state, &data, 0)));
+        let filtered = rows(&state, &data, 2);
+        assert_eq!(filtered.row(3).0.columns[0][3], 5);
+        assert_eq!(state.list.logical_scroll_top(), anchor);
+        data["cards"][5]["status"] = json!("doing");
+        state.invalidate();
+        assert_eq!(rows(&state, &data, 2).row(0).0.columns[1], [5]);
+        assert_eq!(state.list.logical_scroll_top(), anchor);
     }
 }

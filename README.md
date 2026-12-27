@@ -150,6 +150,8 @@ The `resolve-github-issues` skill checks claims automatically when `peglane` is 
 
 The board starts with **To do**, **In progress** and **In review**. Turn on **Show done** to add a fourth column and search completed cards updated in the last 30 days. Switch between **Together**, **By PC** and **By repository**. Click a row heading to collapse or expand it.
 
+The board draws rows as you scroll. Cards in the same row line up across columns, so a shorter card can have space below it. Search and counts include cards outside the visible area.
+
 **Recently closed issues** groups closures by minute and shows the three most recent groups, newest first, alongside today's total. Click a time to see which issues closed that minute. Click a repository and issue number to open the issue on GitHub.
 
 Times and dates use this computer's local time. The summary counts closed issues across the whole board with a known GitHub closure time, regardless of search, filters or **Show done**. Reopened issues drop out of the count. The summary stays hidden when no issues qualify.

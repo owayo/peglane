@@ -20,5 +20,6 @@
 | 0016 | [Use GitHub closure times for the board summary](0016-issue-closure-times.md) | Accepted |
 | 0017 | [Let PR holders negotiate a voluntary release](0017-pr-coordination.md) | Accepted |
 | 0018 | [Bind a Codex MCP process to a local run](0018-codex-mcp-binding.md) | Accepted |
+| 0019 | [Render board cards by visible row](0019-board-rows.md) | Accepted |
 
 [Development guide](../development.md)
