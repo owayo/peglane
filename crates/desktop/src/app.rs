@@ -476,6 +476,7 @@ impl Screen {
         if self.selected != id {
             self.detail_cache = Default::default();
         }
+        self.worker.request_detail("");
         self.selected = id.to_owned();
         self.fields = None;
         self.confirm = None;
@@ -492,6 +493,11 @@ impl Screen {
         }
     }
     fn submit(&mut self, method: &'static str, params: Value) {
+        if method == "task_get" {
+            self.worker.request_detail(&self.selected);
+            self.error = None;
+            return;
+        }
         let note = self
             .fields
             .as_ref()
@@ -592,6 +598,17 @@ impl Screen {
                     }
                     Err(e) => self.disconnected = Some(e),
                 }
+            } else if method == "task_get" {
+                match reply {
+                    Ok(reply)
+                        if reply["card"]["id"] == self.selected
+                            && !list(&reply, "missing").is_empty() =>
+                    {
+                        self.error = Some(t!("missing_files").into_owned());
+                    }
+                    Err(e) => self.error = Some(e),
+                    _ => {}
+                }
             } else {
                 if let Some(note) = self.pending_note.take()
                     && let Some(fields) = &mut self.fields
@@ -626,12 +643,6 @@ impl Screen {
                         self.error = Some(t!("github_failed", reason = reason).into_owned());
                     }
                     Ok(reply) => {
-                        if method == "task_get"
-                            && reply["card"]["id"] == self.selected
-                            && !list(&reply, "missing").is_empty()
-                        {
-                            self.error = Some(t!("missing_files").into_owned());
-                        }
                         if method == "install_skill" {
                             self.installed = list(&reply, "paths")
                                 .iter()
@@ -642,9 +653,7 @@ impl Screen {
                         if method == "request_create" && self.page == Page::New {
                             self.navigate(Page::Board);
                         }
-                        if method != "task_get" {
-                            self.inform("success");
-                        }
+                        self.inform("success");
                     }
                     Err(e) => self.error = Some(e),
                 }

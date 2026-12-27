@@ -175,6 +175,8 @@ While an approved handoff is pending, the card, search results and filter counts
 
 Use the destination filter to select one of several computers with the same name. The sidebar shows each computer’s emoji and keeps the selection when its name or emoji changes.
 
+While Peglane loads card details or refreshes GitHub issues, it keeps checking the board for changes and notifications. If you select another card, Peglane ignores the previous selection’s pending reply.
+
 ### Connect GitHub
 
 Select **Connect GitHub** on the board or open **Settings → GitHub**. Choose a method and select **Connect GitHub**. Peglane uses that account for read-only GitHub queries on this computer.
