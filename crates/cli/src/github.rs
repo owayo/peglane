@@ -1,6 +1,7 @@
 //! Read-only snapshots. The query and the projection deliberately omit bodies and comments.
 mod account;
 pub use account::Account;
+use chrono::{DateTime, Utc};
 use std::{collections::HashSet, process::Command, sync::LazyLock, time::Duration};
 use ureq::{
     Agent,
@@ -213,18 +214,126 @@ fn gh_command(document: &str, variables: &Value) -> Result<Command> {
     Ok(cmd)
 }
 
+fn wait_for_gh(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus> {
+    let started = std::time::Instant::now();
+    loop {
+        let failure = match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if started.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Ok(None) => anyhow::anyhow!("GitHub CLI timed out."),
+            Err(error) => anyhow::Error::new(error).context("Cannot check GitHub CLI status"),
+        };
+        // The child can exit between try_wait and kill. Reap it in either case.
+        let _ = child.kill();
+        child.wait().context("Cannot wait for GitHub CLI to exit")?;
+        return Err(failure);
+    }
+}
+
+fn gh_response(mut command: Command) -> Result<Value> {
+    use std::{
+        io::{BufReader, Seek},
+        process::Stdio,
+    };
+    // Avoid blocking on full pipes or waiting for EOF from inherited handles.
+    let mut output = tempfile::tempfile()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Cannot run GitHub CLI. Check that gh is on PATH.")?;
+    let status = wait_for_gh(&mut child, Duration::from_secs(30))?;
+    ensure!(
+        status.success(),
+        "GitHub CLI failed. Check gh auth status and repository access."
+    );
+    output.rewind()?;
+    serde_json::from_reader(BufReader::new(output)).context("Invalid GitHub CLI response")
+}
+
+#[derive(Debug)]
+pub(crate) struct HttpFailure {
+    pub status: u16,
+    pub retry_after: Duration,
+}
+
+impl std::fmt::Display for HttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            401 => f.write_str("GitHub rejected the token. Reconnect in Settings."),
+            403 | 429 => {
+                f.write_str("GitHub denied access. Check token permissions and rate limits.")
+            }
+            status => write!(f, "GitHub returned HTTP {status}"),
+        }
+    }
+}
+
+impl std::error::Error for HttpFailure {}
+
+fn retry_hint(
+    after: Option<&str>,
+    left: Option<&str>,
+    reset: Option<&str>,
+    now: DateTime<Utc>,
+) -> Duration {
+    let until = |time: i64| time.saturating_sub(now.timestamp()).max(0) as u64;
+    let delay = after.and_then(|text| {
+        text.parse::<u64>().ok().or_else(|| {
+            DateTime::parse_from_rfc2822(text)
+                .ok()
+                .map(|date| until(date.timestamp()))
+        })
+    });
+    let reset = reset
+        .filter(|_| left == Some("0"))
+        .and_then(|text| text.parse().ok())
+        .map(until);
+    Duration::from_secs(delay.max(reset).unwrap_or_default().min(86_400))
+}
+
+#[test]
+fn github_cli_timeout_reaps_the_child() -> Result<()> {
+    const STUB: &str = "PEGLANE_TEST_GH_STALL";
+    if std::env::var_os(STUB).is_some() {
+        std::thread::sleep(Duration::from_secs(60));
+        return Ok(());
+    }
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--exact", "github::github_cli_timeout_reaps_the_child"])
+        .env(STUB, "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    let error = wait_for_gh(&mut child, Duration::from_millis(50)).unwrap_err();
+    assert!(error.to_string().contains("timed out"));
+    assert!(!child.try_wait()?.unwrap().success());
+    Ok(())
+}
+
+#[test]
+fn github_retry_hints_use_remaining_budget_and_bound_server_delays() {
+    let now = chrono::DateTime::from_timestamp(100, 0).unwrap();
+    let hint = |after, left, reset| retry_hint(after, left, reset, now).as_secs();
+    assert_eq!(hint(Some("70"), None, None), 70);
+    assert_eq!(hint(Some("Thu, 01 Jan 1970 00:03:00 GMT"), None, None), 80);
+    assert_eq!(hint(None, Some("0"), Some("850")), 750);
+    assert_eq!(hint(None, Some("1"), Some("850")), 0);
+    assert_eq!(hint(Some("not a date"), Some("0"), Some("50")), 0);
+    assert_eq!(hint(Some("999999999"), None, None), 86_400);
+}
+
 impl Client {
     // Only static read queries and validated numeric aliases reach this endpoint.
     fn post(&self, document: &str, variables: &Value) -> Result<Value> {
         let Auth::Pat(token) = &self.auth else {
-            let output = gh_command(document, variables)?
-                .output()
-                .context("Cannot run GitHub CLI. Check that gh is on PATH.")?;
-            ensure!(
-                output.status.success(),
-                "GitHub CLI failed. Check gh auth status and repository access."
-            );
-            return serde_json::from_slice(&output.stdout).context("Invalid GitHub CLI response");
+            return gh_response(gh_command(document, variables)?);
         };
         static HTTP: LazyLock<Agent> = LazyLock::new(|| {
             Agent::config_builder()
@@ -236,6 +345,7 @@ impl Client {
                 )
                 .https_only(true)
                 .max_redirects(0)
+                .http_status_as_error(false)
                 .timeout_global(Some(Duration::from_secs(30)))
                 .user_agent(concat!("Peglane/", env!("CARGO_PKG_VERSION")))
                 .build()
@@ -245,20 +355,20 @@ impl Client {
             .post("https://api.github.com/graphql")
             .header("Authorization", format!("Bearer {}", token.as_str()))
             .send_json(json!({"query":document,"variables":variables}))
-            .map_err(|error| match error {
-                ureq::Error::StatusCode(401) => {
-                    anyhow::anyhow!("GitHub rejected the token. Reconnect in Settings.")
-                }
-                ureq::Error::StatusCode(403 | 429) => anyhow::anyhow!(
-                    "GitHub denied access. Check token permissions and rate limits."
+            .map_err(|_| anyhow::anyhow!("Cannot reach the GitHub API"))?;
+        if !response.status().is_success() {
+            let header = |key: &str| response.headers().get(key)?.to_str().ok();
+            return Err(HttpFailure {
+                status: response.status().as_u16(),
+                retry_after: retry_hint(
+                    header("retry-after"),
+                    header("x-ratelimit-remaining"),
+                    header("x-ratelimit-reset"),
+                    Utc::now(),
                 ),
-                ureq::Error::StatusCode(status) => anyhow::anyhow!("GitHub returned HTTP {status}"),
-                _ => anyhow::anyhow!("Cannot reach the GitHub API"),
-            })?;
-        ensure!(
-            response.status().is_success(),
-            "Unexpected GitHub HTTP response"
-        );
+            }
+            .into());
+        }
         response
             .body_mut()
             .with_config()

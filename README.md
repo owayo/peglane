@@ -182,6 +182,8 @@ Select **Connect GitHub** on the board or open **Settings → GitHub**. Choose a
 
 Check the account name and method. To sync all open issues for a repository, enter one `owner/repo` per line under **Watched repositories** and select **Save settings**. Imported cards are shared with the group. Peglane keeps credentials out of sync.
 
+When an automatic refresh fails, the warning shows the earliest retry time in UTC. The wait starts at one minute and doubles up to 30 minutes for each affected repository. With a PAT, an authentication, permission or rate-limit error starts at five minutes. A longer wait requested by GitHub can extend this to 24 hours. Manual issue refresh remains available. Each GitHub CLI query has a 30-second timeout.
+
 Choose another method and select **Switch connection** to verify it before replacing the previous connection. Switching to the CLI removes the saved PAT. **Disconnect** clears Peglane’s saved connection and leaves existing cards and CLI logins intact. You can revoke a PAT on GitHub.
 
 <p align="center"><img src="docs/images/settings-windows.jpg" width="800" alt="GitHub settings with a choice of GitHub CLI or PAT and watched repositories"></p>
