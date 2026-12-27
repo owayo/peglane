@@ -13,7 +13,9 @@ use crate::launch;
 const PROCESS_INTERVAL: Duration = Duration::from_secs(30);
 const START_TIMEOUT: i64 = 60;
 
-fn inspect(pids: &[Pid], kind: ProcessRefreshKind) -> Option<System> {
+pub type ProcessProbe<'a> = dyn FnMut(&[Pid], ProcessRefreshKind) -> Option<System> + 'a;
+
+pub fn inspect(pids: &[Pid], kind: ProcessRefreshKind) -> Option<System> {
     // PID の再利用を見分けるため、毎回新しいスナップショットを使う。
     let mut system = System::new().ok()?;
     system.refresh_processes_specifics(ProcessesToUpdate::Some(pids), true, kind);
@@ -78,7 +80,7 @@ struct McpPeer {
 }
 
 #[derive(Clone, Copy)]
-struct Caller {
+pub struct Caller {
     pid: u32,
     started: u64,
     provider: &'static str,
@@ -86,7 +88,7 @@ struct Caller {
 }
 
 impl Caller {
-    fn identify(peer: u32, params: &Value, hook: bool) -> Self {
+    pub fn identify(peer: u32, params: &Value, hook: bool, probe: &mut ProcessProbe<'_>) -> Self {
         let hint = if hook {
             params["provider"].as_str()
         } else {
@@ -105,7 +107,7 @@ impl Caller {
         let mut child_started = u64::MAX;
         let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
         for depth in 0..32 {
-            let snapshot = inspect(&[pid], kind);
+            let snapshot = probe(&[pid], kind);
             let Some(process) = snapshot.as_ref().and_then(|s| s.process(pid)) else {
                 break;
             };
@@ -150,6 +152,15 @@ impl Caller {
             && holder["started"] == self.started
             && holder["provider"] == self.provider
     }
+
+    fn session(self, params: &Value, hook: bool) -> Option<&str> {
+        if hook && let Some(id) = nonempty(&params["session_id"]) {
+            return Some(id);
+        }
+        (self.provider == "codex")
+            .then(|| nonempty(&params["thread_id"]))
+            .flatten()
+    }
 }
 
 #[derive(Default)]
@@ -163,6 +174,34 @@ pub struct Sessions {
     status_only: BTreeSet<String>,
     pending_worktrees: BTreeMap<String, Uuid>,
     checked: Option<Instant>,
+}
+
+/// A delayed OS response must not expire a new or rebound conversation.
+#[derive(Default)]
+pub struct ProcessCheck {
+    live: BTreeMap<String, Value>,
+    mcp_runs: BTreeMap<McpPeer, Option<String>>,
+}
+
+impl ProcessCheck {
+    pub fn exited(mut self, probe: &mut ProcessProbe<'_>) -> Self {
+        let pids: Vec<_> = self
+            .live
+            .values()
+            .filter_map(pid)
+            .chain(self.mcp_runs.keys().map(|peer| Pid::from_u32(peer.pid)))
+            .collect();
+        if pids.is_empty() {
+            return Self::default();
+        }
+        let Some(system) = probe(&pids, ProcessRefreshKind::nothing()) else {
+            return Self::default();
+        };
+        self.live.retain(|_, holder| exited(&system, holder));
+        self.mcp_runs
+            .retain(|peer, _| exited_pid(&system, Pid::from_u32(peer.pid), peer.started));
+        self
+    }
 }
 
 fn new_holder(settings: &Value, provider: &str) -> Value {
@@ -209,20 +248,44 @@ fn nonempty(value: &Value) -> Option<&str> {
 }
 
 impl Sessions {
+    /// A manually started agent can send SessionEnd without a run ID. Its
+    /// provider is not known until the parent process lookup finishes.
+    pub fn end_targets(&self, params: &Value) -> Vec<String> {
+        self.live
+            .iter()
+            .filter(|(_, h)| h["session"] == params["session_id"])
+            .map(|(run, _)| run.clone())
+            .collect()
+    }
+
+    pub fn occupant(&self, caller: Caller, params: &Value, hook: bool) -> Option<&Value> {
+        let id = caller.session(params, hook)?;
+        self.live.values().find(|h| {
+            h["session"] == id
+                && h["provider"] == caller.provider
+                && !caller.matches(h)
+                && !(h["state"] == "starting" && params["run_id"] == h["run_id"])
+        })
+    }
+
     pub fn resolve(
         &mut self,
-        peer: u32,
+        caller: Caller,
         settings: &Value,
         params: &Value,
         method: &str,
+        departed: Option<&Value>,
     ) -> (Value, Option<Uuid>) {
         let hook = method == "hook";
-        let mut actor = self.bind(
-            Caller::identify(peer, params, hook),
-            settings,
-            params,
-            method,
-        );
+        // A new run, reservation or conversation may have appeared during the probe.
+        // Forget only the observed exit. Bind against the latest state below.
+        if let Some(old) = departed
+            && let Some(run) = nonempty(&old["run_id"])
+            && self.live.get(run) == Some(old)
+        {
+            self.remove(run);
+        }
+        let mut actor = self.bind(caller, settings, params, method);
         let request = self.request_worktree(&mut actor, params, hook);
         (actor, request)
     }
@@ -261,25 +324,6 @@ impl Sessions {
             worktree.apply(live);
         }
         (live["session"] == actor["session"]).then(|| live.clone())
-    }
-
-    fn occupied(&mut self, caller: Caller, id: &str, run: Option<&str>) -> bool {
-        let Some((key, holder)) = self.live.iter().find(|(_, h)| {
-            h["session"] == id && h["provider"] == caller.provider && !caller.matches(h)
-        }) else {
-            return false;
-        };
-        if holder["state"] == "starting" {
-            return run != Some(key.as_str());
-        }
-        // 次の定期確認より先に再開する場合も元のプロセスを再確認する。確認不能なら占有を保つ。
-        if let Some(pid) = pid(holder)
-            && inspect(&[pid], ProcessRefreshKind::nothing()).is_none_or(|s| alive(&s, holder))
-        {
-            return true;
-        }
-        self.remove(&key.clone());
-        false
     }
 
     fn select(
@@ -370,17 +414,12 @@ impl Sessions {
         let hook = method == "hook";
         let event = if hook { params["event"].as_str() } else { None };
         let is_codex = caller.provider == "codex";
-        let thread = is_codex.then(|| nonempty(&params["thread_id"])).flatten();
-        let session = if hook {
-            nonempty(&params["session_id"]).or(thread)
-        } else {
-            thread
-        };
+        let session = caller.session(params, hook);
         let run = nonempty(&params["run_id"]);
         if is_codex && caller.bridge.is_some_and(|peer| peer.started == 0) {
             return json!({"session_error":"Cannot identify the Codex MCP process. Reconnect MCP."});
         }
-        if session.is_some_and(|id| self.occupied(caller, id, run)) {
+        if self.occupant(caller, params, hook).is_some() {
             let mut rejected = new_holder(settings, caller.provider);
             rejected["state"] = json!("interrupted");
             rejected["session_conflict"] = json!(true);
@@ -479,41 +518,43 @@ impl Sessions {
         }
     }
 
-    /// 起動待ちは毎回、実行中のプロセスは 30 秒ごとに確認する。
+    #[cfg(test)]
     pub fn refresh(&mut self) -> Vec<Value> {
-        let now = Utc::now();
-        let processes = self
+        let gone = self.process_check().exited(&mut inspect);
+        self.finish_refresh(&gone)
+    }
+
+    /// Take a snapshot only when the 30 second process check is due.
+    pub fn process_check(&mut self) -> ProcessCheck {
+        if self
             .checked
-            .is_none_or(|last| last.elapsed() >= PROCESS_INTERVAL)
-            .then(|| {
-                self.checked = Some(Instant::now());
-                let pids: Vec<_> = self
-                    .live
-                    .values()
-                    .filter_map(pid)
-                    .chain(self.mcp_runs.keys().map(|peer| Pid::from_u32(peer.pid)))
-                    .collect();
-                if pids.is_empty() {
-                    None
-                } else {
-                    inspect(&pids, ProcessRefreshKind::nothing())
-                }
-            })
-            .flatten();
-        if let Some(system) = &processes {
-            self.mcp_runs
-                .retain(|peer, _| same_process(system, Pid::from_u32(peer.pid), peer.started));
+            .is_some_and(|last| last.elapsed() < PROCESS_INTERVAL)
+        {
+            return ProcessCheck::default();
         }
+        self.checked = Some(Instant::now());
+        ProcessCheck {
+            live: self.live.clone(),
+            mcp_runs: self.mcp_runs.clone(),
+        }
+    }
+
+    /// Check launch reservations every tick, even between OS queries.
+    pub fn finish_refresh(&mut self, gone: &ProcessCheck) -> Vec<Value> {
+        for (peer, run) in &gone.mcp_runs {
+            if self.mcp_runs.get(peer) == Some(run) {
+                self.mcp_runs.remove(peer);
+            }
+        }
+        let now = Utc::now();
         let mut expired = Vec::new();
         self.live.retain(|run, holder| {
             let keep = if holder["state"] == "starting" {
                 nonempty(&holder["since"])
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                     .is_some_and(|t| now.timestamp() - t.timestamp() < START_TIMEOUT)
-            } else if let Some(system) = &processes {
-                alive(system, holder)
             } else {
-                true
+                gone.live.get(run) != Some(holder)
             };
             if !keep {
                 self.status_only.remove(run);
@@ -533,24 +574,35 @@ impl Sessions {
     }
 }
 
+/// Before the next periodic refresh, allow a resume only after a successful
+/// check of the previous process. Missing metadata is not proof of exit.
+pub fn process_exited(holder: &Value, probe: &mut ProcessProbe<'_>) -> bool {
+    let Some(pid) = pid(holder) else { return false };
+    let Some(system) = probe(&[pid], ProcessRefreshKind::nothing()) else {
+        return false;
+    };
+    exited(&system, holder)
+}
+
+fn exited(system: &System, holder: &Value) -> bool {
+    let Some(pid) = pid(holder) else { return false };
+    exited_pid(system, pid, holder["started"].as_u64().unwrap_or_default())
+}
+
+fn exited_pid(system: &System, pid: Pid, started: u64) -> bool {
+    match system.process(pid) {
+        None => true,
+        Some(p) => {
+            matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie)
+                || p.start_time() != 0 && started != 0 && started != p.start_time()
+        }
+    }
+}
+
 fn pid(holder: &Value) -> Option<Pid> {
     u32::try_from(holder["pid"].as_u64()?)
         .ok()
         .map(Pid::from_u32)
-}
-
-fn alive(system: &System, holder: &Value) -> bool {
-    pid(holder)
-        .zip(holder["started"].as_u64())
-        .is_some_and(|(id, started)| same_process(system, id, started))
-}
-
-fn same_process(system: &System, id: Pid, started: u64) -> bool {
-    system.process(id).is_some_and(|p| {
-        p.start_time() != 0
-            && started == p.start_time()
-            && !matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie)
-    })
 }
 
 #[cfg(test)]
@@ -853,6 +905,29 @@ mod tests {
     }
 
     #[test]
+    fn delayed_process_check_preserves_changed_mcp_bindings() {
+        let mut sessions = Sessions::default();
+        let peer = McpPeer {
+            pid: std::process::id(),
+            started: 1,
+        };
+        sessions.mcp_runs.insert(peer, Some("old".into()));
+        let check = sessions.process_check();
+        let gone = check.exited(&mut inspect);
+        assert!(gone.mcp_runs.contains_key(&peer));
+        sessions.mcp_runs.insert(peer, None);
+        sessions.finish_refresh(&gone);
+        assert_eq!(sessions.mcp_runs.get(&peer), Some(&None));
+        sessions.checked = None;
+        let unknown = sessions.process_check().exited(&mut |_, _| None);
+        sessions.finish_refresh(&unknown);
+        assert!(sessions.mcp_runs.contains_key(&peer));
+        sessions.checked = None;
+        sessions.refresh();
+        assert!(sessions.mcp_runs.is_empty());
+    }
+
+    #[test]
     fn expired_launch_and_recycled_pid_are_interrupted() {
         let mut sessions = Sessions::default();
         let mut launch = new_holder(&Value::Null, "codex");
@@ -886,14 +961,21 @@ mod tests {
         let mut sessions = Sessions::default();
         let hook = json!({"event":"SessionStart","session_id":"chat"});
         let active = sessions.bind(owner, &Value::Null, &hook, "hook");
-        let rejected = sessions.bind(AGENT, &Value::Null, &hook, "hook");
+        let old = sessions.occupant(AGENT, &hook, true).unwrap().clone();
+        assert!(!process_exited(&old, &mut inspect));
+        assert!(!process_exited(&old, &mut |_, _| None));
+        let rejected = sessions.resolve(AGENT, &Value::Null, &hook, "hook", None).0;
         assert_eq!(rejected["session_conflict"], true);
         assert_eq!(sessions.list(), std::slice::from_ref(&active));
         sessions
             .live
             .get_mut(active["run_id"].as_str().unwrap())
             .unwrap()["started"] = json!(1);
-        let resumed = sessions.bind(AGENT, &Value::Null, &hook, "hook");
+        let old = sessions.occupant(AGENT, &hook, true).unwrap().clone();
+        assert!(process_exited(&old, &mut inspect));
+        let resumed = sessions
+            .resolve(AGENT, &Value::Null, &hook, "hook", Some(&old))
+            .0;
         assert_ne!(resumed["run_id"], active["run_id"]);
         assert_eq!(resumed["session"], "chat");
         assert_eq!(sessions.list(), [resumed]);
@@ -913,7 +995,8 @@ mod tests {
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
-            let (result, _) = sessions.resolve(client.id(), &Value::Null, &Value::Null, "whoami");
+            let caller = Caller::identify(client.id(), &Value::Null, false, &mut inspect);
+            let (result, _) = sessions.resolve(caller, &Value::Null, &Value::Null, "whoami", None);
             assert!(client.wait().unwrap().success());
             result
         };

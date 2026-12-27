@@ -25,9 +25,9 @@ use std::{
     fs::{self, File},
     io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, RwLock},
+    sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) fn saved_agent_folders() -> Result<Value> {
@@ -65,6 +65,28 @@ struct Shared(Mutex<State>);
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A blocked writer must not make a check look like an empty board or an
+    /// available claim. Only short observations have this wait limit.
+    fn request_lock(&self, method: &str) -> Result<MutexGuard<'_, State>> {
+        if !matches!(method, "whoami" | "board_list" | "task_verify") {
+            return Ok(self.lock());
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            match self.0.try_lock() {
+                Ok(state) => return Ok(state),
+                Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                bail!("Board state is busy. Ownership is unknown. Retry before proceeding.");
+            };
+            thread::sleep(backoff.min(remaining));
+            backoff = (backoff * 2).min(Duration::from_millis(16));
+        }
     }
 }
 
@@ -350,10 +372,10 @@ impl App {
         trace.mark(StatusStage::ReadingPeers);
         let net = self.net();
         let peers = net.peers();
-        trace.mark(StatusStage::WaitingForSnapshot);
-        let mut s = self.shared.lock();
-        trace.mark(StatusStage::SnapshotLocked);
         let mut warnings = net.warnings();
+        trace.mark(StatusStage::WaitingForSnapshot);
+        let mut s = self.shared.request_lock(method)?;
+        trace.mark(StatusStage::SnapshotLocked);
         warnings.extend(s.errors.values().cloned());
         if method == "whoami" {
             return Ok(
@@ -600,15 +622,23 @@ impl App {
         p: Value,
         trace: &StatusTrace,
     ) -> Result<Value> {
-        self.dispatch_with_worktree(pid, method, p, trace, sessions::Worktree::read)
+        self.dispatch_with_probes(
+            pid,
+            method,
+            p,
+            trace,
+            &mut sessions::inspect,
+            sessions::Worktree::read,
+        )
     }
 
-    fn dispatch_with_worktree(
+    fn dispatch_with_probes(
         &self,
         pid: u32,
         method: &str,
         p: Value,
         trace: &StatusTrace,
+        probe: &mut sessions::ProcessProbe<'_>,
         read: impl FnOnce(&std::path::Path) -> sessions::Worktree,
     ) -> Result<Value> {
         ensure!(p.is_object(), "Expected named parameters");
@@ -684,24 +714,46 @@ impl App {
             _ => {}
         }
         let actor = {
+            let hook = method == "hook";
+            let ending = (!gui && hook && p["event"] == "SessionEnd")
+                .then(|| self.shared.lock().sessions.end_targets(&p));
+            let caller = (!gui).then(|| {
+                trace.mark(StatusStage::ResolvingSession);
+                sessions::Caller::identify(pid, &p, hook, probe)
+            });
             trace.mark(StatusStage::WaitingForState);
-            let mut s = self.shared.lock();
+            let mut s = self.shared.request_lock(method)?;
             trace.mark(StatusStage::StateLocked);
-            let settings = s.settings.clone();
-            if gui {
-                json!({"node":settings["name"],"node_id":settings["node_id"],"provider":"human","session":"desktop","os":settings["os"]})
-            } else {
+            if let Some(caller) = caller {
+                let occupant = s
+                    .sessions
+                    .occupant(caller, &p, hook)
+                    .filter(|h| h["state"] != "starting")
+                    .cloned();
+                let departed = if let Some(old) = occupant {
+                    drop(s);
+                    let exited = sessions::process_exited(&old, probe);
+                    s = self.shared.request_lock(method)?;
+                    exited.then_some(old)
+                } else {
+                    None
+                };
                 // A delayed end for the previous run must not resolve to the
                 // resumed conversation in the same host process.
-                if method == "hook"
-                    && p["event"] == "SessionEnd"
-                    && let Some(id) = p["run_id"].as_str()
-                    && s.store.run_ended(id)?
-                {
-                    return Ok(json!({"ok":true}));
+                if let Some(targets) = ending {
+                    if targets != s.sessions.end_targets(&p) {
+                        return Ok(json!({"ok":true}));
+                    }
+                    if let Some(id) = p["run_id"].as_str()
+                        && s.store.run_ended(id)?
+                    {
+                        return Ok(json!({"ok":true}));
+                    }
                 }
-                trace.mark(StatusStage::ResolvingSession);
-                let (mut actor, request) = s.sessions.resolve(pid, &settings, &p, method);
+                let settings = s.settings.clone();
+                let (mut actor, request) =
+                    s.sessions
+                        .resolve(caller, &settings, &p, method, departed.as_ref());
                 trace.mark(StatusStage::SessionResolved);
                 if let Some(reason) = actor["session_error"].as_str() {
                     bail!("{reason}");
@@ -714,7 +766,7 @@ impl App {
                     let cwd = actor["cwd"].as_str().context("Missing working directory")?;
                     drop(s);
                     let worktree = read(std::path::Path::new(cwd));
-                    s = self.shared.lock();
+                    s = self.shared.request_lock(method)?;
                     let Some(current) = s.sessions.finish_worktree(&actor, request, worktree)
                     else {
                         if method == "hook" {
@@ -728,6 +780,9 @@ impl App {
                 s.observe_run(&actor)?;
                 trace.mark(StatusStage::RunObserved);
                 actor
+            } else {
+                let settings = &s.settings;
+                json!({"node":settings["name"],"node_id":settings["node_id"],"provider":"human","session":"desktop","os":settings["os"]})
             }
         };
         let result = match method {
