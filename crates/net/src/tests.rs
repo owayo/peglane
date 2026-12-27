@@ -60,6 +60,93 @@ fn wait_for(mut condition: impl FnMut() -> bool) {
 }
 
 #[test]
+fn catch_up_requires_contiguous_progress_and_outstanding_events() {
+    let before = json!({"a":1, "local":4});
+    let target = json!({"a":257, "b":4, "local":3});
+    // Duplicates, gaps and unrelated local writes never trigger a retry.
+    assert!(!progress_with_backlog(&before, &target, &before));
+    assert!(!progress_with_backlog(
+        &before,
+        &target,
+        &json!({"a":1,"local":5})
+    ));
+    // Closing a gap can advance the cursor past the current batch, or just
+    // finish the first origin and leave a different one still outstanding.
+    assert!(progress_with_backlog(&before, &target, &json!({"a":257})));
+    assert!(progress_with_backlog(
+        &before,
+        &target,
+        &json!({"a":258,"b":2,"local":4})
+    ));
+    assert!(!progress_with_backlog(
+        &before,
+        &target,
+        &json!({"a":258,"b":5,"local":4})
+    ));
+}
+
+// Model two different limits. One side fills a batch, the other can send
+// just one large event. No local changes or extra notifications drive sync.
+struct Batched {
+    name: &'static str,
+    batch: usize,
+    incoming: AtomicUsize,
+}
+
+impl Handler for Batched {
+    fn summary(&self) -> Value {
+        let other = if self.name == "a" { "b" } else { "a" };
+        json!({(self.name): self.batch * 7, (other): self.incoming.load(Ordering::Acquire)})
+    }
+
+    fn delta(&self, summary: Value) -> Result<Value> {
+        let from = summary[self.name].as_u64().unwrap() as usize;
+        Ok(json!((from + self.batch).min(self.batch * 7)))
+    }
+
+    fn apply(&self, _node_id: &str, delta: Value) -> Result<()> {
+        self.incoming
+            .fetch_max(delta.as_u64().unwrap() as usize, Ordering::Release);
+        Ok(())
+    }
+
+    fn vote(&self, request: Value) -> Result<Value> {
+        Ok(request)
+    }
+}
+
+#[test]
+fn both_directions_catch_up_without_notifications_and_votes_still_work() -> Result<()> {
+    let home = tempdir()?;
+    let a = Arc::new(Batched {
+        name: "a",
+        batch: 256,
+        incoming: AtomicUsize::new(0),
+    });
+    let b = Arc::new(Batched {
+        name: "b",
+        batch: 1,
+        incoming: AtomicUsize::new(0),
+    });
+    let left = Network::start(config(&home, "a", None), a.clone())?;
+    let right = Network::start(config(&home, "b", Some(&left)), b.clone())?;
+    wait_for(|| a.incoming.load(Ordering::Acquire) > 0);
+    assert_eq!(left.vote(json!("pending"))[0].1, Some(json!("pending")));
+    wait_for(|| a.summary() == b.summary());
+    assert_eq!(a.summary(), json!({"a":1792,"b":7}));
+    let peer = right.peers().pop().unwrap();
+    right.set_paused(true);
+    assert!(
+        right
+            .runtime
+            .apply_sync(&peer, &b.summary(), &json!({"a":3072}), json!(2048))
+            .is_err()
+    );
+    assert_eq!(a.summary(), b.summary());
+    Ok(())
+}
+
+#[test]
 fn concurrent_fetches_share_only_the_same_object_and_retry_after_completion() {
     let fetches = Fetches::default();
     let attempts = AtomicUsize::new(0);

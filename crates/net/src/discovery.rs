@@ -10,12 +10,20 @@ use std::{
 
 const WORKERS: usize = 16;
 const MAX_RETRY: Duration = Duration::from_secs(64);
+const EXTRA_BATCHES_PER_INTERVAL: usize = 8;
+
+enum Completion {
+    Dial(SocketAddrV4, anyhow::Result<bool>),
+    IncomingBacklog(SocketAddrV4),
+}
 
 // Only the listener schedules regular syncs. Votes still contact every peer
 // under their own deadline, independent of these workers and retry timers.
 #[derive(Default)]
 struct SyncQueue {
     pending: VecDeque<SocketAddrV4>,
+    backlog: VecDeque<SocketAddrV4>,
+    extra: BTreeMap<SocketAddrV4, usize>,
     online: BTreeSet<SocketAddrV4>,
     // A beacon received during an attempt overrides its eventual failure.
     dialing: BTreeMap<SocketAddrV4, bool>,
@@ -24,9 +32,26 @@ struct SyncQueue {
 
 impl SyncQueue {
     fn enqueue(&mut self, address: SocketAddrV4) {
+        // A normal change or heartbeat supersedes any queued continuation.
+        self.backlog.retain(|addr| *addr != address);
         if !self.pending.contains(&address) {
             self.pending.push_back(address);
         }
+    }
+
+    fn catch_up(&mut self, address: SocketAddrV4) {
+        if !self.pending.contains(&address)
+            && !self.backlog.contains(&address)
+            && self.extra.get(&address).copied().unwrap_or_default() < EXTRA_BATCHES_PER_INTERVAL
+        {
+            self.backlog.push_back(address);
+        }
+    }
+
+    fn begin_interval(&mut self) {
+        // Refresh will enqueue all known peers at their current addresses.
+        self.backlog.clear();
+        self.extra.clear();
     }
 
     fn discovered(&mut self, address: SocketAddrV4) {
@@ -75,14 +100,29 @@ impl SyncQueue {
                 } else {
                     None
                 }
-            })?;
-        let address = self.pending.remove(index)?;
+            });
+        let address = if let Some(index) = index {
+            self.pending.remove(index)?
+        } else {
+            // Download history only in spare slots. The next batch goes to
+            // the back of the line, even when a peer has a very long log.
+            if self.dialing.len() >= WORKERS - 1 {
+                return None;
+            }
+            let index = self.backlog.iter().position(available)?;
+            let address = self.backlog.remove(index)?;
+            *self.extra.entry(address).or_default() += 1;
+            address
+        };
         self.dialing.insert(address, false);
         Some(address)
     }
 
     fn finish(&mut self, address: SocketAddrV4, success: bool, now: Instant) {
         let rediscovered = self.dialing.remove(&address);
+        if !success {
+            self.backlog.retain(|addr| *addr != address);
+        }
         if success || rediscovered == Some(true) || self.online.contains(&address) {
             self.retries.remove(&address);
         } else {
@@ -170,9 +210,12 @@ pub(super) fn listen(runtime: Arc<Runtime>, tcp: TcpListener, udp: Option<UdpSoc
             };
             if active && private(*sender.ip()) && serving.len() < WORKERS {
                 let shared = runtime.clone();
+                let tx = completed.clone();
                 if let Ok(job) = thread::Builder::new().spawn(move || {
                     // Ignore unauthenticated traffic and interrupted requests.
-                    let _ = shared.respond(socket);
+                    if let Ok(Some(address)) = shared.respond(socket) {
+                        let _ = tx.send(Completion::IncomingBacklog(address));
+                    }
                 }) {
                     serving.push(job);
                 }
@@ -180,8 +223,16 @@ pub(super) fn listen(runtime: Arc<Runtime>, tcp: TcpListener, udp: Option<UdpSoc
         }
         if active {
             let now = Instant::now();
-            for (addr, success) in done.try_iter() {
-                queue.finish(addr, success, now);
+            for event in done.try_iter() {
+                match event {
+                    Completion::Dial(addr, result) => {
+                        queue.finish(addr, result.is_ok(), now);
+                        if matches!(result, Ok(true)) {
+                            queue.catch_up(addr);
+                        }
+                    }
+                    Completion::IncomingBacklog(addr) => queue.catch_up(addr),
+                }
             }
             let periodic = now >= next;
             if let Some(socket) = &udp {
@@ -193,6 +244,7 @@ pub(super) fn listen(runtime: Arc<Runtime>, tcp: TcpListener, udp: Option<UdpSoc
             if runtime.dirty.swap(false, Ordering::AcqRel) || periodic {
                 if periodic {
                     next = Instant::now() + INTERVAL;
+                    queue.begin_interval();
                 }
                 let peers = runtime.peers.lock().unwrap().list(&runtime);
                 queue.refresh(
@@ -208,8 +260,7 @@ pub(super) fn listen(runtime: Arc<Runtime>, tcp: TcpListener, udp: Option<UdpSoc
                 let shared = runtime.clone();
                 if thread::Builder::new()
                     .spawn(move || {
-                        let success = shared.sync(address).is_ok();
-                        let _ = tx.send((address, success));
+                        let _ = tx.send(Completion::Dial(address, shared.sync(address)));
                     })
                     .is_err()
                 {
@@ -227,6 +278,68 @@ mod tests {
 
     fn address(port: u16) -> SocketAddrV4 {
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+    }
+
+    #[test]
+    fn continuations_yield_to_regular_work_and_stop_at_the_per_peer_budget() {
+        let mut queue = SyncQueue::default();
+        let (a, b, live) = (address(1), address(2), address(3));
+        let now = Instant::now();
+        for _ in 0..EXTRA_BATCHES_PER_INTERVAL {
+            queue.catch_up(a);
+            queue.catch_up(a);
+            queue.catch_up(b);
+            queue.enqueue(live);
+            for addr in [live, a, b] {
+                assert_eq!(queue.next(), Some(addr));
+                queue.finish(addr, true, now);
+            }
+            assert_eq!(queue.next(), None);
+        }
+        queue.catch_up(a);
+        queue.catch_up(b);
+        assert_eq!(queue.next(), None);
+        // A new user-visible change is not delayed by the catch-up budget.
+        queue.enqueue(a);
+        assert_eq!(queue.next(), Some(a));
+        queue.finish(a, true, now);
+        queue.begin_interval();
+        queue.catch_up(a);
+        assert_eq!(queue.next(), Some(a));
+        queue.catch_up(a);
+        assert_eq!(queue.next(), None);
+        queue.finish(a, false, now);
+        assert_eq!(queue.next(), None);
+        queue.refresh([(a, false)], now);
+        assert_eq!(queue.next(), None);
+    }
+
+    #[test]
+    fn a_pending_notification_replaces_the_queued_download() {
+        let mut queue = SyncQueue::default();
+        let peer = address(40);
+        queue.catch_up(peer);
+        queue.enqueue(peer);
+        queue.catch_up(peer);
+        assert_eq!(queue.next(), Some(peer));
+        queue.finish(peer, true, Instant::now());
+        assert_eq!(queue.next(), None);
+        assert!(queue.extra.is_empty());
+    }
+
+    #[test]
+    fn downloads_leave_room_for_heartbeats() {
+        let mut queue = SyncQueue::default();
+        for port in 1..=WORKERS as u16 {
+            queue.catch_up(address(port));
+        }
+        for _ in 0..WORKERS - 1 {
+            assert!(queue.next().is_some());
+        }
+        assert_eq!(queue.next(), None);
+        let live = address(50);
+        queue.refresh([(live, true)], Instant::now());
+        assert_eq!(queue.next(), Some(live));
     }
 
     #[test]
