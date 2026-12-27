@@ -1,8 +1,10 @@
 //! The desktop requests a launch explicitly. Card text never becomes a script.
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -94,26 +96,68 @@ pub fn clone_path(settings: &Value, card: &Value) -> Result<PathBuf> {
         return Ok(cwd);
     }
     ensure!(valid_repo(&repo), "Expected owner/repo");
+    find_clone(roots, &repo, |root| fs::read_dir(root), origin)
+}
+
+fn find_clone<'a>(
+    roots: impl Iterator<Item = &'a Path>,
+    repo: &str,
+    mut read_dir: impl FnMut(&Path) -> std::io::Result<fs::ReadDir>,
+    mut resolve: impl FnMut(&Path) -> Option<String>,
+) -> Result<PathBuf> {
+    // Keep a bounded hint across launches, never a cached Git result. No
+    // filesystem access or child process runs while holding this lock.
+    static RENAMED: Mutex<VecDeque<(String, PathBuf)>> = Mutex::new(VecDeque::new());
+    let hint = RENAMED
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(key, _)| key == repo)
+        .map(|(_, path)| path.clone());
+    let mut matches = |path: &Path| -> Result<bool> {
+        Ok(path.is_dir()
+            && path.join(".git").try_exists()?
+            && resolve(path).as_deref() == Some(repo))
+    };
     let name = repo.split_once('/').unwrap().1;
     let mut candidates = Vec::new();
     for root in roots {
-        for entry in fs::read_dir(root)? {
-            let dir = entry?.path();
-            if dir.is_dir() && dir.join(".git").try_exists()? {
+        let direct = root.join(name);
+        // Windows can strip trailing periods when resolving a path component.
+        if !(cfg!(windows) && name.ends_with('.')) && matches(&direct)? {
+            return Ok(direct);
+        }
+        // Check alternate case in this root before trying the next one.
+        // A hint only changes the order among renamed siblings, and only
+        // if it is still listed as a direct child of a configured root.
+        let first = candidates.len();
+        for entry in read_dir(root)? {
+            let entry = entry?;
+            let dir = entry.path();
+            if dir == direct {
+                continue;
+            }
+            if entry.file_name().eq_ignore_ascii_case(OsStr::new(name)) {
+                if matches(&dir)? {
+                    return Ok(dir);
+                }
+            } else if hint.as_ref() == Some(&dir) {
+                candidates.insert(first, dir);
+            } else {
                 candidates.push(dir);
             }
         }
     }
-    // Prefer the conventional directory name, but always verify origin. A
-    // same-named checkout of a fork is not the requested repository.
-    candidates.sort_by_key(|p| {
-        p.file_name()
-            .is_none_or(|s| !s.eq_ignore_ascii_case(OsStr::new(name)))
-    });
-    candidates
-        .into_iter()
-        .find(|p| origin(p).as_deref() == Some(&repo))
-        .with_context(|| format!("No clone of {repo} in configured roots"))
+    for dir in candidates {
+        if matches(&dir)? {
+            let mut hints = RENAMED.lock().unwrap();
+            hints.retain(|(key, _)| key != repo);
+            hints.push_front((repo.to_owned(), dir.clone()));
+            hints.truncate(64);
+            return Ok(dir);
+        }
+    }
+    bail!("No clone of {repo} in configured roots")
 }
 
 fn expand(template: &str, values: &[(&str, &str)]) -> Result<String> {
@@ -456,6 +500,105 @@ mod tests {
         let card = json!({"repo":"ORG/Repo"});
         assert_eq!(clone_path(&settings, &card)?, root.path().join("別の場所"));
         assert!(clone_path(&settings, &json!({"repo":"missing/repo"})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn conventional_worktree_skips_directory_enumeration() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("project");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join(".git"), "gitdir: ../worktrees/project")?;
+        let mut probes = Vec::new();
+        let found = find_clone(
+            [root.path()].into_iter(),
+            "org/project",
+            |_| panic!("a direct match should not read the directory"),
+            |path| {
+                probes.push(path.to_owned());
+                Some("org/project".to_owned())
+            },
+        )?;
+        assert_eq!(found, dir);
+        assert_eq!(probes, [dir]);
+        assert_eq!(
+            clone_path(&json!({"roots":[root.path()]}), &json!({"kind":"request"}))?,
+            root.path()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn renamed_hint_rechecks_origin_and_respects_current_roots() -> Result<()> {
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let roots = [first.path(), second.path()];
+        let fork = first.path().join("widget");
+        fs::create_dir_all(fork.join(".git"))?;
+        for n in 0..50 {
+            fs::create_dir_all(first.path().join(format!("copy-{n}")).join(".git"))?;
+        }
+        // Pick the last candidate on the first pass without depending on
+        // read_dir returning the same order twice.
+        let search = |roots: &[&Path], target: Option<&Path>| {
+            let mut probes = Vec::new();
+            let found = find_clone(
+                roots.iter().copied(),
+                "org/widget",
+                |root| fs::read_dir(root),
+                |path| {
+                    probes.push(path.to_owned());
+                    let hit = target.map_or(probes.len() == 51, |p| p == path);
+                    let repo = if hit { "org/widget" } else { "other/widget" };
+                    Some(repo.to_owned())
+                },
+            );
+            (found, probes)
+        };
+        let (initial, probes) = search(&roots, None);
+        let renamed = initial?;
+        assert_eq!(probes.len(), 51);
+        let (found, next) = search(&roots, Some(&renamed));
+        assert_eq!(found?, renamed);
+        assert_eq!(next, [fork, renamed.clone()]);
+        assert!(search(&roots[1..], Some(&renamed)).0.is_err());
+        assert!(search(&roots, Some(Path::new("no match"))).0.is_err());
+        assert_eq!(search(&roots, Some(&renamed)).0?, renamed);
+        fs::rename(renamed.join(".git"), renamed.join("old-git"))?;
+        let (found, probes) = search(&roots, Some(&renamed));
+        assert!(found.is_err());
+        assert!(!probes.contains(&renamed));
+        Ok(())
+    }
+
+    #[test]
+    fn case_insensitive_name_precedes_renamed_hint_in_root_order() -> Result<()> {
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let roots = [first.path(), second.path()];
+        let search = || {
+            find_clone(
+                roots.into_iter(),
+                "org/example",
+                |root| fs::read_dir(root),
+                |_| Some("org/example".into()),
+            )
+        };
+        let renamed = first.path().join("renamed");
+        fs::create_dir_all(renamed.join(".git"))?;
+        assert_eq!(search()?, renamed);
+        let direct = second.path().join("example");
+        fs::create_dir_all(direct.join(".git"))?;
+        assert_eq!(search()?, direct);
+        fs::create_dir_all(first.path().join("Example/.git"))?;
+        let found = search()?;
+        assert_eq!(found.parent(), Some(first.path()));
+        assert!(
+            found
+                .file_name()
+                .unwrap()
+                .eq_ignore_ascii_case(OsStr::new("example"))
+        );
         Ok(())
     }
 
