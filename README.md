@@ -198,6 +198,8 @@ Open **Agents** to see sessions grouped by computer. Peglane registers the sessi
 
 Each Codex conversation with its own ID appears separately, even when several conversations share a process. Ending one leaves the others connected.
 
+If Codex omits the conversation ID, Peglane keeps the MCP connection tied to its original run. If that run ends or Peglane cannot tell which conversation is calling, it reports the problem before changing a card. Reconnect MCP from the intended conversation. After a daemon restart, the host may need to supply the conversation ID again.
+
 MCP can list tools and answer `ping` while it registers the session. The first tool that needs the daemon waits for registration to finish.
 
 To diagnose a slow `peglane status`, start the daemon with `PEGLANE_TRACE_STATUS=1` in its environment. For `whoami` requests, including MCP registration, the daemon writes a local sequence number, elapsed microseconds and stage names to standard error. Follow the same `seq` from `Received` through `WaitingForState`, `ResolvingSession` and `WritingReply` to `ReplyWritten` or `WriteFailed`. Tracing omits request contents and drops entries if its queue fills. Restart the daemon without the variable to turn it off.

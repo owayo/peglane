@@ -1,5 +1,5 @@
 //! 実行中のプロセス情報はこの PC にだけ保管し、再開時はセッション ID だけ引き継ぐ。
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -69,11 +69,20 @@ fn process_provider(process: &sysinfo::Process) -> Option<&'static str> {
     }
 }
 
+// The MCP server opens a fresh IPC connection per tool call. Its process,
+// unlike the parent Codex process, can be specific to one conversation.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct McpPeer {
+    pid: u32,
+    started: u64,
+}
+
 #[derive(Clone, Copy)]
 struct Caller {
     pid: u32,
     started: u64,
     provider: &'static str,
+    bridge: Option<McpPeer>,
 }
 
 impl Caller {
@@ -87,6 +96,10 @@ impl Caller {
             pid: peer,
             started: 0,
             provider: hint.and_then(provider).unwrap_or("human"),
+            bridge: (!hook && params.get("clientInfo").is_some()).then_some(McpPeer {
+                pid: peer,
+                started: 0,
+            }),
         };
         let mut pid = Pid::from_u32(peer);
         let mut child_started = u64::MAX;
@@ -100,6 +113,11 @@ impl Caller {
                 break;
             }
             child_started = process.start_time();
+            if depth == 0
+                && let Some(bridge) = &mut fallback.bridge
+            {
+                bridge.started = child_started;
+            }
             // 端末のコマンドは呼び出すたびに PID が変わるため、親シェルで同じ実行を識別する。
             if depth < 2 {
                 fallback.pid = pid.as_u32();
@@ -112,6 +130,7 @@ impl Caller {
                     pid: pid.as_u32(),
                     started: child_started,
                     provider,
+                    bridge: fallback.bridge,
                 };
             }
             let Some(parent) = process.parent() else {
@@ -136,6 +155,12 @@ impl Caller {
 #[derive(Default)]
 pub struct Sessions {
     live: BTreeMap<String, Value>,
+    // Keep the binding until the peer exits, even if the run ends. None
+    // means this peer has served multiple runs and needs an explicit ID.
+    mcp_runs: BTreeMap<McpPeer, Option<String>>,
+    // A CLI status probe can run before MCP connects. Only these fresh,
+    // unnamed runs may be adopted without an explicit conversation ID.
+    status_only: BTreeSet<String>,
     pending_worktrees: BTreeMap<String, Uuid>,
     checked: Option<Instant>,
 }
@@ -189,9 +214,15 @@ impl Sessions {
         peer: u32,
         settings: &Value,
         params: &Value,
-        hook: bool,
+        method: &str,
     ) -> (Value, Option<Uuid>) {
-        let mut actor = self.bind(Caller::identify(peer, params, hook), settings, params, hook);
+        let hook = method == "hook";
+        let mut actor = self.bind(
+            Caller::identify(peer, params, hook),
+            settings,
+            params,
+            method,
+        );
         let request = self.request_worktree(&mut actor, params, hook);
         (actor, request)
     }
@@ -251,7 +282,92 @@ impl Sessions {
         false
     }
 
-    fn bind(&mut self, caller: Caller, settings: &Value, params: &Value, hook: bool) -> Value {
+    fn select(
+        &self,
+        caller: Caller,
+        session: Option<&str>,
+        run: Option<&str>,
+        ending: bool,
+    ) -> Result<Option<&Value>, &'static str> {
+        const AMBIGUOUS: &str =
+            "Cannot identify this Codex conversation. Provide a conversation ID or reconnect MCP.";
+        const ENDED: &str = "The Codex run for this MCP connection ended. Reconnect MCP.";
+        let mut existing = self.live.values().filter(|h| caller.matches(h));
+        let reservation = run
+            .and_then(|id| self.live.get(id))
+            .filter(|h| h["state"] == "starting" && h["provider"] == caller.provider);
+        let current = if let Some(id) = session {
+            let mut named = existing.clone().filter(|h| h["session"] == id);
+            let first = named.next();
+            if caller.provider == "codex" && named.next().is_some() {
+                return Err(AMBIGUOUS);
+            }
+            first
+        } else {
+            None
+        };
+        if caller.provider == "codex" && ending {
+            // A delayed end must not consume a provisional run or its successor.
+            return Ok(reservation
+                .or(current)
+                .filter(|h| run.is_none_or(|id| h["run_id"] == id)));
+        }
+        if let Some(holder) = reservation.or(current) {
+            return Ok(Some(holder));
+        }
+        if caller.provider != "codex" {
+            return Ok(existing.next());
+        }
+        if let Some(peer) = caller.bridge {
+            let binding = self.mcp_runs.get(&peer);
+            if session.is_some() {
+                // A newly supplied thread ID may name this bridge's own run.
+                return Ok(binding
+                    .and_then(Option::as_ref)
+                    .and_then(|id| self.live.get(id))
+                    .filter(|h| caller.matches(h) && h["session"] == h["run_id"]));
+            }
+            let id = match binding {
+                Some(Some(id)) if run.is_none_or(|r| r == id.as_str()) => id.as_str(),
+                Some(_) => return Err(AMBIGUOUS),
+                None => match run {
+                    // A launch ID may be inherited by another bridge in the same host.
+                    Some(id) if self.mcp_runs.values().any(|r| r.as_deref() == Some(id)) => {
+                        return Err(AMBIGUOUS);
+                    }
+                    Some(id) => id,
+                    None => {
+                        let Some(only) = existing.next() else {
+                            return Ok(None);
+                        };
+                        if existing.next().is_some()
+                            || !only["run_id"]
+                                .as_str()
+                                .is_some_and(|id| self.status_only.contains(id))
+                        {
+                            return Err(AMBIGUOUS);
+                        }
+                        return Ok(Some(only));
+                    }
+                },
+            };
+            return self
+                .live
+                .get(id)
+                .filter(|h| caller.matches(h))
+                .map(Some)
+                .ok_or(ENDED);
+        }
+        let mut candidates = existing.filter(|h| session.is_none() || h["session"] == h["run_id"]);
+        let first = candidates.next();
+        if candidates.next().is_some() {
+            return Err(AMBIGUOUS);
+        }
+        Ok(first)
+    }
+
+    fn bind(&mut self, caller: Caller, settings: &Value, params: &Value, method: &str) -> Value {
+        let hook = method == "hook";
         let event = if hook { params["event"].as_str() } else { None };
         let is_codex = caller.provider == "codex";
         let thread = is_codex.then(|| nonempty(&params["thread_id"])).flatten();
@@ -261,26 +377,21 @@ impl Sessions {
             thread
         };
         let run = nonempty(&params["run_id"]);
+        if is_codex && caller.bridge.is_some_and(|peer| peer.started == 0) {
+            return json!({"session_error":"Cannot identify the Codex MCP process. Reconnect MCP."});
+        }
         if session.is_some_and(|id| self.occupied(caller, id, run)) {
             let mut rejected = new_holder(settings, caller.provider);
             rejected["state"] = json!("interrupted");
             rejected["session_conflict"] = json!(true);
             return rejected;
         }
-        let reservation = run
-            .and_then(|id| self.live.get(id))
-            .filter(|h| h["state"] == "starting" && h["provider"] == caller.provider);
-        let mut existing = self.live.values().filter(|h| caller.matches(h));
-        let current = session.and_then(|id| existing.clone().find(|h| h["session"] == id));
-        let mut holder = reservation
-            .or(current)
-            .or_else(|| {
-                existing.find(|h| {
-                    // Codex can host multiple conversations in one process.
-                    // A hook's session_id identifies one even without thread_id.
-                    !is_codex || session.is_none() || h["session"] == h["run_id"]
-                })
-            })
+        let selected = match self.select(caller, session, run, event == Some("SessionEnd")) {
+            Ok(holder) => holder,
+            Err(reason) => return json!({"session_error":reason}),
+        };
+        let fresh = selected.is_none();
+        let mut holder = selected
             .cloned()
             .unwrap_or_else(|| new_holder(settings, caller.provider));
         holder["node"] = settings["name"].clone();
@@ -306,6 +417,28 @@ impl Sessions {
         if holder["state"] == "interrupted" {
             self.remove(&id);
         } else {
+            if is_codex
+                && method == "whoami"
+                && caller.bridge.is_none()
+                && session.is_none()
+                && run.is_none()
+            {
+                if fresh {
+                    self.status_only.insert(id.clone());
+                }
+            } else {
+                self.status_only.remove(&id);
+            }
+            if is_codex && let Some(peer) = caller.bridge {
+                self.mcp_runs
+                    .entry(peer)
+                    .and_modify(|bound| {
+                        if bound.as_deref() != Some(id.as_str()) {
+                            *bound = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(id.clone()));
+            }
             self.live.insert(id, holder.clone());
         }
         holder
@@ -317,6 +450,7 @@ impl Sessions {
 
     pub fn remove(&mut self, run_id: &str) {
         self.pending_worktrees.remove(run_id);
+        self.status_only.remove(run_id);
         self.live.remove(run_id);
     }
 
@@ -353,7 +487,12 @@ impl Sessions {
             .is_none_or(|last| last.elapsed() >= PROCESS_INTERVAL)
             .then(|| {
                 self.checked = Some(Instant::now());
-                let pids: Vec<_> = self.live.values().filter_map(pid).collect();
+                let pids: Vec<_> = self
+                    .live
+                    .values()
+                    .filter_map(pid)
+                    .chain(self.mcp_runs.keys().map(|peer| Pid::from_u32(peer.pid)))
+                    .collect();
                 if pids.is_empty() {
                     None
                 } else {
@@ -361,6 +500,10 @@ impl Sessions {
                 }
             })
             .flatten();
+        if let Some(system) = &processes {
+            self.mcp_runs
+                .retain(|peer, _| same_process(system, Pid::from_u32(peer.pid), peer.started));
+        }
         let mut expired = Vec::new();
         self.live.retain(|run, holder| {
             let keep = if holder["state"] == "starting" {
@@ -373,6 +516,7 @@ impl Sessions {
                 true
             };
             if !keep {
+                self.status_only.remove(run);
                 self.pending_worktrees.remove(run);
                 holder["state"] = json!("interrupted");
                 expired.push(holder.clone());
@@ -380,6 +524,12 @@ impl Sessions {
             keep
         });
         expired
+    }
+}
+
+impl Sessions {
+    pub fn iter(&self) -> impl Iterator<Item = &Value> {
+        self.live.values()
     }
 }
 
@@ -391,12 +541,16 @@ fn pid(holder: &Value) -> Option<Pid> {
 
 fn alive(system: &System, holder: &Value) -> bool {
     pid(holder)
-        .and_then(|id| system.process(id))
-        .is_some_and(|p| {
-            p.start_time() != 0
-                && holder["started"] == p.start_time()
-                && !matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie)
-        })
+        .zip(holder["started"].as_u64())
+        .is_some_and(|(id, started)| same_process(system, id, started))
+}
+
+fn same_process(system: &System, id: Pid, started: u64) -> bool {
+    system.process(id).is_some_and(|p| {
+        p.start_time() != 0
+            && started == p.start_time()
+            && !matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie)
+    })
 }
 
 #[cfg(test)]
@@ -407,7 +561,133 @@ mod tests {
         pid: 17,
         started: 100,
         provider: "codex",
+        bridge: None,
     };
+
+    const MCP: Caller = bridge(21, 101);
+
+    const fn bridge(pid: u32, started: u64) -> Caller {
+        Caller {
+            bridge: Some(McpPeer { pid, started }),
+            ..AGENT
+        }
+    }
+
+    fn codex_hook(sessions: &mut Sessions, event: &str, id: &str) -> Value {
+        sessions.bind(
+            AGENT,
+            &Value::Null,
+            &json!({"event":event, "session_id":id}),
+            "hook",
+        )
+    }
+
+    #[test]
+    fn only_a_fresh_cli_status_can_be_adopted_by_the_first_bridge() {
+        let mut sessions = Sessions::default();
+        let probe = sessions.bind(AGENT, &Value::Null, &Value::Null, "whoami");
+        let connect =
+            |s: &mut Sessions, caller| s.bind(caller, &Value::Null, &Value::Null, "whoami");
+        assert_eq!(connect(&mut sessions, MCP), probe);
+        assert!(connect(&mut sessions, bridge(22, 101))["session_error"].is_string());
+
+        let mut restored = Sessions::default();
+        restored.restore(&probe);
+        assert!(connect(&mut restored, MCP)["session_error"].is_string());
+        let mut used = Sessions::default();
+        connect(&mut used, AGENT);
+        used.bind(AGENT, &Value::Null, &Value::Null, "task_claim");
+        connect(&mut used, AGENT);
+        assert!(connect(&mut used, MCP)["session_error"].is_string());
+    }
+
+    #[test]
+    fn codex_bridge_follows_its_run_as_hooks_identify_and_end_conversations() {
+        let mut sessions = Sessions::default();
+        let call = |s: &mut Sessions| s.bind(MCP, &Value::Null, &Value::Null, "whoami");
+        let provisional = call(&mut sessions);
+        codex_hook(&mut sessions, "SessionEnd", "old");
+        assert_eq!(call(&mut sessions), provisional);
+        let first = codex_hook(&mut sessions, "SessionStart", "A");
+        assert_eq!(first["run_id"], provisional["run_id"]);
+        codex_hook(&mut sessions, "SessionStart", "B");
+        assert_eq!(call(&mut sessions), first);
+        codex_hook(&mut sessions, "SessionEnd", "B");
+        assert_eq!(call(&mut sessions), first);
+        let other = codex_hook(&mut sessions, "SessionStart", "B");
+        codex_hook(&mut sessions, "SessionEnd", "A");
+        let rejected = call(&mut sessions);
+        assert!(
+            rejected["session_error"]
+                .as_str()
+                .unwrap()
+                .contains("ended")
+        );
+        assert!(rejected["run_id"].is_null());
+        assert_eq!(sessions.list(), [other]);
+        let resumed = codex_hook(&mut sessions, "SessionStart", "A");
+        let late = json!({"event":"SessionEnd", "session_id":"A", "run_id":first["run_id"]});
+        sessions.bind(AGENT, &Value::Null, &late, "hook");
+        assert!(sessions.list().contains(&resumed));
+        assert!(call(&mut sessions)["session_error"].is_string());
+    }
+
+    #[test]
+    fn codex_bridge_never_guesses_from_the_host_or_a_recycled_peer_pid() {
+        let mut sessions = Sessions::default();
+        let first = codex_hook(&mut sessions, "SessionStart", "A");
+        let call = |s: &mut Sessions, caller| s.bind(caller, &Value::Null, &Value::Null, "whoami");
+        assert!(call(&mut sessions, MCP)["session_error"].is_string());
+        let explicit = json!({"thread_id":"A"});
+        assert_eq!(sessions.bind(MCP, &Value::Null, &explicit, "whoami"), first);
+        let second = codex_hook(&mut sessions, "SessionStart", "B");
+        let before = sessions.list();
+        for caller in [
+            AGENT,
+            bridge(22, 101),
+            bridge(21, 102),
+            bridge(21, 0),
+            Caller {
+                started: 102,
+                ..MCP
+            },
+        ] {
+            assert!(call(&mut sessions, caller)["session_error"].is_string());
+        }
+        assert_eq!(sessions.list(), before);
+        assert_eq!(call(&mut sessions, MCP), first);
+        assert_eq!(
+            sessions.bind(MCP, &Value::Null, &json!({"thread_id":"B"}), "whoami"),
+            second
+        );
+        codex_hook(&mut sessions, "SessionEnd", "B");
+        assert!(call(&mut sessions, MCP)["session_error"].is_string());
+        assert_eq!(sessions.bind(MCP, &Value::Null, &explicit, "whoami"), first);
+    }
+
+    #[test]
+    fn codex_bridge_can_bind_a_reservation_and_only_name_its_own_provisional_run() {
+        let mut sessions = Sessions::default();
+        let reserved = new_holder(&Value::Null, "codex");
+        sessions.restore(&reserved);
+        let params = json!({"run_id": reserved["run_id"]});
+        let first = sessions.bind(MCP, &Value::Null, &params, "whoami");
+        assert_eq!(first["run_id"], reserved["run_id"]);
+        let other = bridge(22, 101);
+        assert!(sessions.bind(other, &Value::Null, &params, "whoami")["session_error"].is_string());
+        let second = sessions.bind(other, &Value::Null, &json!({"thread_id":"B"}), "whoami");
+        assert_ne!(second["run_id"], first["run_id"]);
+        let named = sessions.bind(MCP, &Value::Null, &json!({"thread_id":"A"}), "whoami");
+        assert_eq!(named["run_id"], first["run_id"]);
+        assert_eq!(
+            sessions.bind(MCP, &Value::Null, &Value::Null, "whoami"),
+            named
+        );
+        assert_eq!(
+            sessions.bind(other, &Value::Null, &Value::Null, "whoami"),
+            second
+        );
+    }
 
     #[test]
     fn restores_unfinished_runs_in_card_order() -> anyhow::Result<()> {
@@ -462,27 +742,27 @@ mod tests {
     fn hooks_reuse_runs_until_exit_and_recover_conversations() {
         let mut sessions = Sessions::default();
         let settings = json!({"node_id":"local","name":"Desk","os":"windows"});
-        let first = sessions.bind(AGENT, &settings, &Value::Null, false);
+        let first = sessions.bind(AGENT, &settings, &Value::Null, "whoami");
         assert_eq!(first["session"], first["run_id"]);
         let hook = |s: &mut Sessions, event: &str| {
             s.bind(
                 AGENT,
                 &settings,
                 &json!({"event":event,"session_id":"chat"}),
-                true,
+                "hook",
             )
         };
         let started = hook(&mut sessions, "SessionStart");
         assert_eq!(started["run_id"], first["run_id"]);
         assert_eq!(started["session"], "chat");
         assert_eq!(
-            sessions.bind(AGENT, &settings, &Value::Null, false)["run_id"],
+            sessions.bind(AGENT, &settings, &Value::Null, "whoami")["run_id"],
             started["run_id"]
         );
         assert_eq!(sessions.list(), [started]);
         assert_eq!(hook(&mut sessions, "Stop")["state"], "waiting");
         assert_eq!(
-            sessions.bind(AGENT, &settings, &Value::Null, false)["state"],
+            sessions.bind(AGENT, &settings, &Value::Null, "whoami")["state"],
             "waiting"
         );
         assert_eq!(hook(&mut sessions, "UserPromptSubmit")["state"], "active");
@@ -497,13 +777,13 @@ mod tests {
     fn codex_hooks_keep_sessions_in_one_process_separate_with_or_without_thread_id() {
         for with_thread_id in [false, true] {
             let mut sessions = Sessions::default();
-            let provisional = sessions.bind(AGENT, &Value::Null, &Value::Null, false);
+            let provisional = sessions.bind(AGENT, &Value::Null, &Value::Null, "whoami");
             let hook = |s: &mut Sessions, event: &str, id: &str| {
                 let mut params = json!({"event": event, "session_id": id});
                 if with_thread_id {
                     params["thread_id"] = json!(id);
                 }
-                s.bind(AGENT, &Value::Null, &params, true)
+                s.bind(AGENT, &Value::Null, &params, "hook")
             };
 
             let first = hook(&mut sessions, "SessionStart", "A");
@@ -535,7 +815,7 @@ mod tests {
                 caller,
                 &Value::Null,
                 &json!({"event":"SessionStart","session_id":id}),
-                true,
+                "hook",
             )
         };
         let first = start("A");
@@ -556,10 +836,10 @@ mod tests {
             ..AGENT
         };
         assert_ne!(
-            sessions.bind(other, &Value::Null, &params, false)["run_id"],
+            sessions.bind(other, &Value::Null, &params, "whoami")["run_id"],
             params["run_id"]
         );
-        let matched = sessions.bind(AGENT, &Value::Null, &params, false);
+        let matched = sessions.bind(AGENT, &Value::Null, &params, "whoami");
         assert_eq!(matched["run_id"], params["run_id"]);
         assert_eq!(matched["state"], "active");
         let reused = Caller {
@@ -567,7 +847,7 @@ mod tests {
             ..AGENT
         };
         assert_ne!(
-            sessions.bind(reused, &Value::Null, &params, false)["run_id"],
+            sessions.bind(reused, &Value::Null, &params, "whoami")["run_id"],
             params["run_id"]
         );
     }
@@ -605,15 +885,15 @@ mod tests {
         };
         let mut sessions = Sessions::default();
         let hook = json!({"event":"SessionStart","session_id":"chat"});
-        let active = sessions.bind(owner, &Value::Null, &hook, true);
-        let rejected = sessions.bind(AGENT, &Value::Null, &hook, true);
+        let active = sessions.bind(owner, &Value::Null, &hook, "hook");
+        let rejected = sessions.bind(AGENT, &Value::Null, &hook, "hook");
         assert_eq!(rejected["session_conflict"], true);
         assert_eq!(sessions.list(), std::slice::from_ref(&active));
         sessions
             .live
             .get_mut(active["run_id"].as_str().unwrap())
             .unwrap()["started"] = json!(1);
-        let resumed = sessions.bind(AGENT, &Value::Null, &hook, true);
+        let resumed = sessions.bind(AGENT, &Value::Null, &hook, "hook");
         assert_ne!(resumed["run_id"], active["run_id"]);
         assert_eq!(resumed["session"], "chat");
         assert_eq!(sessions.list(), [resumed]);
@@ -633,7 +913,7 @@ mod tests {
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
-            let (result, _) = sessions.resolve(client.id(), &Value::Null, &Value::Null, false);
+            let (result, _) = sessions.resolve(client.id(), &Value::Null, &Value::Null, "whoami");
             assert!(client.wait().unwrap().success());
             result
         };

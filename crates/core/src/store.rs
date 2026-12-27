@@ -54,13 +54,16 @@ const HOOK_CARDS: &str = "
             AND json_extract(value, '$.created_feed') IS NOT NULL
     ) ORDER BY id";
 
-// A resumed conversation matches a holder by session, a provisional
-// identity by run. UNION deduplicates cards with more than one role.
+// Keep each holder lookup on a two-column index. UNION deduplicates
+// matches across run, session, creator and losing claims.
 const REBIND_IDS: &str = "
     SELECT id FROM cards
     WHERE json_extract(value, '$.holder.node_id') = ?1
-      AND (json_extract(value, '$.holder.run_id') = ?2
-           OR json_extract(value, '$.holder.session') = ?3)
+      AND json_extract(value, '$.holder.run_id') = ?2
+    UNION
+    SELECT id FROM cards
+    WHERE json_extract(value, '$.holder.node_id') = ?1
+      AND json_extract(value, '$.holder.session') = ?3
     UNION
     SELECT id FROM cards
     WHERE json_extract(value, '$.creator.node_id') = ?1
@@ -77,6 +80,13 @@ const REBIND_IDS: &str = "
             AND json_extract(claimant.value, '$.run_id') = ?2
             AND json_extract(claimant.value, '$.session') = ?2
       )
+    ORDER BY id";
+
+// Expiry historically matches launch reservations by run alone.
+const STARTING_IDS: &str = "
+    SELECT id FROM cards
+    WHERE json_extract(value, '$.holder.state') = 'starting'
+      AND json_extract(value, '$.holder.run_id') = ?1
     ORDER BY id";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -168,6 +178,12 @@ impl Store {
                 json_extract(value, '$.holder.node_id'), json_extract(value, '$.holder.run_id'),
                 json_extract(value, '$.holder.session'), id
              ) WHERE json_extract(value, '$.holder.node_id') IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS rebind_session ON cards (
+                json_extract(value, '$.holder.node_id'), json_extract(value, '$.holder.session'), id
+             ) WHERE json_extract(value, '$.holder.session') IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS starting_run ON cards (
+                json_extract(value, '$.holder.run_id'), id
+             ) WHERE json_extract(value, '$.holder.state') = 'starting';
              CREATE INDEX IF NOT EXISTS rebind_creator ON cards (
                 json_extract(value, '$.creator.node_id'), json_extract(value, '$.creator.run_id'),
                 json_extract(value, '$.creator.session'), id
@@ -344,15 +360,24 @@ impl Store {
         if actor["node_id"] != self.clock.node {
             return Ok(Vec::new());
         }
-        let mut stmt = self.db.prepare_cached(REBIND_IDS)?;
-        let ids = stmt.query_map(
+        self.cards_by_id_query(
+            REBIND_IDS,
             params![
                 self.clock.node,
                 actor["run_id"].as_str(),
                 actor["session"].as_str()
             ],
-            |row| row.get::<_, String>(0),
-        )?;
+        )
+    }
+
+    /// A normal process exit must not cancel an active claim.
+    pub fn starting_cards(&self, run_id: &str) -> Result<Vec<Value>> {
+        self.cards_by_id_query(STARTING_IDS, [run_id])
+    }
+
+    fn cards_by_id_query(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Value>> {
+        let mut stmt = self.db.prepare_cached(sql)?;
+        let ids = stmt.query_map(params, |row| row.get::<_, String>(0))?;
         let mut cards = Vec::new();
         for id in ids {
             if let Some(card) = self.get(&id?)? {
@@ -721,18 +746,110 @@ mod tests {
     #[test]
     fn session_rebind_uses_indexes_for_unrelated_cards() -> Result<()> {
         let store = memory("one")?;
-        let sql = format!("EXPLAIN QUERY PLAN {REBIND_IDS}");
-        let mut stmt = store.db.prepare(&sql)?;
-        let plan = stmt
-            .query_map(["one", "run", "chat"], |row| row.get::<_, String>(3))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for index in ["rebind_holder", "rebind_creator", "rebind_conflict"] {
+        let explain = |query: &str, values: &[&str]| -> Result<Vec<String>> {
+            let sql = format!("EXPLAIN QUERY PLAN {query}");
+            let mut stmt = store.db.prepare(&sql)?;
+            Ok(stmt
+                .query_map(rusqlite::params_from_iter(values), |row| row.get(3))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let plan = explain(REBIND_IDS, &["one", "run", "chat"])?;
+        // A lookup on node_id alone still scans every holder on the same PC.
+        for (index, keys) in [
+            ("rebind_holder", 2),
+            ("rebind_session", 2),
+            ("rebind_creator", 3),
+            ("rebind_conflict", 1),
+        ] {
             assert!(
-                plan.iter()
-                    .any(|line| line.starts_with("SEARCH cards ") && line.contains(index)),
+                plan.iter().any(|line| line.starts_with("SEARCH cards ")
+                    && line.contains(index)
+                    && line.matches("=?").count() >= keys),
                 "{plan:?}"
             );
         }
+        let plan = explain(STARTING_IDS, &["run"])?;
+        assert!(
+            plan.iter().any(|line| line.starts_with("SEARCH cards ")
+                && line.contains("starting_run")
+                && line.contains("=?")),
+            "{plan:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rebind_matches_each_role_once_in_card_order() -> Result<()> {
+        let store = memory("one")?;
+        let actor = json!({"node_id":"one","run_id":"run","session":"chat"});
+        let provisional = json!({"node_id":"one","run_id":"run","session":"run"});
+        for (id, mut card) in [
+            (
+                "session",
+                json!({"holder":{"node_id":"one","run_id":"old","session":"chat"}}),
+            ),
+            (
+                "run",
+                json!({"holder":{"node_id":"one","run_id":"run","session":"other"}}),
+            ),
+            ("creator", json!({"creator":provisional})),
+            (
+                "loser",
+                json!({"conflict":true,"other_claimants":[provisional]}),
+            ),
+            (
+                "all",
+                json!({"holder":actor, "creator":provisional, "conflict":true,
+                "other_claimants":[provisional]}),
+            ),
+            (
+                "settled",
+                json!({"creator":actor,"conflict":true,"other_claimants":[actor]}),
+            ),
+            (
+                "remote",
+                json!({"holder":{"node_id":"two","run_id":"run","session":"chat"}}),
+            ),
+        ] {
+            card["id"] = json!(id);
+            store.db.execute(
+                "INSERT INTO cards (id, value) VALUES (?1, ?2)",
+                params![id, card.to_string()],
+            )?;
+        }
+        let ids = |actor: &Value| -> Result<Vec<String>> {
+            Ok(store
+                .rebind_candidates(actor)?
+                .iter()
+                .map(|c| c["id"].as_str().unwrap().to_owned())
+                .collect())
+        };
+        assert_eq!(ids(&actor)?, ["all", "creator", "loser", "run", "session"]);
+        assert_eq!(ids(&provisional)?, ["all", "run"]);
+        assert!(ids(&json!({"node_id":"two","run_id":"run","session":"chat"}))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_only_finds_starting_holders_by_run() -> Result<()> {
+        let store = memory("one")?;
+        for (id, run, state) in [
+            ("live", "run", "active"),
+            ("waiting", "run", "waiting"),
+            ("another", "other", "starting"),
+            ("starting", "run", "starting"),
+        ] {
+            // Older reservations may only have a run ID.
+            let card = json!({"id":id,"holder":{"run_id":run,"state":state}});
+            store.db.execute(
+                "INSERT INTO cards (id, value) VALUES (?1, ?2)",
+                params![id, card.to_string()],
+            )?;
+        }
+        let starting = store.starting_cards("run")?;
+        assert_eq!(starting.len(), 1);
+        assert_eq!(starting[0]["id"], "starting");
+        assert!(store.starting_cards("unknown")?.is_empty());
         Ok(())
     }
 
