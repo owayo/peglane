@@ -117,6 +117,19 @@ struct Event {
     action: Value,
 }
 
+// Include events beyond a replication gap, even before they affect a card.
+const LATEST_STAMP: &str =
+    "SELECT millis, counter FROM events ORDER BY millis DESC, counter DESC LIMIT 1";
+
+// The first valid holder in card order wins when several cards share a run.
+const RESTORE_HOLDERS: &str = "
+    SELECT value -> '$.holder' FROM cards
+    LEFT JOIN ended_runs ON ended_runs.node = ?1
+        AND ended_runs.run_id = json_extract(value, '$.holder.run_id')
+    WHERE json_extract(value, '$.holder.node_id') = ?1
+      AND ended_runs.run_id IS NULL
+    ORDER BY id";
+
 #[derive(Default)]
 struct Revisions {
     cards: u64,
@@ -144,6 +157,7 @@ impl Store {
              ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS card_history
                 ON events (card, millis, counter, node, seq);
+             CREATE INDEX IF NOT EXISTS event_clock ON events (millis, counter);
              CREATE TABLE IF NOT EXISTS received (
                 node TEXT PRIMARY KEY, seq INTEGER NOT NULL
              );
@@ -208,11 +222,7 @@ impl Store {
         // Keep ticking beyond the last event even after a clock rollback or a
         // restart following a sync with a machine whose clock is ahead.
         let (millis, counter) = db
-            .query_row(
-                "SELECT millis, counter FROM events ORDER BY millis DESC, counter DESC LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .query_row(LATEST_STAMP, [], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?
             .unwrap_or_default();
         Ok(Self {
@@ -242,6 +252,12 @@ impl Store {
             params![self.clock.node, run_id],
             |row| row.get(0),
         )?)
+    }
+
+    /// Read only local holders without an end marker. The session manager
+    /// still validates each holder before restoring the run.
+    pub fn restorable_holders(&self) -> Result<Vec<Value>> {
+        self.query_cards(RESTORE_HOLDERS, [&self.clock.node])
     }
 
     pub fn stamp(&mut self) -> Stamp {
@@ -1211,6 +1227,68 @@ mod tests {
         assert!(dest.apply(json!([forged])).is_err());
         dest.apply(next)?;
         assert_eq!(dest.cards()?, source.cards()?);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_queries_use_clock_and_holder_indexes() -> Result<()> {
+        let store = memory("one")?;
+        let explain = |sql: &str, args: &[&str]| -> Result<Vec<String>> {
+            let mut stmt = store.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            Ok(stmt
+                .query_map(rusqlite::params_from_iter(args), |row| row.get(3))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let clock = explain(LATEST_STAMP, &[])?;
+        assert!(
+            clock.iter().any(|line| line.contains("event_clock")),
+            "{clock:?}"
+        );
+        assert!(
+            !clock.iter().any(|line| line.contains("TEMP B-TREE")),
+            "{clock:?}"
+        );
+        let holders = explain(RESTORE_HOLDERS, &["one"])?;
+        assert!(
+            holders
+                .iter()
+                .any(|line| line.starts_with("SEARCH cards ") && line.contains("rebind_holder")),
+            "{holders:?}"
+        );
+        assert!(
+            holders
+                .iter()
+                .any(|line| line.starts_with("SEARCH ended_runs ")
+                    && line.contains("node=? AND run_id=?")),
+            "{holders:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clock_includes_events_beyond_a_gap_when_upgrading() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.sqlite");
+        let millis = Utc::now().timestamp_millis() + 86_400_000;
+        {
+            let mut store = Store::open(&path, "local")?;
+            // Simulate a database created before the clock index was added.
+            store.db.execute_batch("DROP INDEX event_clock")?;
+            let event = |seq: i64, time: i64, counter: u32| {
+                json!({"stamp":{"node":"peer","millis":time,"counter":counter},
+                    "seq":seq,"card":"R1","action":create("Hello")})
+            };
+            store.apply(json!([
+                event(3, millis, 8),
+                event(1, millis, 2),
+                event(4, millis - 1, 999)
+            ]))?;
+            assert_eq!(store.summary()?, json!({"peer":1}));
+        }
+        let mut store = Store::open(&path, "local")?;
+        let stamp = store.stamp();
+        assert_eq!((stamp.millis, stamp.counter), (millis, 9));
+        assert_eq!(store.summary()?, json!({"peer":1}));
         Ok(())
     }
 

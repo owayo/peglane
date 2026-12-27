@@ -322,13 +322,9 @@ impl Sessions {
 
     pub fn restore_claims(store: &peglane_core::Store, node_id: &str) -> anyhow::Result<Self> {
         let mut sessions = Self::default();
-        for card in store.cards()? {
-            let holder = &card["holder"];
-            if holder["node_id"] == node_id
-                && let Some(id) = nonempty(&holder["run_id"])
-                && !store.run_ended(id)?
-            {
-                sessions.restore(holder);
+        for holder in store.restorable_holders()? {
+            if holder["node_id"] == node_id {
+                sessions.restore(&holder);
             }
         }
         Ok(sessions)
@@ -412,6 +408,55 @@ mod tests {
         started: 100,
         provider: "codex",
     };
+
+    #[test]
+    fn restores_unfinished_runs_in_card_order() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.sqlite");
+        {
+            let mut store = peglane_core::Store::open(&path, "one")?;
+            for (number, run, state) in [
+                (5, "ended", "active"),
+                (6, "ended", "waiting"),
+                (4, "resumed", "active"),
+                (3, "resumed", "waiting"),
+                (2, "resumed", "interrupted"),
+                (7, "launch", "starting"),
+            ] {
+                let stamp = store.stamp();
+                store.append(
+                    &format!("gh:org/repo#{number}"),
+                    json!({"op":"claim", "base":0, "stamp":stamp, "fields":{"kind":"issue"},
+                        "holder":{"node_id":"one","run_id":run,"session":"chat","state":state,"provider":"codex"}}),
+                )?;
+            }
+            store.end_run("ended")?;
+        }
+        {
+            let mut remote = peglane_core::Store::open(&path, "two")?;
+            let stamp = remote.stamp();
+            remote.append(
+                "gh:org/repo#1",
+                json!({"op":"claim","base":0,"stamp":stamp,
+                "fields":{"kind":"issue"},"holder":{"node_id":"two","run_id":"other",
+                    "session":"chat","state":"active","provider":"codex"}}),
+            )?;
+            remote.end_run("resumed")?;
+        }
+        let store = peglane_core::Store::open(&path, "one")?;
+        assert!(
+            store
+                .restorable_holders()?
+                .iter()
+                .all(|h| h["node_id"] == "one" && h["run_id"] != "ended")
+        );
+        let sessions = Sessions::restore_claims(&store, "one")?;
+        assert_eq!(sessions.live.len(), 2);
+        // Ignore the interrupted card and retain the first valid holder by card ID.
+        assert_eq!(sessions.live["resumed"]["state"], "waiting");
+        assert_eq!(sessions.live["launch"]["state"], "starting");
+        Ok(())
+    }
 
     #[test]
     fn hooks_reuse_runs_until_exit_and_recover_conversations() {
