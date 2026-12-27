@@ -2,6 +2,7 @@
 //! across nodes, including events learned via a third computer.
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io,
     path::Path,
 };
 
@@ -148,6 +149,30 @@ const RESTORE_HOLDERS: &str = "
     WHERE json_extract(value, '$.holder.node_id') = ?1
       AND ended_runs.run_id IS NULL
     ORDER BY id";
+
+struct JsonBytes(usize);
+
+impl io::Write for JsonBytes {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Event {
+    // Both directions have the compact action JSON already. Count only the
+    // envelope, including escaped IDs, then replace its null placeholder.
+    fn encoded_len(&self, action: &str) -> serde_json::Result<usize> {
+        debug_assert!(self.action.is_null());
+        let mut size = JsonBytes(0);
+        serde_json::to_writer(&mut size, self)?;
+        Ok(size.0 - b"null".len() + action.len())
+    }
+}
 
 #[derive(Default)]
 struct Revisions {
@@ -329,7 +354,7 @@ impl Store {
                 card,
                 action,
             };
-            insert(&tx, &event, false)?;
+            insert_event(&tx, event, false)?;
         }
         materialize(tx, [self.clock.node.as_str()], &mut self.revisions)
     }
@@ -462,13 +487,18 @@ impl Store {
                     },
                     seq: row.get(0)?,
                     card: row.get(3)?,
-                    action: serde_json::from_str(&row.get::<_, String>(4)?)?,
+                    action: Value::Null,
                 };
-                bytes += serde_json::to_vec(&event)?.len() + 1;
+                let action = row.get_ref(4)?.as_str()?;
+                bytes += event.encoded_len(action)? + 1;
                 if bytes > MAX_DELTA {
                     break 'nodes;
                 }
-                events.push(serde_json::to_value(event)?);
+                // Skip parsing the first action of the next packet. Move each
+                // parsed action into the envelope instead of cloning its tree.
+                let mut value = serde_json::to_value(event)?;
+                value["action"] = serde_json::from_str(action)?;
+                events.push(value);
                 if events.len() >= MAX_EVENTS {
                     break 'nodes;
                 }
@@ -486,9 +516,10 @@ impl Store {
         let tx = self.db.transaction()?;
         let mut nodes = BTreeSet::new();
         for event in events {
-            insert(&tx, &event, event.stamp.node == next.node)?;
-            next.observe(&event.stamp);
-            nodes.insert(event.stamp.node);
+            let local_echo = event.stamp.node == next.node;
+            let stamp = insert_event(&tx, event, local_echo)?;
+            next.observe(&stamp);
+            nodes.insert(stamp.node);
         }
         materialize(tx, nodes.iter().map(String::as_str), &mut self.revisions)?;
         self.clock = next;
@@ -505,7 +536,7 @@ fn cursor(tx: &Transaction<'_>, node: &str) -> Result<i64> {
         .unwrap_or(0))
 }
 
-fn insert(tx: &Transaction<'_>, event: &Event, local_echo: bool) -> Result<()> {
+fn insert_event(tx: &Transaction<'_>, mut event: Event, local_echo: bool) -> Result<Stamp> {
     let stamp = &event.stamp;
     ensure!(
         !stamp.node.is_empty()
@@ -521,11 +552,11 @@ fn insert(tx: &Transaction<'_>, event: &Event, local_echo: bool) -> Result<()> {
             "claim and event clocks differ"
         );
     }
+    let encoded = serde_json::to_string(&event.action.take())?;
     ensure!(
-        serde_json::to_vec(event)?.len() <= MAX_EVENT,
+        event.encoded_len(&encoded)? <= MAX_EVENT,
         "event exceeds 16 MiB"
     );
-    let encoded = event.action.to_string();
     let changed = tx.execute(
         "INSERT INTO events (node, seq, millis, counter, card, action)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(node, seq) DO NOTHING",
@@ -555,7 +586,7 @@ fn insert(tx: &Transaction<'_>, event: &Event, local_echo: bool) -> Result<()> {
     } else {
         ensure!(!local_echo, "peer created an event under our node ID");
     }
-    Ok(())
+    Ok(event.stamp)
 }
 
 fn replay_action(card: &str, current: Option<Value>, action: &Value) -> Option<Value> {
@@ -1588,6 +1619,71 @@ mod tests {
         for id in [pr, issue] {
             assert_eq!(db.get(id)?.unwrap()["conflict"], true);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn replication_counts_escaped_bytes_and_preserves_the_wire_format() -> Result<()> {
+        let mut event = Event {
+            stamp: Stamp {
+                node: "node\"\\\t".into(),
+                millis: -1,
+                counter: u32::MAX,
+            },
+            seq: 1,
+            card: "R\n🪶".into(),
+            action: create("\"\\\n\u{0000}日本語"),
+        };
+        let bytes = serde_json::to_vec(&event)?;
+        let encoded = serde_json::to_string(&event.action.take())?;
+        assert_eq!(event.encoded_len(&encoded)?, bytes.len());
+
+        let original: Value = serde_json::from_slice(&bytes)?;
+        let mut store = memory("local")?;
+        store.apply(json!([original, original]))?;
+        assert_eq!(store.delta(&json!({}))?, json!([original]));
+        assert_eq!(store.summary()?, json!({"node\"\\\t":1}));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "allocates full-size replication packets"]
+    fn replication_limits_allow_exact_events_and_resume_without_partial_writes() -> Result<()> {
+        let event = |seq: i64, bytes: usize| {
+            let mut value = json!({"stamp":{"node":"source","millis":seq,"counter":0},
+                "seq":seq,"card":format!("R{seq}"),"action":create("🪶\n")});
+            value["action"]["padding"] = json!("");
+            let header = serde_json::to_vec(&value).unwrap().len();
+            value["action"]["padding"] = Value::String("x".repeat(bytes - header));
+            value
+        };
+        let mut source = memory("local")?;
+        let before = source.clock.clone();
+        let invalid = Value::Array(vec![event(1, 256), event(2, MAX_EVENT + 1)]);
+        assert!(
+            source
+                .apply(invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("16 MiB")
+        );
+        assert_eq!(source.clock, before);
+        assert_eq!(source.summary()?, json!({}));
+        assert!(source.cards()?.is_empty());
+
+        // The existing sender reserves both brackets and a separator per event.
+        source.apply(Value::Array(vec![
+            event(1, MAX_EVENT),
+            event(2, MAX_DELTA - MAX_EVENT - 4),
+        ]))?;
+        source.apply(Value::Array(vec![event(3, 256)]))?;
+        let packet = source.delta(&json!({}))?;
+        assert_eq!(serde_json::to_vec(&packet)?.len(), MAX_DELTA - 1);
+        let mut dest = memory("peer")?;
+        dest.apply(packet)?;
+        assert_eq!(dest.summary()?, json!({"source":2}));
+        dest.apply(source.delta(&dest.summary()?)?)?;
+        assert_eq!(dest.cards()?, source.cards()?);
         Ok(())
     }
 
