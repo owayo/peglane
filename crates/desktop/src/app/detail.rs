@@ -324,7 +324,7 @@ impl Screen {
 }
 
 // A peer cannot supply a URL scheme or command. Only open canonical GitHub paths.
-fn github_url(card: &Value) -> Option<String> {
+pub(super) fn github_url(card: &Value) -> Option<String> {
     let (owner, repo) = s(card, "repo").split_once('/')?;
     if ![owner, repo].iter().all(|part| {
         !matches!(*part, "" | "." | "..")

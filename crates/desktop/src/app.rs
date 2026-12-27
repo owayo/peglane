@@ -21,6 +21,7 @@ use std::{
 };
 
 mod board;
+mod closures;
 mod detail;
 mod forms;
 mod navigation;
@@ -363,6 +364,7 @@ struct Screen {
     disconnected: Option<String>,
     flash: Option<(&'static str, Instant)>,
     refreshed: Option<IssueRefresh>,
+    closures: closures::RecentClosures,
 }
 
 fn row() -> Div {
@@ -454,6 +456,7 @@ impl Screen {
             tray_error,
             flash: None,
             refreshed: None,
+            closures: Default::default(),
         }
     }
     fn navigate(&mut self, page: Page) {
@@ -536,11 +539,13 @@ impl Screen {
             self.flash = None;
             cx.notify();
         }
+        let mut cards_changed = false;
         while let Some((method, reply)) = self.worker.next_reply() {
             if method == "snapshot" {
                 match reply {
                     Ok(snapshot) => {
                         let reconnected = self.disconnected.take().is_some();
+                        let full = snapshot.get("cards").is_some();
                         let Some(snapshot) = snapshot_update(&mut self.data, snapshot, reconnected)
                         else {
                             continue;
@@ -572,6 +577,7 @@ impl Screen {
                         }
                         self.alerts = alerts;
                         self.data = snapshot;
+                        cards_changed |= full;
                         self.close_hidden_card();
                     }
                     Err(e) => self.disconnected = Some(e),
@@ -633,6 +639,12 @@ impl Screen {
                     Err(e) => self.error = Some(e),
                 }
             }
+            cx.notify();
+        }
+        // Midnight can pass without a new card revision.
+        let now = chrono::Local::now();
+        if cards_changed || self.closures.day != now.date_naive() {
+            self.closures = closures::RecentClosures::new(list(&self.data, "cards"), now);
             cx.notify();
         }
     }

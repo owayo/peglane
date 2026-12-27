@@ -148,6 +148,9 @@ impl Tool {
             .collect::<serde_json::Map<_, _>>();
         if self.name == "task_release" {
             properties["github_state"]["required"] = json!(["state"]);
+            properties["github_state"]["properties"]["closed_at"] = json!({
+                "type":"string","description":"GitHub Issue closedAt in RFC 3339 format, if known."
+            });
         }
         json!({
             "type":"object","properties":properties,
@@ -542,6 +545,16 @@ not json
         .unwrap();
         assert_eq!(denial["isError"], true);
         assert_eq!(denial["structuredContent"]["result"], "denied");
+    }
+
+    #[test]
+    fn completion_can_forward_a_verified_issue_closure_time() {
+        let mut args = json!({"card":"org/repo#3","generation":1,"completed":true,
+            "github_state":{"state":"closed","closed_at":"2026-12-26T10:32:53Z"}});
+        prepare("task_release", &mut args).unwrap();
+        assert_eq!(args["github_state"]["closed_at"], "2026-12-26T10:32:53Z");
+        args["github_state"]["closed_at"] = json!(12);
+        assert!(prepare("task_release", &mut args).is_err());
     }
 
     #[test]

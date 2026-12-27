@@ -53,6 +53,8 @@ pub(super) fn github_fields(repo: &str, number: u64, data: &Value) -> Value {
         fields["status"] = json!("done");
         if kind == "pr" {
             fields["merged"] = json!(true);
+        } else if let Some(at) = github::closed_at(data) {
+            fields["closed_at"] = json!(at);
         }
     }
     fields
