@@ -60,6 +60,61 @@ fn wait_for(mut condition: impl FnMut() -> bool) {
 }
 
 #[test]
+fn concurrent_fetches_share_only_the_same_object_and_retry_after_completion() {
+    let fetches = Fetches::default();
+    let attempts = AtomicUsize::new(0);
+    for online in [false, true] {
+        let fetch = || {
+            fetches.run("object", 4, || {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                // The registry and both callers now hold the same in-flight result.
+                wait_for(|| {
+                    let active = fetches.active.lock().unwrap();
+                    Arc::strong_count(&active[&("object".to_owned(), 4)]) == 3
+                });
+                ensure!(online, "offline");
+                Ok(())
+            })
+        };
+        thread::scope(|scope| {
+            let prefetch = scope.spawn(fetch);
+            let selected = fetch();
+            for result in [selected, prefetch.join().unwrap()] {
+                if online {
+                    result.unwrap();
+                } else {
+                    assert_eq!(result.unwrap_err().to_string(), "offline");
+                }
+            }
+        });
+        assert!(fetches.active.lock().unwrap().is_empty());
+    }
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn fetch_key_includes_both_hash_and_size() {
+    let fetches = Fetches::default();
+    let (started, ready) = mpsc::channel();
+    let (release, finish) = mpsc::channel();
+    thread::scope(|scope| {
+        let pending = &fetches;
+        let first = scope.spawn(move || {
+            pending.run("object", 4, || {
+                started.send(()).unwrap();
+                finish.recv_timeout(Duration::from_secs(10)).unwrap();
+                bail!("wrong object")
+            })
+        });
+        ready.recv().unwrap();
+        fetches.run("object", 5, || Ok(())).unwrap();
+        fetches.run("other", 4, || Ok(())).unwrap();
+        release.send(()).unwrap();
+        assert!(first.join().unwrap().is_err());
+    });
+}
+
+#[test]
 fn sync_votes_objects_and_offline_names() -> Result<()> {
     let home = tempdir()?;
     let a = Arc::new(TestHandler::default());

@@ -1267,6 +1267,44 @@ fn force_release_targets_the_claim_confirmed_before_sync() -> Result<()> {
 }
 
 #[test]
+fn attachment_access_respects_approval_and_task_get_reports_missing_objects() -> Result<()> {
+    let (app, dir) = sandbox()?;
+    let creator = actor("first");
+    let recipient = actor("second");
+    let source = dir.path().join("source");
+    fs::write(&source, "abc")?;
+    let request = app.create(
+        &json!({"title":"file","attach":[source],"to":{"os":"windows"}}),
+        &creator,
+        false,
+    )?;
+    let params = json!({"card":request["card"]});
+    let card = app.shared.lock().card(&params)?;
+    let hash = &card["attachments"][0]["hash"];
+    let object = dir.path().join("objects").join(hash.as_str().unwrap());
+    let destination = dir.path().join("saved");
+    let save = json!({"card":request["card"],"hash":hash,"path":destination});
+    let get = || app.task("task_get", &params, &recipient, false);
+    let save = || app.task("attachment_save", &save, &recipient, false);
+    assert!(get().is_err());
+    assert!(save().is_err());
+    assert!(!destination.try_exists()?);
+
+    let approval = json!({"card":request["card"],"approval_hash":card["approval_hash"]});
+    app.task("approve", &approval, &creator, true)?;
+    app.net().set_paused(true);
+    assert_eq!(get()?["missing"], json!([]));
+    save()?;
+    assert_eq!(fs::read(&destination)?, b"abc");
+    fs::write(&object, "xyz")?;
+    assert_eq!(get()?["missing"], json!([hash]));
+    fs::write(&object, "abc")?;
+    assert_eq!(get()?["missing"], json!([]));
+    assert!(save().is_err());
+    Ok(())
+}
+
+#[test]
 fn approval_covers_exact_version_and_hook_only_announces_new_ids() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let (a, b) = (actor("first"), actor("second"));

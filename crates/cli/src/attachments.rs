@@ -1,7 +1,7 @@
 //! Content-addressed files and explicit, commit-only Git transfers.
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::Path,
     process::Command,
 };
@@ -10,17 +10,21 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
-// Check the streamed bytes as well as the initial length. The source may grow mid-copy.
-fn copy(source: &Path, target: &mut File, limit: u64) -> Result<(String, u64)> {
-    ensure!(
-        source.symlink_metadata()?.is_file(),
-        "expected a regular file"
-    );
-    let mut file = File::open(source)?;
-    ensure!(
-        file.metadata()?.len() <= limit,
-        "attachment exceeds {limit} bytes"
-    );
+fn open_regular(source: &Path) -> io::Result<File> {
+    if !source.symlink_metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    File::open(source)
+}
+
+// None means the source exceeded the limit, possibly by growing mid-copy.
+fn copy(mut file: File, target: &mut File, limit: u64) -> Result<Option<(String, u64)>> {
+    if file.metadata()?.len() > limit {
+        return Ok(None);
+    }
     let mut digest = blake3::Hasher::new();
     let mut size = 0;
     let mut buf = [0; 64 * 1024];
@@ -30,12 +34,14 @@ fn copy(source: &Path, target: &mut File, limit: u64) -> Result<(String, u64)> {
             break;
         }
         size += n as u64;
-        ensure!(size <= limit, "attachment exceeds {limit} bytes");
+        if size > limit {
+            return Ok(None);
+        }
         digest.update(&buf[..n]);
         target.write_all(&buf[..n])?;
     }
     target.sync_all()?;
-    Ok((digest.finalize().to_hex().to_string(), size))
+    Ok(Some((digest.finalize().to_hex().to_string(), size)))
 }
 
 pub fn add(home: &Path, path: &Path, limit: u64) -> Result<Value> {
@@ -46,26 +52,55 @@ pub fn add(home: &Path, path: &Path, limit: u64) -> Result<Value> {
     let dir = home.join("objects");
     fs::create_dir_all(&dir)?;
     let mut temp = NamedTempFile::new_in(&dir)?;
-    let (hash, size) = copy(path, temp.as_file_mut(), limit)?;
+    let (hash, size) = copy(open_regular(path)?, temp.as_file_mut(), limit)?
+        .with_context(|| format!("attachment exceeds {limit} bytes"))?;
     temp.persist(dir.join(&hash))?;
     Ok(json!({ "name": name, "size": size, "hash": hash, "kind": "file" }))
 }
 
 pub fn save(home: &Path, attachment: &Value, destination: &Path, limit: u64) -> Result<()> {
+    save_with_fetch(home, attachment, destination, limit, || {
+        anyhow::bail!("attachment size or hash mismatch")
+    })
+}
+
+pub fn save_with_fetch(
+    home: &Path,
+    attachment: &Value,
+    destination: &Path,
+    limit: u64,
+    fetch: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let hash = attachment["hash"].as_str().context("missing hash")?;
     ensure!(
-        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
         "invalid hash"
     );
     let size = attachment["size"].as_u64().context("missing file size")?;
     ensure!(size <= limit, "attachment exceeds {limit} bytes");
-    let mut temp = NamedTempFile::new_in(destination.parent().context("invalid destination")?)?;
+    let dir = destination.parent().context("invalid destination")?;
     let source = home.join("objects").join(hash);
-    let (actual, length) = copy(&source, temp.as_file_mut(), size)?;
-    ensure!(
-        length == size && actual == hash,
-        "attachment size or hash mismatch"
-    );
+    let verified_copy = || -> Result<Option<NamedTempFile>> {
+        let mut temp = NamedTempFile::new_in(dir)?;
+        let file = match open_regular(&source) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        let verified = copy(file, temp.as_file_mut(), size)?
+            .is_some_and(|(actual, length)| length == size && actual == hash);
+        Ok(verified.then_some(temp))
+    };
+    // A failed copy is discarded before fetching. Never retry destination I/O errors.
+    let temp = match verified_copy()? {
+        Some(temp) => temp,
+        None => {
+            fetch()?;
+            verified_copy()?.context("attachment size or hash mismatch")?
+        }
+    };
     // Never use the sender's file name as a path or overwrite an existing local file.
     temp.persist_noclobber(destination)?;
     Ok(())
@@ -245,6 +280,48 @@ pub fn fetch_git(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saves_local_files_without_fetching_and_repairs_only_invalid_objects() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let objects = home.join("objects");
+        fs::create_dir(&objects)?;
+        let hash = blake3::hash(b"abc").to_hex().to_string();
+        let meta = json!({"size":3,"hash":hash});
+        let object = objects.join(&hash);
+        for (name, content) in [
+            ("missing", None),
+            ("short", Some("ab")),
+            ("long", Some("abcd")),
+            ("corrupt", Some("xyz")),
+            ("valid", Some("abc")),
+        ] {
+            if let Some(content) = content {
+                fs::write(&object, content)?;
+            }
+            let out = home.join(name);
+            let mut fetched = false;
+            save_with_fetch(home, &meta, &out, 3, || {
+                assert!(!out.try_exists()?);
+                fetched = true;
+                fs::write(&object, "abc")?;
+                Ok(())
+            })?;
+            assert_eq!(fetched, name != "valid");
+            assert_eq!(fs::read(out)?, b"abc");
+        }
+        let never = || -> Result<()> { panic!("unexpected fetch") };
+        assert!(save_with_fetch(home, &meta, &home.join("valid"), 3, never).is_err());
+        assert!(save_with_fetch(home, &meta, &home.join("absent/out"), 3, never).is_err());
+        let out = home.join("failed");
+        fs::write(&object, "xyz")?;
+        assert!(save_with_fetch(home, &meta, &out, 2, never).is_err());
+        assert!(save_with_fetch(home, &meta, &out, 3, || anyhow::bail!("offline")).is_err());
+        assert!(save_with_fetch(home, &meta, &out, 3, || Ok(())).is_err());
+        assert!(!out.try_exists()?);
+        Ok(())
+    }
 
     #[test]
     fn verifies_files_before_publication_and_never_clobbers() -> Result<()> {
