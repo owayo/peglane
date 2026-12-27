@@ -116,8 +116,8 @@ Use `make run` to install and open the app, or `make uninstall` to remove it whi
 
 1. On the first computer, open **Settings → Sync group**, select **Create group**, then **Copy group key**. On the other computer, paste it into **Group key** and select **Join with key**.
 2. Check `peglane status --json` for the other computer. Discovery uses UDP 43762 and encrypted sync uses TCP 43762 by default. If your VPN blocks broadcasts, add the other computer's private IPv4 address under **Manual peers**.
-3. In **This PC**, set the display name and language. Pick or paste one emoji to identify this computer across the group. Select **None** to remove it. List the absolute paths of folders containing your clones, one per line. Peglane matches direct children by their GitHub `origin`. Select **Save settings**.
-4. Open **Settings → Agent integration** and check the configuration folder for each agent you use. If the daemon cannot find `claude` or `codex` on PATH, the setup and skill buttons for that agent are disabled.
+3. In **This PC**, set the display name and language. Pick or paste one emoji to identify this computer across the group. Select **None** to remove it. List the absolute paths of folders containing your clones, one per line. Peglane checks same-named clones first, then other direct children. It verifies the GitHub `origin` on each launch, even for previously used clones. Select **Save settings**.
+4. Open **Settings → Agent integration** and check the configuration folder for each agent you use. If the daemon cannot find `claude` or `codex` on PATH, the setup and skill buttons for that agent are disabled. After installing or removing a CLI on the daemon’s PATH, allow up to 30 seconds plus the next board refresh for the buttons to update. Peglane checks the executable again before setup or launch.
 5. Select **Register MCP and hooks** and **Install skill** for that agent. Restart the client and review its hooks. In Codex, use `/hooks`. Peglane preserves local edits to the [Peglane skill](integrations/peglane/SKILL.md).
 
 ### Display language
