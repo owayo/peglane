@@ -19,5 +19,6 @@
 | 0015 | [Resolve the display language on each desktop](0015-desktop-language.md) | Accepted |
 | 0016 | [Use GitHub closure times for the board summary](0016-issue-closure-times.md) | Accepted |
 | 0017 | [Let PR holders negotiate a voluntary release](0017-pr-coordination.md) | Accepted |
+| 0018 | [Bind a Codex MCP process to a local run](0018-codex-mcp-binding.md) | Accepted |
 
 [Development guide](../development.md)

@@ -701,8 +701,11 @@ impl App {
                     return Ok(json!({"ok":true}));
                 }
                 trace.mark(StatusStage::ResolvingSession);
-                let (mut actor, request) = s.sessions.resolve(pid, &settings, &p, method == "hook");
+                let (mut actor, request) = s.sessions.resolve(pid, &settings, &p, method);
                 trace.mark(StatusStage::SessionResolved);
+                if let Some(reason) = actor["session_error"].as_str() {
+                    bail!("{reason}");
+                }
                 ensure!(
                     actor["session_conflict"] != true,
                     "Session is active in another process"

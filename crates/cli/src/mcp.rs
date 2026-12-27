@@ -578,6 +578,9 @@ not json
     #[test]
     fn tools_reject_impersonation_and_private_methods() {
         assert!(prepare("task_claim", &mut json!({"card":"R1","clientInfo":{}})).is_err());
+        for field in ["run_id", "thread_id", "session_id", "pid", "started"] {
+            assert!(prepare("task_claim", &mut json!({"card":"R1", (field): "other"})).is_err());
+        }
         assert!(prepare("task_release", &mut json!({"card":"R1","force":true})).is_err());
         assert!(
             prepare(
