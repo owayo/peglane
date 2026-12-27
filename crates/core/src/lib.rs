@@ -1,8 +1,10 @@
 //! Replicated board. Actions are replayed in HLC order, including after a partition.
 mod claims;
 pub mod coordination;
+mod reducer;
 mod store;
 pub use claims::*;
+pub use reducer::reduce;
 pub use store::{Stamp, Store};
 
 use anyhow::{Context, Result, ensure};
@@ -167,11 +169,6 @@ pub fn visible(mut card: Value, actor: &Value) -> Option<Value> {
     Some(card)
 }
 
-fn blank(id: &str) -> Value {
-    json!({"id":id,"status":"todo","holder":null,"generation":0,"approved":true,
-           "conflict":false,"to":{},"thread":[],"attachments":[]})
-}
-
 /// Files are append-only. A pending offer can add files to an already visible
 /// issue. Cancelling the offer must not accidentally publish those files.
 fn discard_pending_files(card: &mut Value) {
@@ -182,361 +179,8 @@ fn discard_pending_files(card: &mut Value) {
     }
 }
 
-fn clear_claim(c: &mut Value) {
-    c.as_object_mut().unwrap().remove("yielded");
-    discard_pending_files(c);
-    if !c["holder"].is_null() {
-        c["generation"] = json!(generation(c) + 1);
-    }
-    for k in ["holder", "handoff", "stamp", "previous", "accepted_handoff"] {
-        c[k] = Value::Null;
-    }
-    c["conflict"] = json!(false);
-    c["other_claimants"] = json!([]);
-}
-
-fn mark_status(c: &mut Value) {
-    if c["status"] == "done" {
-        clear_claim(c);
-    } else if c["kind"] == "issue" && c["pr"].is_number()
-        || c["kind"] == "request" && c["status"] == "review"
-    {
-        c["status"] = json!("review");
-    } else if c["holder"].is_object() {
-        c["status"] = json!("doing");
-    } else {
-        c["status"] = json!("todo");
-    }
-}
-
 pub fn generation(card: &Value) -> u64 {
     card["generation"].as_u64().unwrap_or(0)
-}
-
-fn merge_fields(card: &mut Value, fields: &Value) {
-    if let Some(fields) = fields.as_object() {
-        for (k, v) in fields {
-            if matches!(
-                k.as_str(),
-                "kind"
-                    | "title"
-                    | "body"
-                    | "repo"
-                    | "number"
-                    | "parent"
-                    | "url"
-                    | "pr"
-                    | "pr_repo"
-                    | "merged"
-                    | "closed_at"
-                    | "to"
-                    | "creator"
-                    | "approved"
-                    | "attachments"
-                    | "labels"
-                    | "assignees"
-                    | "status"
-                    | "branch"
-                    | "commit"
-                    | "last_sync"
-            ) {
-                card[k] = v.clone();
-            }
-        }
-    }
-}
-
-// The first acceptance consumes the offer. Only a sibling claim from the same
-// approved offer can still compete after the original owner's stamp is gone.
-fn competing_handoff(card: &Value, proposal: &Value) -> bool {
-    let accepted = &card["accepted_handoff"];
-    proposal["handoff"] == true
-        && proposal["replace"] == true
-        && proposal["base"] == accepted["base"]
-        && proposal["owner"] == accepted["owner"]
-        && proposal["approval_hash"] == accepted["approval_hash"]
-        && addressed(&accepted["to"], &proposal["holder"])
-}
-
-/// Replay is pure: no local timestamps, database reads, or process state.
-pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
-    let op = a["op"].as_str()?;
-    if previous.is_none() && !matches!(op, "create" | "github" | "claim") {
-        return None;
-    }
-    let mut c = previous.unwrap_or_else(|| blank(id));
-    // The author can learn its conversation ID independently of a peer's
-    // approval or claim. Bind the original run without editing card content.
-    if op == "rebind_creator" {
-        if can_rebind_creator(&c, &a["creator"]) {
-            c["creator"]["session"] = a["creator"]["session"].clone();
-        }
-        return Some(c);
-    }
-    // A losing claim may have bound its conversation while disconnected.
-    // Retarget only its warning, without applying the losing owner's writes.
-    if op == "rebind" && a["owner"] != c["stamp"] {
-        if c["conflict"] == true
-            && a["base"] == c["generation"]
-            && let Some(others) = c.get_mut("other_claimants").and_then(Value::as_array_mut)
-            && let Some(other) = others.iter_mut().find(|other| {
-                other["stamp"] == a["owner"] && can_rebind_claimant(other, &a["holder"])
-            })
-        {
-            other["session"] = a["holder"]["session"].clone();
-        }
-        return Some(c);
-    }
-    // Bind each write to the observed claim as well as its generation. Disconnected
-    // machines can independently assign the same generation to different owners.
-    let owner_matches =
-        if op == "claim" && a["base"] != c["generation"] && c["accepted_handoff"].is_object() {
-            competing_handoff(&c, a)
-        } else {
-            !a["owner"].is_object() || a["owner"] == c["stamp"]
-        };
-    if !owner_matches || (a["base"].is_number() && a["base"] != c["generation"] && op != "claim") {
-        return Some(c);
-    }
-    let old_hash = approval_hash(&c);
-    match op {
-        "claim" => {
-            let base = generation(&c);
-            if c["status"] == "done" {
-                return Some(c);
-            }
-            if a["base"] != base || c["holder"].is_object() && a["replace"] != true {
-                if c["holder"].is_object()
-                    && a["base"].as_u64().and_then(|x| x.checked_add(1)) == Some(base)
-                    && !same(&c["holder"], &a["holder"])
-                {
-                    c["conflict"] = json!(true);
-                    let new = serde_json::from_value::<Stamp>(a["stamp"].clone()).ok()?;
-                    let old = serde_json::from_value::<Stamp>(c["stamp"].clone()).ok()?;
-                    let losing = if new < old { &c } else { a };
-                    let other = &losing["holder"];
-                    let identity = json!({
-                        "node_id":other["node_id"], "provider":other["provider"], "session":other["session"],
-                        "run_id":other["run_id"], "stamp":losing["stamp"]
-                    });
-                    if !c["other_claimants"].is_array() {
-                        c["other_claimants"] = json!([]);
-                    }
-                    c["other_claimants"].as_array_mut()?.push(identity);
-                    if new < old {
-                        c["holder"] = a["holder"].clone();
-                        c["stamp"] = a["stamp"].clone();
-                    }
-                }
-                return Some(c);
-            }
-            if c["kind"].is_null() {
-                merge_fields(&mut c, &a["fields"]);
-            }
-            if c["approved"] != true || !claims::permits_claim(&c, a) {
-                return Some(c);
-            }
-            // A newly opened PR may refer to an already imported issue. Keep
-            // its original title, labels and destination while adding the alias.
-            if c["kind"] == "issue" && a["fields"]["pr"].is_u64() {
-                c["pr"] = a["fields"]["pr"].clone();
-                c["pr_repo"] = a["fields"]["pr_repo"].clone();
-            }
-            discard_pending_files(&mut c);
-            if a["holder"]["state"] == "starting" {
-                c["previous"] = json!({"holder":c["holder"],"handoff":c["handoff"],"to":c["to"]});
-            }
-            if a["handoff"] == true {
-                // Only an accepted, approved offer can publish its note. A
-                // cancelled launch puts the offer back, including that note.
-                if let Some(note) = c["handoff"]["note"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    let entry = json!({"op":"handoff","note":note,"author":display(&c["holder"]),"at":a["at"]});
-                    if c["previous"].is_object() {
-                        c["previous"]["note_index"] = json!(c["thread"].as_array()?.len());
-                    }
-                    c["thread"].as_array_mut()?.push(entry);
-                }
-                c["to"] = c["handoff"]["to"].clone();
-                c["accepted_handoff"] = json!({
-                    "base":base, "owner":c["stamp"], "approval_hash":c["approval_hash"], "to":c["to"]
-                });
-            } else {
-                c.as_object_mut()?.remove("accepted_handoff");
-            }
-            c["holder"] = a["holder"].clone();
-            c["generation"] = json!(base + 1);
-            c.as_object_mut()?.remove("yielded");
-            c["stamp"] = a["stamp"].clone();
-            c["conflict"] = json!(false);
-            c["other_claimants"] = json!([]);
-            c["handoff"] = Value::Null;
-        }
-        "rebind" => {
-            c["holder"] = a["holder"].clone();
-            c["previous"] = Value::Null;
-        }
-        "cancel" => {
-            let prev = c["previous"].take();
-            clear_claim(&mut c);
-            if prev.is_object() {
-                if let Some(index) = prev["note_index"].as_u64() {
-                    c["thread"].as_array_mut()?.remove(index as usize);
-                }
-                c["to"] = prev["to"].clone();
-                c["holder"] = prev["holder"].clone();
-                c["handoff"] = prev["handoff"].clone();
-                if c["holder"].is_object() {
-                    c["stamp"] = a["stamp"].clone();
-                }
-            }
-        }
-        "coordinate" => {
-            if coordination::matches_claim(&c, a) {
-                let entries = c
-                    .as_object_mut()?
-                    .entry("exchanges")
-                    .or_insert_with(|| json!([]));
-                entries.as_array_mut()?.push(a["exchange"].clone());
-            }
-            return Some(c);
-        }
-        "release" => {
-            if a.get("yielded").is_some()
-                && (!coordination::matches_claim(&c, a)
-                    || c["conflict"] == true
-                    || c["handoff"].is_object()
-                    || a["yielded"]["claim"] != coordination::claim(&c))
-            {
-                return Some(c);
-            }
-            if a["completed"] == true {
-                if !matches!(c["kind"].as_str(), Some("issue" | "pr"))
-                    || c["conflict"] == true
-                    || c["holder"].is_null()
-                    || a["owner"] != c["stamp"]
-                    || a["base"] != c["generation"]
-                {
-                    return Some(c);
-                }
-                c["status"] = json!("done");
-                if c["kind"] == "issue" && a["closed_at"].is_string() {
-                    c["closed_at"] = a["closed_at"].clone();
-                }
-            }
-            clear_claim(&mut c);
-            if let Some(yielded) = a.get("yielded") {
-                c["yielded"] = yielded.clone();
-            }
-            if c["kind"] == "request" {
-                c["status"] = json!("todo");
-            }
-        }
-        "approve" => {
-            if a["approval_hash"] != old_hash {
-                return Some(c);
-            }
-            if c["handoff"].is_object() {
-                c["handoff"]["approved"] = json!(true);
-                c["handoff"].as_object_mut()?.remove("pending_from");
-            }
-            c["approved"] = json!(true);
-        }
-        "handoff" => {
-            let staged = c["handoff"]["pending_from"].clone();
-            c["handoff"] = a["handoff"].clone();
-            if staged.is_number() {
-                c["handoff"]["pending_from"] = staged;
-                c["handoff"]["approved"] = json!(false);
-            }
-        }
-        "attachment" => {
-            let list = c["attachments"].as_array()?;
-            if !list.iter().any(|v| v["hash"] == a["attachment"]["hash"]) {
-                if c["handoff"].is_object() && c["handoff"]["pending_from"].is_null() {
-                    c["handoff"]["pending_from"] = json!(list.len());
-                }
-                c["attachments"]
-                    .as_array_mut()?
-                    .push(a["attachment"].clone());
-            }
-        }
-        "github" | "patch" | "create" => {
-            if op == "create" && c["kind"].is_string() {
-                return Some(c);
-            }
-            if op == "github" {
-                if let Some(observed) = a.get("close_issue") {
-                    // The direct lookup can complete a claimed Issue. Preserve
-                    // its Created feed so the same account can reopen it later.
-                    if c["kind"] != "issue"
-                        || c["status"] == "done"
-                        || a["fields"]["status"] != "done"
-                        || a["base"] != c["generation"]
-                        || a["owner"] != c["stamp"]
-                        || *observed != c["updated_at"]
-                    {
-                        return Some(c);
-                    }
-                    c.as_object_mut()?.remove("created_hidden");
-                } else if let Some(login) = a["created_feed"].as_str() {
-                    // A late author search from another PC must never replace
-                    // an independently tracked card or overwrite ongoing work.
-                    if let Some(completed_at) = a.get("reopen") {
-                        if c["kind"] != "issue"
-                            || c["created_feed"] != login
-                            || c["status"] != "done"
-                            || !c["holder"].is_null()
-                            || !completed_at.is_string()
-                            || *completed_at != c["updated_at"]
-                            || a["base"] != c["generation"]
-                        {
-                            return Some(c);
-                        }
-                    } else if a["fields"]["kind"] != "sync"
-                        && c["kind"].is_string()
-                        && (c["created_feed"] != login || c["status"] != "todo")
-                    {
-                        return Some(c);
-                    }
-                    c["created_feed"] = json!(login);
-                    c["created_hidden"] = json!(a["hidden"] == true);
-                } else if c["created_feed"].is_string() {
-                    // Repository monitoring is authoritative for all its issues,
-                    // even those first discovered in an account's Created list.
-                    let fields = c.as_object_mut()?;
-                    fields.remove("created_feed");
-                    fields.remove("created_hidden");
-                }
-            }
-            merge_fields(&mut c, &a["fields"]);
-            if c["status"] != "done" {
-                c.as_object_mut()?.remove("closed_at");
-            }
-        }
-        "comment" => {}
-        _ => return Some(c),
-    }
-    if matches!(op, "patch" | "attachment" | "github") && approval_hash(&c) != old_hash {
-        if c["handoff"].is_object() {
-            c["handoff"]["approved"] = json!(false);
-        } else if c["kind"] == "request" {
-            c["approved"] = json!(false);
-        }
-    }
-    if let Some(note) = a["note"].as_str().filter(|n| !n.trim().is_empty()) {
-        let mut entry = json!({"note":note,"at":a["at"],"author":a["author"],"op":op});
-        if let Some(author) = a.get("author_id") {
-            entry["author_id"] = session_identity(author);
-        }
-        c["thread"].as_array_mut()?.push(entry);
-    }
-    c["updated_at"] = a["at"].clone();
-    mark_status(&mut c);
-    c["approval_hash"] = json!(approval_hash(&c));
-    Some(c)
 }
 
 #[cfg(test)]
@@ -629,6 +273,74 @@ mod tests {
         assert_eq!(issue["pr"], 37);
         assert_eq!(github_id(&issue, 37), "gh:owner/fork#37");
         assert_eq!(issue["status"], "review");
+    }
+
+    #[test]
+    fn rejected_actions_do_not_record_notes_or_advance_the_card() {
+        let card = claimed_issue();
+        for mut action in [
+            json!({"op":"create","fields":{"title":"Duplicate"}}),
+            json!({"op":"patch","base":0,"fields":{"title":"Stale"}}),
+            json!({"op":"release","completed":true,"base":1}),
+            json!({"op":"approve","approval_hash":"obsolete"}),
+            json!({"op":"github","created_feed":"me","fields":{"title":"Late"}}),
+            json!({"op":"unknown"}),
+        ] {
+            action["note"] = json!("Should not appear");
+            action["at"] = json!("2026-12-01T10:00:00Z");
+            assert_eq!(apply(card.clone(), action.clone()), card, "{action}");
+        }
+    }
+
+    #[test]
+    fn coordination_only_appends_the_exchange_for_the_current_claim() {
+        let card = claimed_issue();
+        let exchange = json!({
+            "pr":github_id(&card, 37), "actor":coordination::party(&card["holder"])
+        });
+        let mut action = json!({
+            "op":"coordinate","base":card["generation"],"owner":card["stamp"],
+            "exchange":exchange,"note":"Private","at":"2026-12-01T10:00:00Z"
+        });
+        let mut expected = card.clone();
+        expected["exchanges"] = json!([exchange]);
+        assert_eq!(apply(card.clone(), action.clone()), expected);
+        action["exchange"]["pr"] = json!("gh:owner/fork#38");
+        assert_eq!(apply(card.clone(), action), card);
+    }
+
+    #[test]
+    fn cancelling_a_launch_restores_the_offer_and_keeps_later_comments() {
+        let offer = apply(
+            claimed_issue(),
+            json!({"op":"handoff","handoff":{
+                "to":{"node":"mac"},"note":"Test on Mac","approved":true
+            }}),
+        );
+        let starting = apply(
+            offer.clone(),
+            json!({
+                "op":"claim","base":offer["generation"],"owner":offer["stamp"],
+                "replace":true,"handoff":true,"approval_hash":offer["approval_hash"],
+                "holder":{"node_id":"mac","session":"b","state":"starting"},
+                "stamp":{"millis":2,"counter":0,"node":"mac"}
+            }),
+        );
+        assert_eq!(starting["thread"][0]["note"], "Test on Mac");
+        let commented = apply(starting, json!({"op":"comment","note":"Keep this"}));
+        let cancel = json!({
+            "op":"cancel","base":commented["generation"],"owner":commented["stamp"],
+            "stamp":{"millis":3,"counter":0,"node":"mac"}
+        });
+        let restored = apply(commented, cancel.clone());
+        for key in ["holder", "to", "handoff", "approval_hash"] {
+            assert_eq!(restored[key], offer[key], "{key}");
+        }
+        assert_eq!(restored["generation"], 3);
+        assert_eq!(restored["stamp"], cancel["stamp"]);
+        assert_eq!(restored["thread"].as_array().unwrap().len(), 1);
+        assert_eq!(restored["thread"][0]["note"], "Keep this");
+        assert_eq!(apply(restored.clone(), cancel), restored);
     }
 
     #[test]
