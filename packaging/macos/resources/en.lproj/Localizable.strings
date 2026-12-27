@@ -1,0 +1,2 @@
+"local_install_title" = "Remove the local copy of Peglane first";
+"local_install_steps" = "The PKG cannot replace a copy installed with make install.\n\n1. Save your work, quit Peglane from the menu bar and close its MCP sessions.\n2. Run make uninstall from the source repository root with the same user and INSTALL_DIR. Your settings, cards and attachments will stay in place.\n3. Reopen the PKG and reconnect MCP after installation.";

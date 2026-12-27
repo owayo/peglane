@@ -1,0 +1,2 @@
+"local_install_title" = "先に Peglane のローカル版を削除してください";
+"local_install_steps" = "make install で導入したローカル版は PKG で上書きできません。\n\n1. 編集内容を保存し、メニューバーから Peglane を終了して、Peglane の MCP セッションを閉じます。\n2. 導入時と同じユーザーと配置先（INSTALL_DIR）で、ソースのリポジトリ直下から make uninstall を実行します。設定、カード、添付は残ります。\n3. PKG を再実行し、インストール後に MCP を再接続します。";

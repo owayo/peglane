@@ -34,7 +34,7 @@ cat > "$temp/bin/plutil" <<'EOF'
 set -eu
 case "$2" in
     CFBundleIdentifier) echo com.owayo.peglane ;;
-    PeglaneLocalInstall) exit 1 ;;
+    PeglaneLocalInstall) [[ ${local_copy:-} == true ]] || exit 1; echo true ;;
     ProgramArguments.0)
         [[ ${as_user:-} == true && $4 == "$plist" ]]
         if [[ $(cat "$plist") == foreign ]]; then
@@ -98,6 +98,10 @@ preinstall() {
 
 echo old > "$plist"
 cp "$plist" "$HOME/loaded"
+# The component must still reject a local copy if it appeared after preflight.
+local_copy=true preinstall 0 1 ''
+[[ $(cat "$HOME/loaded") == old && $(cat "$temp/error") == *"make uninstall"* ]]
+
 preinstall 17 17 $'bootout\nstop\nbootstrap old'
 [[ $(cat "$HOME/loaded") == old && $(cat "$plist") == old ]]
 

@@ -80,6 +80,12 @@ Download the file for your system from **Assets** on the [latest GitHub release]
 
 ### Desktop and CLI
 
+**Switching from `make install` to the macOS PKG?** Remove the local copy first. Both use the same LaunchAgent.
+
+1. Save your work, quit Peglane from the menu bar and close Peglane’s MCP sessions.
+2. From the root of the source repository, run `make uninstall` as the user who installed it. If you set `INSTALL_DIR`, use the same value. Your settings, cards and attachments stay in place.
+3. Run the PKG and reconnect MCP after installation.
+
 On Windows, run the setup EXE and open Peglane from the Start menu. On macOS, run the PKG and open Peglane from Applications. The title bar shows the version you're running, for example `Peglane v0.1.0`.
 
 **Save your work before updating.** The EXE, PKG and `make install` close your running copy of Peglane at the destination, including the tray, daemon, CLI and MCP sessions. Unsaved edits can be lost. Claude Code, Codex and copies in other folders stay open. Reconnect MCP after the update.

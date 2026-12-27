@@ -74,6 +74,6 @@ jobs:
           pkgutil --expand-full "target/dist/$PACKAGE" target/check
           for binary in peglane peglane-desktop; do
             cmp "target/release/Peglane.app/Contents/MacOS/$binary" \
-                "target/check/Payload/Peglane.app/Contents/MacOS/$binary"
+                "target/check/Peglane.pkg/Payload/Peglane.app/Contents/MacOS/$binary"
           done
           bash packaging/package-macos.sh verify-ci
