@@ -70,8 +70,8 @@ impl Screen {
         let mut actions = wrap();
         if self.worker.busy() {
             actions = actions.child(small(t!("busy").into_owned()));
-        } else if let Some((message, _)) = &self.flash {
-            actions = actions.child(small(message.clone()).text_color(rgb(TEAL)));
+        } else if let Some((key, _)) = self.flash {
+            actions = actions.child(small(t!(key).into_owned()).text_color(rgb(TEAL)));
         }
         if self.page == Page::Board && self.data["github"]["login"].is_null() {
             actions = actions.child(

@@ -4813,6 +4813,7 @@ dependencies = [
  "resvg 0.51.0",
  "rust-i18n",
  "serde_json",
+ "sys-locale",
  "tauri-winrt-notification",
  "tray-icon",
  "windows-sys 0.101.0",

@@ -6,6 +6,8 @@
   "settings": "Settings",
   "worker_error": "Lost connection to the background worker",
   "success": "Saved",
+  "verify_claude_mcp": "Check the existing MCP server in each marked folder.",
+  "copied_group_key": "Group key copied.",
   "connecting": "Connecting to the daemon…",
   "busy": "Working…",
   "now": "Now",
