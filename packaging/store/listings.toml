@@ -1,0 +1,40 @@
+# Only these fields are updated. Manage screenshots, keywords and policies in Partner Center.
+[ja-jp]
+shortDescription = "複数の PC で Claude Code や Codex の作業を一覧にし、GitHub の Issue を誰が進めているか確認できるカンバンボードです。"
+description = """
+Peglane は、自分の PC 同士で開発作業を共有するためのアプリです。Windows で実装を進めながら、Mac にテストを依頼したり、別の PC に作業を引き継いだりできます。
+
+GitHub の Issue やプルリクエストをカードに取り込み、どの PC のどのセッションが着手しているかを確認できます。接続が切れている間に着手が重なった場合は、再接続後に重複を表示します。
+
+カードにはメモやファイルを添付できます。別の PC から届いた依頼を受信箱で確認し、起動するエージェントを自分で選びます。依頼を受信しただけでエージェントが起動することはありません。
+
+Windows 11 x64 に対応しています。PC 間の同期には LAN または VPN を使います。GitHub 連携には GitHub CLI または個人アクセストークン、コミットの受け渡しには Git、エージェントの起動には Claude Code または Codex の CLI が別途必要です。
+"""
+features = [
+    "Windows と Mac の間でボードを同期",
+    "GitHub の Issue とプルリクエストを読み取り専用で取り込み",
+    "別の PC への作業依頼と、未 push のコミットを含む引き継ぎ",
+    "トレイで承認待ちや入力待ちを確認",
+    "日本語と英語の表示に対応",
+]
+releaseNotes = "変更内容は GitHub Releases で確認できます。\nhttps://github.com/owayo/peglane/releases/tag/v{version}"
+
+[en-us]
+shortDescription = "Track GitHub issues and see which Claude Code or Codex session is working on each card across your computers."
+description = """
+Peglane is a Kanban board for people who develop software on multiple computers. Keep coding on Windows while you ask a Mac to run tests, or hand off a task to the computer where you want to finish it.
+
+Import GitHub issues and pull requests as cards. See which computer and session claimed each task. If two sessions start the same task while offline, the board flags the conflict when they reconnect.
+
+Attach notes and files to a card. Review incoming requests in your inbox and choose which agent to launch. Receiving a request never starts an agent on its own.
+
+The Store edition runs on Windows 11 x64. Computers sync over a LAN or VPN. GitHub access requires GitHub CLI or a personal access token. Transferring commits requires Git. Launching agents requires a separate installation of the Claude Code or Codex CLI.
+"""
+features = [
+    "Sync a board between Windows and macOS",
+    "Import issues and pull requests with read-only GitHub access",
+    "Request work on another computer or hand off a task with unpushed commits",
+    "Check the system tray for pending approvals and sessions waiting for input",
+    "Switch between English and Japanese",
+]
+releaseNotes = "See the changes on GitHub Releases.\nhttps://github.com/owayo/peglane/releases/tag/v{version}"

@@ -7,7 +7,7 @@ use std::{
         process::CommandExt,
     },
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
     ptr::{NonNull, null_mut},
     thread,
     time::{Duration, Instant},
@@ -362,7 +362,55 @@ impl Write for Stream {
     }
 }
 
+// A terminal can itself be packaged. Only use MSIX startup for a client
+// installed in its own package root, never for a portable copy it launched.
+fn package_root() -> io::Result<Option<std::path::PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::{
+        Foundation::{APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+        Storage::Packaging::Appx::GetCurrentPackagePath,
+    };
+
+    let mut len = 0;
+    // SAFETY: A null buffer requests the required size including the terminator.
+    match unsafe { GetCurrentPackagePath(&mut len, null_mut()) } {
+        APPMODEL_ERROR_NO_PACKAGE => return Ok(None),
+        ERROR_INSUFFICIENT_BUFFER => {}
+        code => return Err(io::Error::from_raw_os_error(code as i32)),
+    }
+    let mut path = vec![0; len as usize];
+    // SAFETY: The buffer holds len writable UTF-16 units.
+    let code = unsafe { GetCurrentPackagePath(&mut len, path.as_mut_ptr()) };
+    if code != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    Ok(Some(OsString::from_wide(&path[..len as usize - 1]).into()))
+}
+
+fn packaged_daemon(root: &Path, client: &Path) -> Option<Command> {
+    if client.parent()? != root {
+        return None;
+    }
+    let mut daemon = Command::new(root.join("peglane.exe"));
+    daemon
+        .arg("daemon")
+        .current_dir(root)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Some(daemon)
+}
+
 pub(super) fn start_service() -> Result<()> {
+    if let Some(root) = package_root()?
+        && let Some(mut daemon) = packaged_daemon(&root, &std::env::current_exe()?)
+    {
+        // The existing per-home lock serializes simultaneous first launches.
+        // Do not keep the invoking MCP client's stdio pipes open.
+        drop(daemon.spawn()?);
+        return Ok(());
+    }
     let task = format!("Peglane Daemon {}", current_account()?);
     let output = Command::new("schtasks.exe")
         .args(["/Run", "/TN", &task])

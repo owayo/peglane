@@ -93,6 +93,9 @@ jobs:
         run: cargo test --locked --workspace --no-fail-fast
       - name: Build and verify the native packages
         run: mise exec -- make test-install
+      - name: Verify the unsigned MSIX
+        if: runner.os == 'Windows'
+        run: mise exec -- make store-check
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: target/dist/${{ runner.os == 'Windows' && env.ZIP || env.TAR_GZ }}

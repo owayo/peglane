@@ -7,6 +7,10 @@ on:
         description: "Preview the new version and verify packages without committing, tagging or publishing"
         type: boolean
         default: false
+      store:
+        description: "Submit an update to Microsoft Store after GitHub publication (requires a published Store version)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,6 +36,7 @@ jobs:
     outputs:
       version: ${{ steps.bump.outputs.version }}
       tag: ${{ steps.bump.outputs.tag }}
+      commit: ${{ steps.revision.outputs.commit }}
     steps:
       - name: Require the default branch for publication
         if: ${{ !inputs.dry_run }}
@@ -49,6 +54,27 @@ jobs:
         with:
           minimum_release_age: 14d
           cache: false
+      - name: Test Store submissions without credentials
+        run: python -B -m unittest discover -s packaging/store
+      - name: Check Store configuration before tagging
+        if: ${{ !inputs.dry_run }}
+        env:
+          SUBMIT: ${{ inputs.store }}
+          NAME: ${{ vars.STORE_IDENTITY_NAME }}
+          PUBLISHER: ${{ vars.STORE_PUBLISHER }}
+          DISPLAY: ${{ vars.STORE_PUBLISHER_DISPLAY_NAME }}
+          PRODUCT: ${{ vars.STORE_PRODUCT_ID }}
+        run: |
+          if [[ -n "$NAME$PUBLISHER$DISPLAY$PRODUCT" || "$SUBMIT" == true ]]; then
+            if [[ ! "$NAME" =~ ^[A-Za-z0-9.-]{3,50}$ || "$PUBLISHER" != CN=?* || -z "$DISPLAY" ]]; then
+              echo "::error::Set all three Store identity variables from Partner Center"
+              exit 1
+            fi
+          fi
+          if [[ "$SUBMIT" == true && ! "$PRODUCT" =~ ^[A-Z0-9]{12}$ ]]; then
+            echo "::error::Set STORE_PRODUCT_ID to the Store ID from Partner Center"
+            exit 1
+          fi
       - name: Bump the workspace version
         id: bump
         run: |
@@ -91,9 +117,13 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml Cargo.lock
-          git commit -m "chore(release): ${TAG}"
+          git commit -m "chore(release): ${TAG}" -m "Set all workspace crates and Cargo.lock to ${TAG} for the desktop, CLI and distribution packages."
           git tag -a "${TAG}" -m "${TAG}"
           git push --atomic origin "HEAD:refs/heads/${DEFAULT_BRANCH}" "refs/tags/${TAG}"
+
+      - name: Pin packages and submission code to the same commit
+        id: revision
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       # 試行では公開せずに同じ版の実行ファイルとインストーラーを検査する。
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -125,13 +155,8 @@ jobs:
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ !inputs.dry_run }}
         with:
-          ref: refs/tags/${{ needs.prepare-release.outputs.tag }}
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ inputs.dry_run }}
-        with:
+          ref: ${{ needs.prepare-release.outputs.commit }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ inputs.dry_run }}
@@ -169,6 +194,27 @@ jobs:
           }
           ./packaging/package-windows.ps1 bundle
           ./packaging/package-windows.ps1 test-install
+      - name: Build and verify the Store package
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          STORE_IDENTITY_NAME: ${{ vars.STORE_IDENTITY_NAME }}
+          STORE_PUBLISHER: ${{ vars.STORE_PUBLISHER }}
+          STORE_PUBLISHER_DISPLAY_NAME: ${{ vars.STORE_PUBLISHER_DISPLAY_NAME }}
+        run: |
+          if ($env:DRY_RUN -eq 'true' -or !$env:STORE_IDENTITY_NAME) {
+            ./packaging/package-windows.ps1 store-check
+          } else {
+            ./packaging/package-windows.ps1 store
+          }
+      - name: Save the unsigned MSIX for Partner Center
+        if: runner.os == 'Windows' && !inputs.dry_run && vars.STORE_IDENTITY_NAME != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: store-msix
+          path: target/dist/store/peglane-${{ needs.prepare-release.outputs.version }}-windows-x64.msix
+          if-no-files-found: error
       - name: Build and verify the macOS packages
         if: runner.os == 'macOS'
         run: |
@@ -192,7 +238,7 @@ jobs:
     uses: ./.github/workflows/installers.yml
     with:
       version: ${{ needs.prepare-release.outputs.version }}
-      revision: ${{ inputs.dry_run && github.sha || format('refs/tags/{0}', needs.prepare-release.outputs.tag) }}
+      revision: ${{ needs.prepare-release.outputs.commit }}
       preview: ${{ inputs.dry_run }}
 
   release:
@@ -265,9 +311,43 @@ jobs:
             echo "::warning::No published digests to compare"
           fi
 
+  store:
+    name: Submit to Microsoft Store
+    needs: [prepare-release, release]
+    if: ${{ !inputs.dry_run && inputs.store && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: microsoft-store
+      url: https://partner.microsoft.com/dashboard/products/${{ vars.STORE_PRODUCT_ID }}/overview
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare-release.outputs.commit }}
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 14d
+          cache: false
+          install_args: python
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store-msix
+          path: dist
+      - name: Send the MSIX and listing text to certification
+        env:
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+          PRODUCT: ${{ vars.STORE_PRODUCT_ID }}
+          AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+        run: |
+          python packaging/store/submit.py "dist/peglane-$VERSION-windows-x64.msix" \
+            --version "$VERSION" --product "$PRODUCT"
+
   release-summary:
     if: ${{ !cancelled() }}
-    needs: [prepare-release, build, installers, release]
+    needs: [prepare-release, build, installers, release, store]
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.prepare-release.outputs.tag }}
@@ -276,6 +356,7 @@ jobs:
       BUILD: ${{ needs.build.result }}
       INSTALLERS: ${{ needs.installers.result }}
       RELEASE: ${{ needs.release.result }}
+      STORE: ${{ needs.store.result }}
       ASSETS: ${{ needs.release.outputs.assets }}
     steps:
       - name: Summarize results
@@ -284,6 +365,7 @@ jobs:
             echo "## Peglane $TAG"
             echo "Dry run — $DRY_RUN"
             echo "Prepare — $PREPARE / Build — $BUILD / Installers — $INSTALLERS / Release — $RELEASE"
+            echo "Microsoft Store submission — $STORE"
             if [ "$RELEASE" = success ]; then
               echo "[Release]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)"
               read -r -a files <<< "$ASSETS"

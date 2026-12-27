@@ -39,7 +39,7 @@ INSTALL_BUILD := release
 PACKAGE := bash packaging/package-macos.sh
 endif
 
-.PHONY: help setup build release dev fmt fmt-check lint check test ci bundle test-install install uninstall run clean
+.PHONY: help setup build release dev fmt fmt-check lint check test ci bundle test-install install uninstall run clean store store-check test-store-submit
 
 help: ## Show this help
 	@echo Peglane development commands
@@ -82,7 +82,19 @@ check: fmt-check lint ## Run fmt-check and lint (no changes)
 test: ## Run the tests
 	$(RUN) cargo test $(CARGO_FLAGS) --workspace --no-fail-fast
 
-ci: check test ## Run the same checks as CI (no changes)
+ci: check test test-store-submit ## Run the same checks as CI (no changes)
+	$(RUN) actionlint
+
+test-store-submit: ## Exercise Store updates against a local test server
+	$(RUN) python -B -m unittest discover -s packaging/store
+
+ifeq ($(OS),Windows_NT)
+store: release ## Build the unsigned MSIX for Partner Center (Windows x64)
+	$(RUN) $(PACKAGE) store
+
+store-check: release ## Pack and verify a disposable MSIX (Windows x64)
+	$(RUN) $(PACKAGE) store-check
+endif
 
 bundle: release ## Package the release build as an app
 	$(RUN) $(PACKAGE) bundle

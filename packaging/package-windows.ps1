@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('bundle','test-install','install','uninstall','run','verify-ci')]
+    [ValidateSet('bundle','test-install','install','uninstall','run','verify-ci','store','store-check')]
     [string]$Action
 )
 $ErrorActionPreference = 'Stop'
@@ -130,7 +130,24 @@ function Test-RunningUpgrade([string]$Directory, [scriptblock]$Upgrade) {
     }
 }
 
+function Assert-WindowsBinaries {
+    foreach ($binary in $binaries) {
+        $stream = [IO.BinaryReader]::new([IO.File]::OpenRead("$bin\$binary"))
+        try {
+            $stream.BaseStream.Position = 0x3c
+            $stream.BaseStream.Position = $stream.ReadInt32()
+            if ($stream.ReadInt32() -ne 0x4550 -or $stream.ReadUInt16() -ne 0x8664) {
+                throw "Expected an x64 executable: $binary"
+            }
+        } finally { $stream.Dispose() }
+    }
+}
+
 switch ($Action) {
+    { $_ -in 'store', 'store-check' } {
+        Assert-WindowsBinaries
+        & "$PSScriptRoot\store\package.ps1" -Version $version -Bin $bin -Dist $dist -TestOnly:($Action -eq 'store-check')
+    }
     'bundle' {
         $compiler = (Get-Command makensis.exe -CommandType Application | Select-Object -First 1).Source
         $pin = Select-String -Path mise.toml -Pattern 'nsis-([0-9.]+)'
@@ -138,16 +155,7 @@ switch ($Action) {
             throw 'Run mise install and use mise exec to select the pinned NSIS version'
         }
         New-Item -ItemType Directory -Force -Path $dist | Out-Null
-        foreach ($binary in $binaries) {
-            $stream = [IO.BinaryReader]::new([IO.File]::OpenRead("$bin\$binary"))
-            try {
-                $stream.BaseStream.Position = 0x3c
-                $stream.BaseStream.Position = $stream.ReadInt32()
-                if ($stream.ReadInt32() -ne 0x4550 -or $stream.ReadUInt16() -ne 0x8664) {
-                    throw "Expected an x64 executable: $binary"
-                }
-            } finally { $stream.Dispose() }
-        }
+        Assert-WindowsBinaries
         Compress-Archive -LiteralPath "$bin\peglane.exe","$bin\peglane-desktop.exe",'LICENSE' -DestinationPath $archive -Force
         & $compiler /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" "/DBIN=$bin" "/DOUTPUT=$installer" "$PSScriptRoot\windows.nsi"
         if ($LASTEXITCODE -ne 0) { throw 'NSIS build failed' }

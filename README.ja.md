@@ -92,6 +92,10 @@ Windows のインストーラーは実行ファイルのパスを大文字と小
 
 両 OS のインストーラーは未署名です。macOS アプリにはアドホック署名を施していますが、Apple の公証は受けていません。アーカイブ版では PATH と自動起動を設定しません。2 つの実行ファイルを同じフォルダに置き、アプリを開く前に展開先でデーモンを起動してください。Windows（ZIP）では PowerShell で `.\peglane.exe daemon`、macOS（tar.gz）ではターミナルで `./Peglane.app/Contents/MacOS/peglane daemon` を実行します。
 
+### Microsoft Store 向けパッケージ
+
+Windows 11 x64 の [Store 版](docs/development.ja.md#microsoft-store)は、アプリ実行エイリアスに `peglane.exe` を登録し、ログイン時にトレイで起動します。最初に一度 Peglane を開き、新しい端末で `peglane status --json` を確認してください。EXE 版とボードやデーモンを共有するため、切り替える前に EXE 版をアンインストールしてください。
+
 ### ソースからインストール
 
 [ビルド環境](docs/development.ja.md)を用意し、リポジトリ直下で `make install` を実行します。macOS では `sudo` を使わずに `/Applications/Peglane.app` を配置し、`~/.local/bin/peglane` に CLI のリンクを作って LaunchAgent を起動します。自分のホームに入れる場合は `make install INSTALL_DIR="$HOME/Applications"` を使います。Windows では `mise exec -- make install` で現在のユーザーにインストールします。

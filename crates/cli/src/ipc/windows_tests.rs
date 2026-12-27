@@ -13,6 +13,18 @@ use windows_sys::Win32::{
 use super::*;
 use crate::ipc;
 
+#[test]
+fn msix_clients_start_their_own_daemon_only() {
+    let root = Path::new(r"C:\Program Files\WindowsApps\Example_1.0_x64");
+    for name in ["peglane.exe", "peglane-desktop.exe"] {
+        let cmd = packaged_daemon(root, &root.join(name)).unwrap();
+        assert_eq!(cmd.get_program(), root.join("peglane.exe"));
+        assert_eq!(cmd.get_current_dir(), Some(root));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["daemon"]);
+        assert!(packaged_daemon(root, &Path::new(r"C:\portable").join(name)).is_none());
+    }
+}
+
 fn pair() -> Result<(Stream, Stream)> {
     let home = tempfile::tempdir()?;
     let mut listener = Listener::bind(home.path())?;

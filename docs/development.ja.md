@@ -57,4 +57,14 @@ Windows では `mise exec -- make install` を実行します。インストー�
 
 既定ブランチから [Release](../.github/workflows/release.yml) を手動で実行します。**既定では公開します。** 試すときは `dry_run` を選択してください。コミットやタグを push せず、リリースも公開せずに配布物を検査できます。
 
-公開時は `prepare-release` が日本時間で `yy.m.counter` 形式の版を決め、ワークスペースの版とロックファイルを更新します。コミットと注釈付きタグをまとめて push し、そのタグからビルドします。公開後にインストーラー 2 点、アーカイブ 2 点、`SHA256SUMS-<バージョン>.txt` を確認してください。
+公開時は `prepare-release` が日本時間で `yy.m.counter` 形式の版を決め、ワークスペースの版とロックファイルを更新します。コミットと注釈付きタグをまとめて push し、そのコミットの SHA をビルド、インストーラーの検査、Store への提出に使います。公開後にインストーラー 2 点、アーカイブ 2 点、`SHA256SUMS-<バージョン>.txt` を確認してください。
+
+## Microsoft Store
+
+1. Partner Center の「製品 ID」から GitHub Actions のリポジトリ変数に値を転記します。`STORE_IDENTITY_NAME` には `Package/Identity/Name`、`STORE_PUBLISHER` には `Package/Identity/Publisher`（`CN=` を含む）、`STORE_PUBLISHER_DISPLAY_NAME` には `Package/Properties/PublisherDisplayName`、`STORE_PRODUCT_ID` には Store ID を設定します。
+2. **初回公開**では `store` をオフにします。Release の本番実行後、Actions の成果物 `store-msix` を展開し、署名前の x64 MSIX を [Partner Center で初回提出](https://learn.microsoft.com/ja-jp/windows/uwp/monetize/create-and-manage-submissions-using-windows-store-services)します。年齢区分、価格、プライバシー情報、日英の掲載文と画像を登録します。審査用メモには、CLI、常駐デーモン、ユーザーが承認したエージェントの起動に `runFullTrust` が必要な理由を書きます。MSIX は GitHub Releases には添付しません。
+3. **更新**には GitHub の環境 `microsoft-store` を使い、ブランチを `main` に限定します。Partner Center 提出用アプリの `AZURE_AD_TENANT_ID`、`AZURE_AD_APPLICATION_CLIENT_ID`、`AZURE_AD_APPLICATION_SECRET` を環境の Secrets に登録します。初回公開後、`main` の Release で `store` をオンにすると、GitHub での公開を確認後、新しい MSIX と登録済み言語の[掲載文](../packaging/store/listings.toml)を提出します。Microsoft が審査処理を受け付けた時点でジョブは終了します。審査結果や公開時期は Partner Center で確認してください。
+
+自動提出の対象は x64 パッケージが 1 つの無料アプリです。価格、対象地域、画像、言語の追加は Partner Center で管理します。手動で更新する版では `store` をオフにして成果物を使います。失敗したジョブを再実行する前に、処理中の申請や下書きを確認してください。API で作った下書きは画面で編集しないでください。確定後のタイムアウトでも申請が受理されている場合があります。
+
+`dry_run` では公開や提出を行いません。Store 変数がすべて未設定のときと同様に、テスト用の製品名で梱包を検査します。Windows SDK がある環境では `mise exec -- make store-check` で一時 MSIX を検査できます。製品情報の環境変数 3 件を設定して `mise exec -- make store` を実行すると、`target/dist/store/peglane-<バージョン>-windows-x64.msix` を作成します。どちらもインストールは行いません。署名済みの Store 版では、更新後にスタートメニュー、CLI のエイリアス、ログイン起動、デーモンの再起動、デスクトップ専用操作を確認します。`mise exec -- make ci` は actionlint と、模擬サーバーとダミーの認証情報を使う `make test-store-submit` も実行します。

@@ -10,6 +10,8 @@ A user can close the board or update the desktop app during an agent session. A 
 
 Run `peglane daemon` at login. It owns the SQLite database, process checks and peer connections. The CLI, MCP server, hooks and `peglane-desktop` send JSON-RPC requests over a Windows named pipe or a Unix domain socket on macOS. The daemon checks the connecting process before accepting desktop-only actions such as approvals.
 
+See [0012](0012-microsoft-store.md) for startup and recovery in the Microsoft Store package.
+
 ## Alternatives
 
 Keeping the database and network in the GUI would simplify installation, but restarting the GUI would interrupt peer votes. Starting a daemon as a child of each agent would tie its lifetime to the agent and require competing processes to agree on who owns the database.

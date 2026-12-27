@@ -92,6 +92,10 @@ Each installer adds `peglane` to PATH and starts the daemon at login. Windows re
 
 Both installers are unsigned. The macOS app is ad hoc signed and has not been notarized. The archives skip PATH and login setup. Keep the two executables together. Before opening the desktop app, start the daemon from the extracted folder with `.\peglane.exe daemon` in Windows PowerShell (ZIP) or `./Peglane.app/Contents/MacOS/peglane daemon` in macOS Terminal (tar.gz).
 
+### Microsoft Store package
+
+The [Store build](docs/development.md#microsoft-store) for Windows 11 x64 registers `peglane.exe` as an app execution alias and starts Peglane in the tray at login. Open Peglane once, then run `peglane status --json` in a new terminal. Remove the EXE installation before switching editions. Both use the same board and daemon.
+
 ### Install from source
 
 After [setting up the build tools](docs/development.md), run `make install` at the repository root. On macOS this installs `/Applications/Peglane.app`, links the CLI at `~/.local/bin/peglane` and starts the user’s LaunchAgent without `sudo`. For a personal app folder, use `make install INSTALL_DIR="$HOME/Applications"`. On Windows, run `mise exec -- make install` for the current user.
