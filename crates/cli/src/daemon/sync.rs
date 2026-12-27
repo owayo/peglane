@@ -485,9 +485,8 @@ impl App {
                 return Ok(());
             }
             s.store
-                .cards()?
+                .repo_cards(repo, false)?
                 .into_iter()
-                .filter(|c| c["repo"] == repo)
                 .filter_map(|c| Some((c["number"].as_u64()?, c)))
                 .collect::<HashMap<_, _>>()
         };

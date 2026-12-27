@@ -72,7 +72,7 @@ pub(super) fn pr_blocker(
     target: &str,
     actor: &Value,
 ) -> Result<Option<Value>> {
-    for c in s.store.cards()? {
+    for c in s.store.pr_candidates(pr, true)? {
         if c["id"] != target
             && (c["id"] == pr || c["pr"].as_u64().is_some_and(|n| github_id(&c, n) == pr))
             && c["holder"].is_object()

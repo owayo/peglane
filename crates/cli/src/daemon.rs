@@ -88,7 +88,7 @@ impl State {
             return Ok(c);
         }
         if id.starts_with("gh:") {
-            for c in self.store.cards()? {
+            for c in self.store.pr_candidates(id, false)? {
                 if c["pr"].as_u64().is_some_and(|pr| github_id(&c, pr) == id) {
                     return Ok(c);
                 }
@@ -366,11 +366,17 @@ impl State {
             }
         }
         let mut cards = vec![];
-        #[cfg(test)]
-        {
-            self.snapshot_reads += 1;
-        }
-        let stored = self.store.cards()?;
+        let stored = if method == "hook" {
+            self.store.hook_candidates()?
+        } else if let Some(repo) = p["repo"].as_str().filter(|repo| !repo.is_empty()) {
+            self.store.repo_cards(repo, true)?
+        } else {
+            #[cfg(test)]
+            {
+                self.snapshot_reads += 1;
+            }
+            self.store.cards()?
+        };
         let feeds = sync::created_feeds(&stored, self.settings["node_id"].as_str().unwrap());
         for mut c in stored {
             if c["kind"] == "sync"
@@ -448,9 +454,11 @@ impl State {
                     continue;
                 }
             }
-            self.decorate(&mut c, peers);
-            c["mine"] = json!(mine);
-            c.as_object_mut().unwrap().remove("previous");
+            if method != "hook" {
+                self.decorate(&mut c, peers);
+                c["mine"] = json!(mine);
+                c.as_object_mut().unwrap().remove("previous");
+            }
             cards.push(c);
         }
         if method == "hook" {
