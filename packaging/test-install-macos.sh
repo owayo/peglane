@@ -3,6 +3,7 @@ set -euo pipefail
 
 # The packaging test owns this temporary directory and has unpacked the archive here.
 root=$(cd "${1:?Missing test directory}" && pwd -P)
+stop_helper=${2:?Missing process helper}
 export HOME="$root/test home"
 export INSTALL_DIR="$HOME/Applications 日本語"
 app="$INSTALL_DIR/Peglane.app"
@@ -36,7 +37,7 @@ export PATH="$root/bin:$HOME/.local/bin:$PATH"
 expect_failure() {
     local message=$1
     shift
-    if bash packaging/local-macos.sh "$@" "$root/check/Scripts/stop-peglane" 2>"$root/error" ||
+    if bash packaging/local-macos.sh "$@" "$stop_helper" 2>"$root/error" ||
         [[ $(cat "$root/error") != *"$message"* ]]; then
         cat "$root/error" >&2
         echo "Expected $1 to fail with '$message'." >&2

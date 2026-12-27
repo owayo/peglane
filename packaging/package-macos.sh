@@ -68,21 +68,26 @@ case "$1" in
         install -m 755 packaging/macos/preinstall packaging/macos/postinstall packaging/macos/agent.sh "$stage/scripts/"
         pkgbuild --root "$stage/root" --component-plist "$stage/components.plist" \
             --identifier com.owayo.peglane.pkg --version "$version" --install-location /Applications \
-            --ownership recommended --scripts "$stage/scripts" "$pkg"
+            --ownership recommended --scripts "$stage/scripts" "$stage/Peglane.pkg"
+        # Installer can show a localized reason before the component's preinstall runs.
+        productbuild --distribution packaging/macos/Distribution.xml \
+            --package-path "$stage" --resources packaging/macos/resources "$pkg"
         ;;
     test-install)
         tar -xzf "$archive" -C "$stage"
         verify_app "$stage/Peglane.app"
         pkgutil --expand-full "$pkg" "$stage/check"
-        verify_app "$stage/check/Payload/Peglane.app"
+        component="$stage/check/Peglane.pkg"
+        verify_app "$component/Payload/Peglane.app"
         for name in preinstall postinstall agent.sh; do
-            test -x "$stage/check/Scripts/$name"
-            cmp "packaging/macos/$name" "$stage/check/Scripts/$name"
+            test -x "$component/Scripts/$name"
+            cmp "packaging/macos/$name" "$component/Scripts/$name"
         done
-        test -x "$stage/check/Scripts/stop-peglane"
-        codesign --verify --strict "$stage/check/Scripts/stop-peglane"
-        bash packaging/test-pkg-upgrade.sh "$stage/check/Scripts"
-        bash packaging/test-install-macos.sh "$stage"
+        test -x "$component/Scripts/stop-peglane"
+        codesign --verify --strict "$component/Scripts/stop-peglane"
+        bash packaging/test-pkg-distribution.sh "$pkg" "$stage"
+        bash packaging/test-pkg-upgrade.sh "$component/Scripts"
+        bash packaging/test-install-macos.sh "$stage" "$component/Scripts/stop-peglane"
         ;;
     uninstall|run) bash packaging/local-macos.sh "$1" ;;
     verify-ci)
