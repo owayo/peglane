@@ -76,7 +76,7 @@ pub(super) fn created_feeds(cards: &[Value], node: &str) -> HashSet<String> {
 
 #[derive(Default)]
 struct AttachmentPrefetch {
-    revision: Value,
+    revision: Option<u64>,
     pc: Value,
     pending: HashSet<(String, u64)>,
     fetched: HashSet<String>,
@@ -84,8 +84,7 @@ struct AttachmentPrefetch {
 
 impl AttachmentPrefetch {
     fn changes(&mut self, store: &Store, settings: &Value) -> Result<Option<Vec<Value>>> {
-        // The per-node cursors advance when a contiguous batch becomes visible.
-        let revision = store.summary()?;
+        let revision = Some(store.card_revision());
         let pc = json!({"node":settings["name"],"os":settings["os"],"node_id":settings["node_id"]});
         if self.revision == revision && self.pc == pc {
             return Ok(None);
@@ -159,7 +158,12 @@ fn idle_prefetch_skips_card_reads() -> Result<()> {
     store.append("R1", json!({"op":"create","fields":{"kind":"request"}}))?;
     poll(&store, &settings)?;
     settings["language"] = json!("ja");
-    for _ in 0..12 {
+    for minute in 0..12 {
+        let at = format!("2026-12-01T00:{minute:02}:00Z");
+        store.append(
+            "sync:org/repo",
+            json!({"op":"github","fields":{"kind":"sync","last_sync":at},"at":at}),
+        )?;
         poll(&store, &settings)?;
     }
     assert_eq!(scans, 2);
@@ -191,6 +195,12 @@ fn prefetch_retries_after_reconnect_without_reloading_cards() -> Result<()> {
         anyhow::bail!("offline")
     });
     store.apply(delta)?;
+    let at = "2026-12-01T00:00:00Z";
+    peer.append(
+        "sync:org/repo",
+        json!({"op":"github","fields":{"kind":"sync","last_sync":at},"at":at}),
+    )?;
+    store.apply(peer.delta(&store.summary()?)?)?;
     assert!(prefetch.changes(&store, &settings)?.is_none());
     prefetch.retry(|hash, size| {
         assert_eq!((hash, size), ("file", 4));

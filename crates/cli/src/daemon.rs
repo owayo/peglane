@@ -33,11 +33,11 @@ pub(crate) fn saved_agent_folders() -> Result<Value> {
     Ok(config::read(&home()?)?["agent_folders"].take())
 }
 
-// Store::summary covers local writes and replicated events. Presence and the
+// The store revision covers local writes and replicated cards. Presence and the
 // 30-day retention boundary can change visible cards without a write.
 struct CardVersion {
     id: String,
-    cursor: Value,
+    revision: u64,
     node_id: Value,
     sessions: Value,
     online: HashSet<String>,
@@ -337,9 +337,9 @@ impl State {
             if p.as_object()
                 .is_some_and(|args| args.keys().all(|k| k == "cards_version"))
             {
-                let cursor = self.store.summary()?;
+                let revision = self.store.card_revision();
                 let previous = self.card_version.as_ref().filter(|v| {
-                    v.cursor == cursor
+                    v.revision == revision
                         && v.node_id == self.settings["node_id"]
                         && v.sessions == result["sessions"]
                         && v.online == online
@@ -355,7 +355,7 @@ impl State {
                     result["cards_version"] = json!(id);
                     next_version = Some(CardVersion {
                         id,
-                        cursor,
+                        revision,
                         node_id: self.settings["node_id"].clone(),
                         sessions: result["sessions"].clone(),
                         online,

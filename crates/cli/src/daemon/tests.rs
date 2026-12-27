@@ -273,6 +273,11 @@ fn desktop_snapshot_skips_unchanged_cards_at_any_board_size() -> Result<()> {
         let full = app.snapshot("snapshot", &json!({}), &Value::Null)?;
         assert_eq!(app.shared.lock().snapshot_reads, reads + 1);
         assert_eq!(full["cards"].as_array().unwrap().len(), count as usize);
+        let at = format!("2026-12-01T00:00:00.{count:09}Z");
+        app.shared.lock().store.append(
+            "sync:org/repo",
+            json!({"op":"github","fields":{"kind":"sync","last_sync":at},"at":at}),
+        )?;
         let params = json!({"cards_version":full["cards_version"]});
         let unchanged = app.snapshot("snapshot", &params, &Value::Null)?;
         assert_eq!(app.shared.lock().snapshot_reads, reads + 1);
@@ -291,6 +296,21 @@ fn desktop_snapshot_skips_unchanged_cards_at_any_board_size() -> Result<()> {
         );
         previous = count;
     }
+    Ok(())
+}
+
+#[test]
+fn desktop_snapshot_invalidates_when_only_the_created_account_changes() -> Result<()> {
+    let (app, _home) = sandbox()?;
+    app.refresh_created(|| Ok(("alice".into(), vec![authored(1)])))?;
+    let poll = |args: Value| app.snapshot("snapshot", &args, &Value::Null);
+    let first = poll(json!({}))?;
+    assert_eq!(first["cards"][0]["number"], 1);
+    app.refresh_created(|| Ok(("bob".into(), Vec::new())))?;
+    let changed = poll(json!({"cards_version": first["cards_version"]}))?;
+    assert_eq!(changed["cards"], json!([]));
+    assert_ne!(changed["cards_version"], first["cards_version"]);
+    assert_eq!(app.shared.lock().snapshot_reads, 2);
     Ok(())
 }
 
