@@ -83,6 +83,87 @@ fn is_reply(entry: &Value) -> bool {
             .is_some_and(|note| !note.trim().is_empty())
 }
 
+// Keep the exact JSON equality used by same(), including a missing provider.
+type SessionKey<'a> = (&'a Value, &'a Value, &'a str);
+type SessionIndex<'a> = HashMap<SessionKey<'a>, &'a Value>;
+
+fn session_key(session: &Value) -> Option<SessionKey<'_>> {
+    Some((
+        &session["node_id"],
+        &session["provider"],
+        session["session"].as_str()?,
+    ))
+}
+
+fn index_sessions<'a>(sessions: impl Iterator<Item = &'a Value>) -> SessionIndex<'a> {
+    let mut index = HashMap::new();
+    for session in sessions {
+        if let Some(key) = session_key(session) {
+            // Preserve the first match in local run order or the peer's original order.
+            index.entry(key).or_insert(session);
+        }
+    }
+    index
+}
+
+// Keep each peer's presence scoped to its sender, even for inconsistent remote rows.
+struct HolderSessions<'a> {
+    local: &'a Value,
+    sessions: &'a Sessions,
+    remote: &'a HashMap<String, Vec<Value>>,
+    nodes: HashMap<&'a str, Option<SessionIndex<'a>>>,
+}
+
+impl<'a> HolderSessions<'a> {
+    fn new(
+        local: &'a Value,
+        sessions: &'a Sessions,
+        remote: &'a HashMap<String, Vec<Value>>,
+        peers: &'a [Peer],
+    ) -> Self {
+        let nodes = peers
+            .iter()
+            .filter(|p| p.online)
+            .map(|p| p.node_id.as_str())
+            .chain(local.as_str())
+            .map(|id| (id, None))
+            .collect();
+        Self {
+            local,
+            sessions,
+            remote,
+            nodes,
+        }
+    }
+
+    fn decorate(&mut self, holder: &mut Value) {
+        let id = holder["node_id"].as_str().unwrap_or_default();
+        let Some(node) = self.nodes.get_mut(id) else {
+            holder["state"] = json!("offline");
+            return;
+        };
+        let index = node.get_or_insert_with(|| {
+            if self.local == id {
+                index_sessions(self.sessions.iter())
+            } else {
+                index_sessions(self.remote.get(id).into_iter().flatten())
+            }
+        });
+        let current = session_key(holder).and_then(|key| index.get(&key).copied());
+        show_session(holder, current);
+    }
+}
+
+fn show_session(holder: &mut Value, current: Option<&Value>) {
+    if let Some(current) = current {
+        for field in ["state", "node", "branch", "account", "display_name"] {
+            holder[field] = current[field].clone();
+        }
+    } else {
+        holder["state"] = json!("interrupted");
+    }
+}
+
 impl State {
     fn lookup(&self, id: &str) -> Result<Value> {
         if let Some(c) = self.store.get(id)? {
@@ -126,21 +207,19 @@ impl State {
         }
         let h = &mut c["holder"];
         let id = h["node_id"].as_str().unwrap_or_default();
-        let sessions = if self.settings["node_id"] == id {
-            self.sessions.list()
+        let current = if self.settings["node_id"] == id {
+            self.sessions.iter().find(|s| same(s, h))
         } else if peers.iter().any(|p| p.online && p.node_id == id) {
-            self.remote.get(id).cloned().unwrap_or_default()
+            self.remote
+                .get(id)
+                .into_iter()
+                .flatten()
+                .find(|s| same(s, h))
         } else {
             h["state"] = json!("offline");
             return;
         };
-        if let Some(current) = sessions.iter().find(|s| same(s, h)) {
-            for field in ["state", "node", "branch", "account", "display_name"] {
-                h[field] = current[field].clone();
-            }
-        } else {
-            h["state"] = json!("interrupted");
-        }
+        show_session(h, current);
     }
 
     fn observe_run(&mut self, h: &Value) -> Result<()> {
@@ -379,6 +458,7 @@ impl State {
             self.store.cards()?
         };
         let feeds = sync::created_feeds(&stored, self.settings["node_id"].as_str().unwrap());
+        let mut holders = None;
         for mut c in stored {
             if c["kind"] == "sync"
                 || c["status"] == "todo"
@@ -461,7 +541,18 @@ impl State {
                 }
             }
             if method != "hook" {
-                self.decorate(&mut c, peers);
+                if c["holder"].is_object() {
+                    holders
+                        .get_or_insert_with(|| {
+                            HolderSessions::new(
+                                &self.settings["node_id"],
+                                &self.sessions,
+                                &self.remote,
+                                peers,
+                            )
+                        })
+                        .decorate(&mut c["holder"]);
+                }
                 c["mine"] = json!(mine);
                 c.as_object_mut().unwrap().remove("previous");
             }

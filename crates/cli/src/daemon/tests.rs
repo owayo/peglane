@@ -1670,3 +1670,74 @@ fn pr_aliases_follow_unheld_links_in_id_order_and_prefer_direct_cards() -> Resul
     assert_eq!(s.lookup(pr)?["id"], pr);
     Ok(())
 }
+
+#[test]
+fn holder_presence_matches_detail_order_and_is_scoped_to_each_response() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let mut local = actor("shared");
+    local["pid"] = json!(17);
+    let mut other = local.clone();
+    other["session"] = json!("different");
+    other["run_id"] = json!("other");
+    let mut remote = local.clone();
+    remote["node_id"] = json!("two");
+    let mut absent = remote.clone();
+    absent["provider"] = json!("claude-code");
+    for (i, holder) in [&local, &other, &remote, &absent].into_iter().enumerate() {
+        let n = i as u64 + 1;
+        let p = json!({"card":format!("org/repo#{n}"),"github_state":authored(n)});
+        assert_eq!(app.claim(&p, holder, false)?["result"], "granted");
+    }
+    let mut state = app.shared.lock();
+    for (holder, run, branch) in [
+        (&local, "b", "second"),
+        (&local, "a", "first"),
+        (&other, "c", "other"),
+    ] {
+        let mut session = holder.clone();
+        session["run_id"] = json!(run);
+        session["branch"] = json!(branch);
+        state.sessions.restore(&session);
+    }
+    let mut first = remote.clone();
+    first["branch"] = json!("remote");
+    first["state"] = json!("waiting");
+    let mut second = remote.clone();
+    second["branch"] = json!("later");
+    state.remote.insert("two".into(), vec![first, second]);
+    // A different peer cannot provide presence for another PC.
+    state.remote.insert("three".into(), vec![absent]);
+    let check = |state: &mut State, online: bool| -> Result<Value> {
+        let peers = ["three", "two"].map(|id| Peer {
+            node_id: id.into(),
+            name: id.into(),
+            emoji: String::new(),
+            address: String::new(),
+            online: id == "three" || online,
+        });
+        let response = state.snapshot("snapshot", &json!({}), &Value::Null, &peers, Utc::now())?;
+        let cards = &response["cards"];
+        assert_eq!(cards.as_array().unwrap().len(), 4);
+        for c in cards.as_array().unwrap() {
+            let mut detail = state.lookup(c["id"].as_str().unwrap())?;
+            state.decorate(&mut detail, &peers);
+            assert_eq!(c["holder"], detail["holder"]);
+        }
+        assert_eq!(cards[0]["holder"]["branch"], "first");
+        assert_eq!(cards[1]["holder"]["branch"], "other");
+        assert_eq!(
+            cards[2]["holder"]["state"],
+            if online { "waiting" } else { "offline" }
+        );
+        assert_eq!(
+            cards[3]["holder"]["state"],
+            if online { "interrupted" } else { "offline" }
+        );
+        Ok(cards[2]["holder"]["branch"].clone())
+    };
+    assert_eq!(check(&mut state, true)?, "remote");
+    check(&mut state, false)?;
+    state.remote.get_mut("two").unwrap()[0]["branch"] = json!("updated");
+    assert_eq!(check(&mut state, true)?, "updated");
+    Ok(())
+}

@@ -383,6 +383,12 @@ impl Sessions {
     }
 }
 
+impl Sessions {
+    pub fn iter(&self) -> impl Iterator<Item = &Value> {
+        self.live.values()
+    }
+}
+
 fn pid(holder: &Value) -> Option<Pid> {
     u32::try_from(holder["pid"].as_u64()?)
         .ok()
