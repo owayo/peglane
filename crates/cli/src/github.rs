@@ -370,6 +370,24 @@ impl Client {
             .context("GitHub Issue or PR not found")
     }
 
+    /// Coordination needs the complete closing set and current head in one observation.
+    pub fn coordination_target(&self, repo: &str, number: u64) -> Result<(String, Vec<u64>)> {
+        ensure!((1..=i32::MAX as u64).contains(&number), "Invalid PR number");
+        let doc = format!(
+            "query Coordination($owner: String!, $name: String!) {{
+            viewer {{ login }} repository(owner: $owner, name: $name) {{
+                nameWithOwner pullRequest(number: {number}) {{
+                    number state headRefOid closingIssuesReferences(first: 100) {{
+                        totalCount nodes {{ number state repository {{ nameWithOwner }} }}
+                    }}
+                }}
+            }}
+        }}"
+        );
+        let (_, data) = read_page(self.query(Some(repo), &doc, false)?)?;
+        coordination_target(repo, number, &data)
+    }
+
     pub fn refresh(&self, repo: &str, tracked: &[u64]) -> Result<Vec<Value>> {
         let pages = self.query(Some(repo), &format!("{OPEN}{ISSUE}"), true)?;
         collect(repo, tracked, pages, |repo, numbers| {
@@ -382,6 +400,45 @@ impl Client {
     pub fn created(&self) -> Result<(String, Vec<Value>)> {
         collect_created(self.query(None, &format!("{CREATED}{ISSUE}"), true)?)
     }
+}
+
+fn coordination_target(repo: &str, number: u64, data: &Value) -> Result<(String, Vec<u64>)> {
+    let pr = &data["pullRequest"];
+    let links = &pr["closingIssuesReferences"];
+    let head = pr["headRefOid"].as_str().context("Missing PR head")?;
+    let nodes = links["nodes"]
+        .as_array()
+        .context("Missing closing Issues")?;
+    ensure!(
+        data["nameWithOwner"]
+            .as_str()
+            .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+            && pr["number"] == number
+            && pr["state"] == "OPEN"
+            && head.len() == 40
+            && head.bytes().all(|c| c.is_ascii_hexdigit())
+            && links["totalCount"] == nodes.len() as u64
+            && !nodes.is_empty(),
+        "Expected an open PR with a complete list of closing Issues"
+    );
+    let mut issues = Vec::new();
+    for item in nodes {
+        let link: Link = serde_json::from_value(item.clone())?;
+        ensure!(
+            link.repository.name.eq_ignore_ascii_case(repo)
+                && link.state == "OPEN"
+                && link.number > 0
+                && link.number != number,
+            "Coordination requires open Issues in the PR repository"
+        );
+        issues.push(link.number);
+    }
+    issues.sort_unstable();
+    ensure!(
+        issues.windows(2).all(|w| w[0] != w[1]),
+        "Duplicate closing Issue"
+    );
+    Ok((head.to_owned(), issues))
 }
 
 pub fn is_complete(kind: &str, state: &str) -> bool {
@@ -495,6 +552,34 @@ fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordination_requires_complete_open_links_on_the_same_repository() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let data = json!({"nameWithOwner":"A/B","pullRequest":{"number":4,"state":"OPEN",
+        "headRefOid":head,"closingIssuesReferences":{"totalCount":2,"nodes":[
+            {"number":3,"state":"OPEN","repository":{"nameWithOwner":"a/b"}},
+            {"number":1,"state":"OPEN","repository":{"nameWithOwner":"A/B"}}
+        ]}}});
+        assert_eq!(
+            coordination_target("a/b", 4, &data).unwrap(),
+            (head.into(), vec![1, 3])
+        );
+        for (path, bad) in [
+            ("/state", json!("MERGED")),
+            ("/headRefOid", json!("short")),
+            ("/closingIssuesReferences/totalCount", json!(3)),
+            (
+                "/closingIssuesReferences/nodes/1/repository/nameWithOwner",
+                json!("other/repo"),
+            ),
+            ("/closingIssuesReferences/nodes/0/number", json!(1)),
+        ] {
+            let mut changed = data.clone();
+            *changed["pullRequest"].pointer_mut(path).unwrap() = bad;
+            assert!(coordination_target("a/b", 4, &changed).is_err());
+        }
+    }
 
     #[test]
     fn gh_sends_only_read_query_and_raw_variables_to_github_dot_com() -> Result<()> {
