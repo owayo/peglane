@@ -337,9 +337,11 @@ fn read_page(mut page: Value) -> Result<(String, Value)> {
     Ok((viewer, repo))
 }
 
+pub(crate) const LOOKUP_BATCH: usize = 40;
+
 impl Client {
     // Re-check absent numbers directly. Batch independent lookups to avoid a round trip per issue.
-    fn by_number(&self, repo: &str, numbers: &[u64]) -> Result<Vec<Value>> {
+    pub(crate) fn by_number(&self, repo: &str, numbers: &[u64]) -> Result<Vec<Value>> {
         let mut doc = String::from(
             "query ByNumber($owner: String!, $name: String!) { viewer { login } repository(owner: $owner, name: $name) {",
         );
@@ -543,7 +545,7 @@ fn collect(
         .copied()
         .filter(|n| seen.insert(*n))
         .collect();
-    for batch in missing.chunks(40) {
+    for batch in missing.chunks(LOOKUP_BATCH) {
         rows.extend(lookup(repo, batch)?);
     }
     Ok(rows)

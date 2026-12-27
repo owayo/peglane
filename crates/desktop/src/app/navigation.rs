@@ -257,6 +257,18 @@ impl Screen {
             .px_4()
             .py_1()
             .child(small(message).text_color(rgb(INK)))
+            .when(report.closed > 0, |el| {
+                el.child(
+                    small(t!("refresh_closed", n = report.closed).into_owned())
+                        .text_color(rgb(INK)),
+                )
+            })
+            .when(report.unchecked > 0, |el| {
+                el.child(
+                    small(t!("refresh_unchecked", n = report.unchecked).into_owned())
+                        .text_color(rgb(INK)),
+                )
+            })
             .when(hidden > 0, |el| {
                 el.child(small(t!("refresh_hidden", n = hidden).into_owned()))
                     .child(self.clear_filters_button("show-issues", cx).link())

@@ -1020,6 +1020,161 @@ fn quiet_hooks_keep_state_and_clear_only_the_ended_runs_history() -> Result<()> 
     Ok(())
 }
 
+impl App {
+    fn refresh_created(
+        &self,
+        fetch: impl FnOnce() -> Result<(String, Vec<Value>)>,
+    ) -> Result<Value> {
+        self.refresh_issues(fetch, |_, _| Ok(vec![]))
+    }
+}
+
+fn closed_issue(n: u64) -> Value {
+    let mut issue = authored(n);
+    issue["state"] = json!("closed");
+    issue["repo"] = json!("org/repo");
+    issue["closed_at"] = json!("2026-01-02T03:04:05Z");
+    issue
+}
+
+#[test]
+fn manual_refresh_completes_an_interrupted_claim_and_preserves_reopening() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let fetch = || Ok(("Me".into(), vec![authored(1)]));
+    app.refresh_created(fetch)?;
+    let owner = actor("first");
+    let p = json!({"card":"org/repo#1", "github_state":authored(1)});
+    let claim = app.claim(&p, &owner, false)?;
+    app.task(
+        "task_update",
+        &json!({"card":claim["card"],"note":"in progress"}),
+        &owner,
+        false,
+    )?;
+    // The local session is no longer live but its claim is still persisted.
+    let before = app.shared.lock().card(&p)?;
+    assert_eq!(before["status"], "doing");
+    assert_eq!(board(&app)?[0]["holder"]["state"], "interrupted");
+    let result = app.refresh_issues(
+        || Ok(("me".into(), vec![])),
+        |repo, numbers| {
+            assert_eq!((repo, numbers), ("org/repo", &[1][..]));
+            assert!(app.shared.0.try_lock().is_ok());
+            Ok(vec![closed_issue(1)])
+        },
+    )?;
+    let done = app.shared.lock().card(&p)?;
+    assert_eq!(done["status"], "done");
+    assert!(done["holder"].is_null());
+    assert_eq!(done["closed_at"], "2026-01-02T03:04:05Z");
+    assert_eq!(done["thread"], before["thread"]);
+    assert_eq!(done["created_feed"], "me");
+    assert_eq!(result["closed"], 1);
+    assert_eq!(board(&app)?[0]["status"], "done");
+    app.refresh_issues(
+        || Ok(("me".into(), vec![])),
+        |_, _| panic!("already closed"),
+    )?;
+    assert_eq!(app.shared.lock().card(&p)?, done);
+    app.refresh_created(fetch)?;
+    let reopened = app.shared.lock().card(&p)?;
+    assert_eq!(reopened["status"], "todo");
+    assert!(reopened["closed_at"].is_null());
+    assert_eq!(reopened["thread"], before["thread"]);
+    Ok(())
+}
+
+#[test]
+fn manual_refresh_checks_review_and_watched_issues_without_overwriting_new_work() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let a = actor("first");
+    let claim = |n| {
+        app.claim(
+            &json!({"card":format!("org/repo#{n}"), "github_state":authored(n)}),
+            &a,
+            false,
+        )
+    };
+    app.refresh_created(|| Ok(("me".into(), vec![authored(1), authored(2), authored(3)])))?;
+    claim(1)?;
+    app.task(
+        "task_update",
+        &json!({"card":"org/repo#1","pr":10}),
+        &a,
+        false,
+    )?;
+    assert_eq!(
+        app.shared.lock().lookup("gh:org/repo#1")?["status"],
+        "review"
+    );
+    {
+        let mut s = app.shared.lock();
+        s.store.append(
+            "gh:org/repo#4",
+            json!({
+                "op":"github","fields":sync::github_fields("org/repo",4,&authored(4)),"at":now()
+            }),
+        )?;
+    }
+    let result = app.refresh_issues(
+        || Ok(("me".into(), vec![authored(2)])),
+        |repo, numbers| {
+            assert_eq!(repo, "org/repo");
+            assert_eq!(numbers, [1, 3, 4]);
+            claim(3)?;
+            Ok(vec![closed_issue(1), closed_issue(3), closed_issue(4)])
+        },
+    )?;
+    assert_eq!(result["closed"], 2);
+    assert_eq!(result["unchecked"], 1);
+    assert_eq!(result["created_ids"], json!(["gh:org/repo#2"]));
+    let s = app.shared.lock();
+    for (n, expected) in [(1, "done"), (2, "todo"), (3, "doing"), (4, "done")] {
+        assert_eq!(s.lookup(&format!("gh:org/repo#{n}"))?["status"], expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn manual_refresh_ignores_missing_inaccessible_and_mismatched_issues() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let a = actor("first");
+    for n in 1..=5 {
+        let repo = if n == 5 { "private/repo" } else { "org/repo" };
+        let mut issue = authored(n);
+        issue["repo"] = json!(repo);
+        app.claim(
+            &json!({"card":format!("{repo}#{n}"), "github_state":issue}),
+            &a,
+            false,
+        )?;
+    }
+    let result = app.refresh_issues(
+        || Ok(("me".into(), vec![])),
+        |repo, _| {
+            if repo == "private/repo" {
+                bail!("inaccessible");
+            }
+            let mut wrong = closed_issue(1);
+            wrong["repo"] = json!("another/repo");
+            let mut pr = closed_issue(2);
+            pr["kind"] = json!("pr");
+            Ok(vec![wrong, pr, closed_issue(4)])
+        },
+    )?;
+    assert_eq!(result["closed"], 1);
+    assert_eq!(result["unchecked"], 4);
+    let cards = board(&app)?;
+    assert_eq!(cards.len(), 5);
+    for card in cards {
+        assert_eq!(
+            card["status"],
+            if card["number"] == 4 { "done" } else { "doing" }
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn created_refresh_is_atomic_idempotent_and_reversible() -> Result<()> {
     let (app, _dir) = sandbox()?;

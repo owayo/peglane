@@ -76,6 +76,68 @@ pub(super) fn created_feeds(cards: &[Value], node: &str) -> HashSet<String> {
     accounts
 }
 
+// The Created list omits both closed issues and issues authored by others.
+// Resolve only the unknown states and never infer completion from absence.
+fn check_closures(
+    known: &HashMap<&str, &Value>,
+    open: &HashSet<String>,
+    feed: &str,
+    mut lookup: impl FnMut(&str, &[u64]) -> Result<Vec<Value>>,
+) -> (HashMap<String, Value>, usize) {
+    let mut missing = BTreeMap::<&str, Vec<u64>>::new();
+    for (&id, &card) in known {
+        if card["kind"] != "issue"
+            || card["status"] == "done"
+            || open.contains(id)
+            || card["status"] == "todo"
+                && card["created_feed"]
+                    .as_str()
+                    .is_some_and(|login| login != feed)
+        {
+            continue;
+        }
+        if let (Some(repo), Some(number)) = (card["repo"].as_str(), card["number"].as_u64())
+            && id == format!("gh:{repo}#{number}")
+        {
+            missing.entry(repo).or_default().push(number);
+        }
+    }
+    let mut closures = HashMap::new();
+    let mut unchecked = 0;
+    for (repo, mut numbers) in missing {
+        numbers.sort_unstable();
+        for chunk in numbers.chunks(github::LOOKUP_BATCH) {
+            let mut pending: HashSet<_> = chunk.iter().copied().collect();
+            // A private or deleted repository must not block the others.
+            let Ok(rows) = lookup(repo, chunk) else {
+                unchecked += chunk.len();
+                continue;
+            };
+            for row in rows {
+                let Some(n) = row["number"].as_u64() else {
+                    continue;
+                };
+                if row["repo"] != repo
+                    || row["kind"] != "issue"
+                    || !matches!(row["state"].as_str(), Some("open" | "closed"))
+                    || !pending.remove(&n)
+                {
+                    continue;
+                }
+                if row["state"] == "closed" {
+                    let mut fields = json!({"status":"done"});
+                    if let Some(at) = github::closed_at(&row) {
+                        fields["closed_at"] = json!(at);
+                    }
+                    closures.insert(format!("gh:{repo}#{n}"), fields);
+                }
+            }
+            unchecked += pending.len();
+        }
+    }
+    (closures, unchecked)
+}
+
 #[derive(Default)]
 struct AttachmentPrefetch {
     revision: Option<u64>,
@@ -377,9 +439,10 @@ impl App {
         )
     }
 
-    pub(super) fn refresh_created(
+    pub(super) fn refresh_issues(
         &self,
         fetch: impl FnOnce() -> Result<(String, Vec<Value>)>,
+        lookup: impl FnMut(&str, &[u64]) -> Result<Vec<Value>>,
     ) -> Result<Value> {
         let _guard = self
             .refresh_lock
@@ -396,17 +459,23 @@ impl App {
         ensure!(!login.trim().is_empty(), "Missing GitHub login");
         let feed = login.to_ascii_lowercase();
         let mut candidates = BTreeMap::new();
+        let mut open = HashSet::new();
         for issue in issues {
+            let repo = issue["repo"]
+                .as_str()
+                .context("Missing repository")?
+                .to_ascii_lowercase();
+            let number = issue["number"].as_u64().context("Missing issue number")?;
+            let id = canonical(&format!("{repo}#{number}"))?;
+            if issue["kind"] == "issue" && issue["state"] == "open" {
+                open.insert(id.clone());
+            }
             if github::unstarted(&issue) {
-                let repo = issue["repo"]
-                    .as_str()
-                    .context("Missing repository")?
-                    .to_ascii_lowercase();
-                let number = issue["number"].as_u64().context("Missing issue number")?;
-                let id = canonical(&format!("{repo}#{number}"))?;
                 candidates.insert(id, github_fields(&repo, number, &issue));
             }
         }
+
+        let (mut closures, mut unchecked) = check_closures(&known, &open, &feed, lookup);
         let mut s = self.shared.lock();
         let at = now();
         let mut batch = vec![];
@@ -478,7 +547,20 @@ impl App {
                 }),
             ));
         }
+        let mut closed = 0;
         for (id, card) in known {
+            if let Some(fields) = closures.remove(id) {
+                if s.store.get(id)?.as_ref() == Some(card) {
+                    batch.push((id.to_owned(), json!({
+                        "op":"github","fields":fields,"at":at,
+                        "base":generation(card),"owner":card["stamp"],"close_issue":card["updated_at"]
+                    })));
+                    closed += 1;
+                } else {
+                    unchecked += 1;
+                }
+                continue;
+            }
             if card["kind"] == "issue"
                 && card["created_feed"] == feed
                 && card["status"] == "todo"
@@ -501,7 +583,7 @@ impl App {
             drop(s);
             self.net().notify();
         }
-        Ok(json!({"ok":true,"login":login,"created_ids":ids}))
+        Ok(json!({"ok":true,"login":login,"created_ids":ids,"closed":closed,"unchecked":unchecked}))
     }
 
     fn refresh_repos(&self) -> Result<()> {

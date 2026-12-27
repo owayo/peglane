@@ -190,6 +190,8 @@ Choose another method and select **Switch connection** to verify it before repla
 
 On the board, select **Refresh issues**. Peglane checks the [issues you created](https://github.com/issues/created) under the account connected on this computer across repositories accessible through the selected method. Open issues without a Peglane claim appear in **To do** even if someone is assigned on GitHub. A linked branch or an open linked pull request still excludes an issue from this refresh. GitHub assignments and the checks when claiming work stay the same.
 
+**Refresh issues** also checks unfinished issues on the board, including those in unwatched repositories. When GitHub confirms closure, Peglane moves the card to **Done** and keeps its history, even if it was in progress or in review. The result shows how many issues moved to **Done** and how many could not be verified. An inaccessible issue stays unfinished. A claim that changes during the check is left intact.
+
 If you reopen an issue you previously imported this way, refresh with the same account. Once the issue meets the conditions above, its original card returns to **To do** with its history intact.
 
 The result shows the account and the number of matches, including cards already on the board. If filters hide any matches, select **Clear filters**. Refreshing leaves the watch list and its automatic sync unchanged.

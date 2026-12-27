@@ -441,6 +441,8 @@ fn search_text(card: &Value, data: &Value, text: &mut String) -> Box<str> {
 pub struct IssueRefresh {
     pub login: String,
     pub ids: BTreeSet<String>,
+    pub closed: u64,
+    pub unchecked: u64,
 }
 
 impl IssueRefresh {
@@ -452,6 +454,8 @@ impl IssueRefresh {
         Some(Self {
             login: login.to_owned(),
             ids: serde_json::from_value(reply["created_ids"].clone()).ok()?,
+            closed: reply["closed"].as_u64().unwrap_or_default(),
+            unchecked: reply["unchecked"].as_u64().unwrap_or_default(),
         })
     }
 
@@ -767,6 +771,12 @@ mod tests {
             {"id":"gh:other/project#14","status":"todo"}
         ]});
         assert_eq!(report.login, "user");
+        assert_eq!((report.closed, report.unchecked), (0, 0));
+        let updated = IssueRefresh::from_reply(&json!({
+            "ok":true,"login":"user","created_ids":[],"closed":2,"unchecked":1
+        }))
+        .unwrap();
+        assert_eq!((updated.closed, updated.unchecked), (2, 1));
         let mut filters = CardFilters::default();
         assert_eq!(
             report.hidden(&snapshot, &filters.results(&snapshot, false).cards),
