@@ -1,6 +1,7 @@
 use super::*;
 use gpui::{HighlightStyle, StyledText};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use std::{collections::HashMap, ops::Range};
 
 pub(super) fn release_confirmation(card: &Value) -> Option<(&'static str, Value)> {
     card["holder"].is_object().then(|| {
@@ -12,11 +13,12 @@ pub(super) fn release_confirmation(card: &Value) -> Option<(&'static str, Value)
 }
 
 impl Screen {
-    pub(super) fn detail(&self, cx: &Context<Self>) -> impl IntoElement {
-        let card = list(&self.data, "cards")
-            .iter()
-            .find(|card| card["id"] == self.selected)
+    pub(super) fn detail(&mut self, cx: &Context<Self>) -> impl IntoElement {
+        let card = self
+            .card_index
+            .get(&self.data, &self.selected)
             .expect("selected card");
+        self.detail_cache.prepare(card);
         let fields = self.fields.as_ref().expect("detail fields");
         let mut pane = col()
             .id("detail")
@@ -108,13 +110,13 @@ impl Screen {
                 dest
             }
         )));
-        for body in [s(card, "body"), s(offer, "note")] {
-            if !body.is_empty() {
+        for body in &self.detail_cache.previews {
+            if !body.source.is_empty() {
                 pane = pane.child(
                     col()
                         .gap_1()
                         .child(small(t!("preview").into_owned()))
-                        .children(markdown(body)),
+                        .children(body.blocks.iter().map(MarkdownBlock::render)),
                 );
             }
         }
@@ -234,19 +236,15 @@ impl Screen {
             ));
         }
         pane = pane.child(title(t!("thread").into_owned()));
-        for message in list(card, "thread") {
+        for (message, note) in list(card, "thread").iter().zip(&self.detail_cache.history) {
             pane = pane.child(
                 col()
                     .gap_1()
                     .border_t_1()
                     .border_color(rgb(LINE))
                     .pt_2()
-                    .child(small(format!(
-                        "{}  ·  {}",
-                        s(message, "author"),
-                        age(s(message, "at"))
-                    )))
-                    .children(markdown(s(message, "note"))),
+                    .child(small(history_label(message)))
+                    .children(note.blocks.iter().map(MarkdownBlock::render)),
             );
         }
         let mut actions = wrap()
@@ -345,8 +343,92 @@ pub(super) fn github_url(card: &Value) -> Option<String> {
     ))
 }
 
+fn history_label(message: &Value) -> String {
+    format!("{}  ·  {}", s(message, "author"), age(s(message, "at")))
+}
+
+#[derive(Default)]
+pub(super) struct DetailCache {
+    previews: [Rc<Markdown>; 2],
+    history: Vec<Rc<Markdown>>,
+    #[cfg(test)]
+    parses: usize,
+}
+
+#[derive(Default)]
+struct Markdown {
+    source: String,
+    blocks: Vec<MarkdownBlock>,
+}
+
+impl DetailCache {
+    fn prepare<'a>(&mut self, card: &'a Value) {
+        let previews = [s(card, "body"), s(&card["handoff"], "note")];
+        let notes = list(card, "thread").iter().map(|row| s(row, "note"));
+        if self
+            .previews
+            .iter()
+            .map(|doc| doc.source.as_str())
+            .eq(previews)
+            && self
+                .history
+                .iter()
+                .map(|doc| doc.source.as_str())
+                .eq(notes.clone())
+        {
+            return;
+        }
+
+        // Reconcile by exact text, even if late events moved the rows. This
+        // temporary index drops every document absent from the new selection.
+        let mut known: HashMap<_, _> = self
+            .previews
+            .iter()
+            .chain(&self.history)
+            .map(|doc| (doc.source.as_str(), Rc::clone(doc)))
+            .collect();
+        let mut document = |source: &'a str| {
+            Rc::clone(known.entry(source).or_insert_with(|| {
+                if source.is_empty() {
+                    return Rc::default();
+                }
+                #[cfg(test)]
+                {
+                    self.parses += 1;
+                }
+                Rc::new(Markdown {
+                    source: source.to_owned(),
+                    blocks: markdown(source),
+                })
+            }))
+        };
+        let previews = previews.map(&mut document);
+        self.history = notes.map(document).collect();
+        self.previews = previews;
+    }
+}
+
+struct MarkdownBlock {
+    text: SharedString,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    heading: bool,
+    code: bool,
+}
+
+impl MarkdownBlock {
+    fn render(&self) -> Div {
+        div()
+            .line_height(px(21.))
+            .when(self.heading, |el| {
+                el.font_weight(FontWeight::SEMIBOLD).text_size(px(16.))
+            })
+            .when(self.code, |el| el.bg(rgb(BG)).p_2().rounded_md())
+            .child(StyledText::new(self.text.clone()).with_highlights(self.highlights.clone()))
+    }
+}
+
 // Markdown is rendered as native text only. Do not fetch linked images or run HTML.
-fn markdown(source: &str) -> Vec<Div> {
+fn markdown(source: &str) -> Vec<MarkdownBlock> {
     let mut blocks = Vec::new();
     let mut text = String::new();
     let mut highlights = Vec::new();
@@ -387,18 +469,12 @@ fn markdown(source: &str) -> Vec<Div> {
                 | TagEnd::HtmlBlock,
             ) => {
                 if !text.is_empty() {
-                    blocks.push(
-                        div()
-                            .line_height(px(21.))
-                            .when(heading, |el| {
-                                el.font_weight(FontWeight::SEMIBOLD).text_size(px(16.))
-                            })
-                            .when(code, |el| el.bg(rgb(BG)).p_2().rounded_md())
-                            .child(
-                                StyledText::new(std::mem::take(&mut text))
-                                    .with_highlights(std::mem::take(&mut highlights)),
-                            ),
-                    );
+                    blocks.push(MarkdownBlock {
+                        text: std::mem::take(&mut text).into(),
+                        highlights: std::mem::take(&mut highlights),
+                        heading,
+                        code,
+                    });
                 }
                 heading = false;
                 code = false;
@@ -418,4 +494,87 @@ fn github_links_ignore_untrusted_url() {
     );
     issue["repo"] = json!("a/b/../x");
     assert_eq!(github_url(&issue), None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_reuses_text_across_redraw_append_and_late_insertion() {
+        for count in [10, 100, 1_000] {
+            let thread: Vec<_> = (0..count)
+                .map(|i| json!({"note":format!("# {i}\n\n**Hello** `code` 🪶")}))
+                .collect();
+            let mut card = json!({"body":"Preview","handoff":{"note":"Preview"},"thread":thread});
+            let mut cache = DetailCache::default();
+            cache.prepare(&card);
+            assert_eq!(cache.parses, count + 1);
+            assert!(Rc::ptr_eq(&cache.previews[0], &cache.previews[1]));
+            let first = Rc::downgrade(&cache.history[0]);
+            let rows = cache.history.as_ptr();
+            cache.prepare(&card);
+            assert_eq!(cache.history.as_ptr(), rows);
+            assert_eq!(cache.parses, count + 1);
+
+            card["thread"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"note":"tail"}));
+            cache.prepare(&card);
+            assert_eq!(cache.parses, count + 2);
+            card["thread"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, json!({"note":"late"}));
+            cache.prepare(&card);
+            assert_eq!(cache.parses, count + 3);
+            assert_eq!(cache.history[0].source, "late");
+            assert!(Rc::ptr_eq(&first.upgrade().unwrap(), &cache.history[1]));
+            assert_eq!(cache.history.last().unwrap().source, "tail");
+
+            card["thread"].as_array_mut().unwrap().remove(1);
+            cache.prepare(&card);
+            assert!(first.upgrade().is_none());
+            assert_eq!(cache.parses, count + 3);
+            let last = Rc::downgrade(cache.history.last().unwrap());
+            drop(cache);
+            assert!(last.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn preview_and_history_follow_edits_without_reusing_hidden_text_or_metadata() {
+        let mut card = json!({"body":"Old","approved":false,"handoff":{"note":"Draft"},
+            "thread":[{"author":"A","at":"first","note":"Old"}]});
+        let mut cache = DetailCache::default();
+        cache.prepare(&card);
+        let draft = Rc::downgrade(&cache.previews[1]);
+        assert_eq!(cache.parses, 2);
+        card["approved"] = json!(true);
+        card["body"] = json!("**New**");
+        card["handoff"] = Value::Null;
+        card["thread"][0]["note"] = json!("`Edited`");
+        cache.prepare(&card);
+        assert!(draft.upgrade().is_none());
+        assert_eq!(cache.parses, 4);
+        assert!(cache.previews[1].blocks.is_empty());
+        assert_eq!(cache.previews[0].blocks[0].highlights[0].0, 0..3);
+        assert_eq!(cache.history[0].blocks[0].highlights[0].0, 0..6);
+        card["thread"][0]["author"] = json!("B");
+        card["thread"][0]["at"] = json!("second");
+        cache.prepare(&card);
+        assert_eq!(cache.parses, 4);
+        assert_eq!(history_label(&card["thread"][0]), "B  ·  second");
+    }
+
+    #[test]
+    fn markdown_keeps_local_formatting_and_only_outputs_text() {
+        let blocks =
+            markdown("# 🪶\n\n![alt](https://example.com/image) <b>text</b>\n\n```\ncode\n```");
+        assert!(blocks[0].heading);
+        assert_eq!(blocks[0].text.as_ref(), "🪶");
+        assert_eq!(blocks[1].text.as_ref(), "alt <b>text</b>");
+        assert!(blocks[2].code);
+    }
 }

@@ -113,12 +113,10 @@ pub fn run(login: bool) {
                 }
                 let _ = closing.update(cx, |app, _| {
                     // Text fields own window-specific IME/focus state.
-                    app.fields = None;
+                    app.select("");
                     app.search = None;
                     app.filters = CardFilters::default();
-                    app.selected.clear();
                     app.collapsed.clear();
-                    app.confirm = None;
                 });
                 cx.request_windowing(WindowingRequest::Headless).detach();
             }
@@ -358,6 +356,7 @@ struct Screen {
     group: Group,
     collapsed: BTreeSet<String>,
     selected: String,
+    detail_cache: detail::DetailCache,
     fields: Option<forms::Fields>,
     pending_note: Option<forms::SubmittedNote>,
     confirm: Option<(&'static str, Value)>,
@@ -452,6 +451,7 @@ impl Screen {
             search: None,
             collapsed: BTreeSet::new(),
             selected: String::new(),
+            detail_cache: Default::default(),
             fields: None,
             pending_note: None,
             confirm: None,
@@ -473,6 +473,9 @@ impl Screen {
         self.error = None;
     }
     fn select(&mut self, id: &str) {
+        if self.selected != id {
+            self.detail_cache = Default::default();
+        }
         self.selected = id.to_owned();
         self.fields = None;
         self.confirm = None;
