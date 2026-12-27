@@ -98,6 +98,8 @@ Windows のインストーラーは実行ファイルのパスを大文字と小
 
 両 OS のインストーラーは未署名です。macOS アプリにはアドホック署名を施していますが、Apple の公証は受けていません。アーカイブ版では PATH と自動起動を設定しません。2 つの実行ファイルを同じフォルダに置き、アプリを開く前に展開先でデーモンを起動してください。Windows（ZIP）では PowerShell で `.\peglane.exe daemon`、macOS（tar.gz）ではターミナルで `./Peglane.app/Contents/MacOS/peglane daemon` を実行します。
 
+大きなボードや長い履歴を開くときは、デスクトップ、CLI、デーモンを一緒に更新してください。更新後は 1 回の応答で最大 256 MiB を受け取れます。旧クライアントの上限は 32 MiB です。
+
 ### Microsoft Store 向けパッケージ
 
 Windows 11 x64 の [Store 版](docs/development.ja.md#microsoft-store)は、アプリ実行エイリアスに `peglane.exe` を登録し、ログイン時にトレイで起動します。最初に一度 Peglane を開き、新しい端末で `peglane status --json` を確認してください。EXE 版とボードやデーモンを共有するため、切り替える前に EXE 版をアンインストールしてください。
