@@ -2,6 +2,8 @@
 
 **Accepted · 2026-12-27**
 
+The event cursor check was replaced by [ADR 0013](0013-board-revisions.md).
+
 ## Context
 
 The desktop polls every two seconds, including while it is in the tray. Most polls return the same cards. Reading all of them from SQLite, encoding the response and parsing it again made an idle board more expensive as it grew. A card's visible state can also change when a peer goes offline or a completed card reaches its retention limit.

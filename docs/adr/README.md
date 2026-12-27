@@ -11,9 +11,10 @@
 | 0007 | [Stop only the copy being upgraded](0007-stop-running-installation.md) | Accepted |
 | 0008 | [Remember ended runs on the computer that observed them](0008-remember-ended-runs.md) | Accepted |
 | 0009 | [Show assigned issues without a Peglane claim](0009-assigned-issues.md) | Accepted |
-| 0010 | [Reuse the desktop’s copy of unchanged cards](0010-version-desktop-snapshots.md) | Accepted |
+| 0010 | [Reuse the desktop’s copy of unchanged cards](0010-version-desktop-snapshots.md) | Accepted, cursor check superseded by [0013](0013-board-revisions.md) |
 | 0011 | [Wait for Windows pipe operations to complete](0011-wait-for-windows-pipe-io.md) | Accepted |
 | 0012 | [Package the desktop and CLI together for Microsoft Store](0012-microsoft-store.md) | Accepted |
-| 0013 | [Resolve the display language on each desktop](0013-desktop-language.md) | Accepted |
+| 0013 | [Track changes to board data separately from replication](0013-board-revisions.md) | Accepted |
+| 0015 | [Resolve the display language on each desktop](0015-desktop-language.md) | Accepted |
 
 [Development guide](../development.md)

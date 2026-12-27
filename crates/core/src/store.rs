@@ -16,6 +16,44 @@ const MAX_EVENTS: usize = 256;
 const MAX_DELTA: usize = 24 * 1024 * 1024;
 const MAX_EVENT: usize = 16 * 1024 * 1024;
 
+// Select IDs on the base table so derived PR conflicts are evaluated only
+// for the requested repository, even when the other claimant is elsewhere.
+const REPO_CARDS: &str = "
+    SELECT value FROM current_cards WHERE id IN (
+        SELECT id FROM cards WHERE json_extract(value, '$.repo') COLLATE NOCASE = ?1
+        UNION ALL
+        SELECT id FROM cards WHERE ?2 AND json_extract(value, '$.kind') = 'sync'
+            AND json_extract(value, '$.created_feed') IS NOT NULL
+    ) ORDER BY id";
+
+// Include unclaimed aliases, unlike the links used to derive conflicts.
+// Use the original JSON digits so a u64 need not fit in a SQLite integer.
+const PR_CARDS: &str = "
+    SELECT value FROM current_cards WHERE id IN (
+        SELECT id FROM pr_aliases WHERE alias = ?1
+        UNION ALL SELECT ?1 WHERE ?2
+    ) AND (NOT ?2 OR json_type(value, '$.holder') = 'object')
+    ORDER BY id";
+
+// Resolve links at read time: a change to a different card can create or
+// remove a conflict. Feed selectors are needed by the normal visibility check.
+const HOOK_CARDS: &str = "
+    SELECT value FROM current_cards WHERE id IN (
+        SELECT id FROM cards
+         WHERE json_extract(value, '$.kind') = 'request'
+           AND json_extract(value, '$.status') = 'todo'
+           AND json_extract(value, '$.approved') = 1
+        UNION ALL
+        SELECT id FROM cards WHERE json_extract(value, '$.conflict') = 1
+        UNION ALL
+        SELECT a.id FROM linked_cards a WHERE a.pr IS NOT NULL AND EXISTS (
+            SELECT 1 FROM linked_cards b WHERE b.pr = a.pr AND b.actor <> a.actor
+        )
+        UNION ALL
+        SELECT id FROM cards WHERE json_extract(value, '$.kind') = 'sync'
+            AND json_extract(value, '$.created_feed') IS NOT NULL
+    ) ORDER BY id";
+
 // A resumed conversation matches a holder by session, a provisional
 // identity by run. UNION deduplicates cards with more than one role.
 const REBIND_IDS: &str = "
@@ -79,9 +117,16 @@ struct Event {
     action: Value,
 }
 
+#[derive(Default)]
+struct Revisions {
+    cards: u64,
+    attachments: u64,
+}
+
 pub struct Store {
     db: Connection,
     clock: Stamp,
+    revisions: Revisions,
 }
 
 impl Store {
@@ -116,6 +161,18 @@ impl Store {
              CREATE INDEX IF NOT EXISTS rebind_conflict ON cards (
                 json_extract(value, '$.conflict'), id
              ) WHERE json_extract(value, '$.conflict') = 1;
+             CREATE INDEX IF NOT EXISTS card_repo ON cards (
+                json_extract(value, '$.repo') COLLATE NOCASE, id
+             ) WHERE json_extract(value, '$.repo') IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS pending_requests ON cards (id)
+                WHERE json_extract(value, '$.kind') = 'request'
+                  AND json_extract(value, '$.status') = 'todo'
+                  AND json_extract(value, '$.approved') = 1;
+             CREATE INDEX IF NOT EXISTS cards_with_attachments ON cards (id)
+                WHERE json_array_length(value, '$.attachments') > 0;
+             CREATE INDEX IF NOT EXISTS feed_selectors ON cards (id)
+                WHERE json_extract(value, '$.kind') = 'sync'
+                  AND json_extract(value, '$.created_feed') IS NOT NULL;
              CREATE TABLE IF NOT EXISTS ended_runs (
                 node TEXT NOT NULL, run_id TEXT NOT NULL,
                 PRIMARY KEY (node, run_id)
@@ -124,6 +181,10 @@ impl Store {
         // Match github_id and same across active cards. Keep this derived
         // conflict out of the single-card replay so a release or relink clears
         // it immediately without erasing any conflict on the card itself.
+        const ALIAS: &str = "CASE WHEN json_type(value, '$.pr') = 'integer' THEN
+            'gh:' || lower(CASE WHEN json_type(value, '$.pr_repo') = 'text'
+                THEN json_extract(value, '$.pr_repo') ELSE json_extract(value, '$.repo') END)
+            || '#' || (value -> '$.pr') END";
         const HELD_PR: &str = "CASE WHEN json_type(value, '$.holder') = 'object' THEN
             CASE json_extract(value, '$.kind')
               WHEN 'pr' THEN id
@@ -132,6 +193,8 @@ impl Store {
             END END";
         db.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS held_pr ON cards ({HELD_PR}) WHERE {HELD_PR} IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS pr_alias ON cards ({ALIAS}, id) WHERE {ALIAS} IS NOT NULL;
+             CREATE TEMP VIEW pr_aliases AS SELECT id, {ALIAS} AS alias FROM cards;
              CREATE TEMP VIEW linked_cards AS
                 SELECT id, value, {HELD_PR} AS pr,
                        json_extract(value, '$.holder.node_id', '$.holder.provider', '$.holder.session') AS actor
@@ -154,6 +217,7 @@ impl Store {
             .unwrap_or_default();
         Ok(Self {
             db,
+            revisions: Revisions::default(),
             clock: Stamp {
                 millis,
                 counter,
@@ -222,7 +286,28 @@ impl Store {
             };
             insert(&tx, &event, false)?;
         }
-        materialize(tx, [self.clock.node.as_str()])
+        materialize(tx, [self.clock.node.as_str()], &mut self.revisions)
+    }
+
+    /// Local invalidation token for the lifetime of this store. Replication
+    /// still uses the complete per-node cursors, including sync timestamps.
+    pub fn card_revision(&self) -> u64 {
+        self.revisions.cards
+    }
+
+    /// Changes when a card with attachments is inserted, updated or removed.
+    pub fn attachment_revision(&self) -> u64 {
+        self.revisions.attachments
+    }
+
+    /// Prefetch only uses stored routing and approval fields. Derived PR
+    /// conflicts in current_cards do not affect file eligibility.
+    pub fn attachment_candidates(&self) -> Result<Vec<Value>> {
+        self.query_cards(
+            "SELECT value FROM cards INDEXED BY cards_with_attachments
+             WHERE json_array_length(value, '$.attachments') > 0 ORDER BY id",
+            [],
+        )
     }
 
     pub fn get(&self, card: &str) -> Result<Option<Value>> {
@@ -261,12 +346,28 @@ impl Store {
         Ok(cards)
     }
 
-    pub fn cards(&self) -> Result<Vec<Value>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT value FROM current_cards ORDER BY id")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    fn query_cards(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Value>> {
+        let mut stmt = self.db.prepare_cached(sql)?;
+        let rows = stmt.query_map(params, |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    pub fn cards(&self) -> Result<Vec<Value>> {
+        self.query_cards("SELECT value FROM current_cards ORDER BY id", [])
+    }
+
+    pub fn hook_candidates(&self) -> Result<Vec<Value>> {
+        self.query_cards(HOOK_CARDS, [])
+    }
+
+    /// Look up aliases even before a claim. For a vote, also include the
+    /// standalone PR and discard cards without a holder before decoding.
+    pub fn pr_candidates(&self, pr: &str, claimed_only: bool) -> Result<Vec<Value>> {
+        self.query_cards(PR_CARDS, params![pr, claimed_only])
+    }
+
+    pub fn repo_cards(&self, repo: &str, include_feeds: bool) -> Result<Vec<Value>> {
+        self.query_cards(REPO_CARDS, params![repo, include_feeds])
     }
 
     fn cursors(&self) -> Result<BTreeMap<String, i64>> {
@@ -331,7 +432,7 @@ impl Store {
             next.observe(&event.stamp);
             nodes.insert(event.stamp.node);
         }
-        materialize(tx, nodes.iter().map(String::as_str))?;
+        materialize(tx, nodes.iter().map(String::as_str), &mut self.revisions)?;
         self.clock = next;
         Ok(())
     }
@@ -453,9 +554,37 @@ fn replay_sync_tail(db: &Connection, card: &str, added: (&str, i64)) -> Result<O
     Ok(None)
 }
 
+// Check both sides of the write: a repository marker may replace a visible
+// card or remove a feed selector or a pending attachment from an older row.
+fn plain_sync_update(db: &Connection, card: &str, current: Option<&Value>) -> Result<bool> {
+    let plain = |row: &Value| {
+        row["id"] == card
+            && row["kind"] == "sync"
+            && row["last_sync"].is_string()
+            && row["last_sync"] == row["updated_at"]
+            && row["created_feed"].is_null()
+            && row["holder"].is_null()
+            && row["pr"].is_null()
+            && row["pr_repo"].is_null()
+            && row["attachments"].as_array().is_some_and(Vec::is_empty)
+    };
+    if !current.is_some_and(plain) {
+        return Ok(false);
+    }
+    let previous: Option<String> = db
+        .prepare_cached("SELECT value FROM cards WHERE id = ?1")?
+        .query_row([card], |row| row.get(0))
+        .optional()?;
+    Ok(previous.is_none_or(|text| serde_json::from_str(&text).is_ok_and(|row| plain(&row))))
+}
+
 /// Only expose a contiguous prefix. Filling a gap can make events for several
 /// cards visible, including cards absent from the current packet.
-fn materialize<'a>(tx: Transaction<'_>, nodes: impl IntoIterator<Item = &'a str>) -> Result<()> {
+fn materialize<'a>(
+    tx: Transaction<'_>,
+    nodes: impl IntoIterator<Item = &'a str>,
+    revisions: &mut Revisions,
+) -> Result<()> {
     let mut dirty = BTreeMap::new();
     for node in nodes {
         let old = cursor(&tx, node)?;
@@ -483,16 +612,36 @@ fn materialize<'a>(tx: Transaction<'_>, nodes: impl IntoIterator<Item = &'a str>
             )?;
         }
     }
+    let mut only_sync = true;
+    let mut attachments_changed = false;
     for (card, single) in dirty {
+        let repository_sync = card
+            .strip_prefix("sync:")
+            .is_some_and(|repo| crate::validate_repo(repo).is_ok());
         let current = if let Some(added) = single
-            && let Some(repo) = card.strip_prefix("sync:")
-            && crate::validate_repo(repo).is_ok()
+            && repository_sync
             && let Some(updated) = replay_sync_tail(&tx, &card, added)?
         {
             Some(updated)
         } else {
             replay_history(&tx, &card)?
         };
+        only_sync =
+            only_sync && repository_sync && plain_sync_update(&tx, &card, current.as_ref())?;
+        // The previous row may have lost its last attachment. Probe the
+        // partial index before replacing it, without decoding its body.
+        if !attachments_changed {
+            attachments_changed = current.as_ref().is_some_and(|row| {
+                row["attachments"]
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty())
+            }) || tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM cards INDEXED BY cards_with_attachments
+                 WHERE id = ?1 AND json_array_length(value, '$.attachments') > 0)",
+                )?
+                .query_row([&card], |row| row.get::<_, bool>(0))?;
+        }
         if let Some(value) = current {
             tx.execute(
                 "INSERT INTO cards (id, value) VALUES (?1, ?2)
@@ -504,6 +653,12 @@ fn materialize<'a>(tx: Transaction<'_>, nodes: impl IntoIterator<Item = &'a str>
         }
     }
     tx.commit()?;
+    if !only_sync {
+        revisions.cards = revisions.cards.wrapping_add(1);
+    }
+    if attachments_changed {
+        revisions.attachments = revisions.attachments.wrapping_add(1);
+    }
     Ok(())
 }
 
@@ -546,11 +701,217 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn hook_candidates_skip_unrelated_issues_and_resolve_pr_conflicts() -> Result<()> {
+        let store = memory("one")?;
+        let sql = format!("EXPLAIN QUERY PLAN {HOOK_CARDS}");
+        let mut stmt = store.db.prepare(&sql)?;
+        let plan = stmt
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for index in [
+            "pending_requests",
+            "rebind_conflict",
+            "held_pr",
+            "feed_selectors",
+        ] {
+            assert!(plan.iter().any(|line| line.contains(index)), "{plan:?}");
+        }
+        let insert = |id: &str, mut value: Value| -> Result<()> {
+            value["id"] = json!(id);
+            store.db.execute(
+                "INSERT INTO cards VALUES (?1, ?2)",
+                params![id, value.to_string()],
+            )?;
+            Ok(())
+        };
+        for i in 0..500 {
+            insert(&format!("gh:org/repo#{i}"), json!({"kind":"issue"}))?;
+        }
+        insert(
+            "R1",
+            json!({"kind":"request","status":"todo","approved":false}),
+        )?;
+        insert(
+            "R2",
+            json!({"kind":"request","status":"doing","approved":true}),
+        )?;
+        assert!(store.hook_candidates()?.is_empty());
+        insert(
+            "R3",
+            json!({"kind":"request","status":"todo","approved":true}),
+        )?;
+        insert(
+            "gh:org/repo#501",
+            json!({"kind":"issue","repo":"org/repo","pr":502,
+            "holder":{"session":"a"}}),
+        )?;
+        assert_eq!(store.hook_candidates()?.len(), 1);
+        insert(
+            "gh:org/repo#502",
+            json!({"kind":"pr","holder":{"session":"b"}}),
+        )?;
+        let cards = store.hook_candidates()?;
+        assert_eq!(cards.len(), 3);
+        assert_eq!(cards[0]["id"], "R3");
+        assert!(cards[1..].iter().all(|c| c["pr_conflict"] == true));
+        Ok(())
+    }
+
+    #[test]
+    fn pr_candidates_use_indexed_aliases_and_only_decode_relevant_rows() -> Result<()> {
+        let store = memory("one")?;
+        let pr = "gh:org/repo#7";
+        let mut stmt = store
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {PR_CARDS}"))?;
+        let plan = stmt
+            .query_map(params![pr, true], |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH") && line.contains("pr_alias")),
+            "{plan:?}"
+        );
+        for n in 1..=300 {
+            let id = format!("gh:org/issues#{n}");
+            let card = json!({"id":id,"kind":"issue","pr_repo":"Org/Repo","pr":n});
+            store.db.execute(
+                "INSERT INTO cards VALUES (?1, ?2)",
+                params![id, card.to_string()],
+            )?;
+        }
+        assert!(store.pr_candidates(pr, true)?.is_empty());
+        let cards = store.pr_candidates(pr, false)?;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["id"], "gh:org/issues#7");
+        assert!(store.pr_candidates("gh:other/repo#7", false)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn repo_cards_resolve_only_matching_ids_and_optional_feeds() -> Result<()> {
+        let mut store = memory("one")?;
+        let mut stmt = store
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {REPO_CARDS}"))?;
+        let plan = stmt
+            .query_map(params!["org/repo", true], |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH") && line.contains("card_repo")),
+            "{plan:?}"
+        );
+        drop(stmt);
+        store.append(
+            "sync:created:one",
+            json!({"op":"github","created_feed":"viewer","fields":{"kind":"sync"}}),
+        )?;
+        for repo in ["Org/Repo", "org/other"] {
+            let stamp = store.stamp();
+            store.append(&format!("gh:{}#1",repo.to_ascii_lowercase()), json!({
+                "op":"claim","base":0,"stamp":stamp,"holder":{"session":repo,"node_id":"one","provider":"codex"},
+                "fields":{"kind":"issue","repo":repo,"pr_repo":"org/shared","pr":7}
+            }))?;
+        }
+        store.append_many((2..=300).map(|n| {
+            (
+                format!("gh:org/other#{n}"),
+                json!({"op":"github","fields":{"kind":"issue","repo":"org/other"}}),
+            )
+        }))?;
+        let cards = store.repo_cards("org/REPO", false)?;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["pr_conflict"], true);
+        assert_eq!(store.repo_cards("org/repo", true)?.len(), 2);
+        assert!(store.repo_cards("org/empty", false)?.is_empty());
+        Ok(())
+    }
+
     const SYNC: &str = "sync:org/repo";
 
     fn synced(n: i64) -> Value {
         let at = DateTime::from_timestamp(n * 300, 0).unwrap().to_rfc3339();
         json!({"op":"github","fields":{"kind":"sync","last_sync":at},"at":at})
+    }
+
+    #[test]
+    fn card_revision_tracks_materialized_rows_across_sync_and_gaps() -> Result<()> {
+        let mut source = memory("one")?;
+        let mut other = memory("two")?;
+        let initial = other.card_revision();
+        source.append_many((1..=2).map(|n| (SYNC.to_owned(), synced(n))))?;
+        other.apply(source.delta(&other.summary()?)?)?;
+        assert_eq!(other.summary()?, json!({"one":2}));
+        assert_eq!(other.get(SYNC)?.unwrap()["last_sync"], synced(2)["at"]);
+        assert_eq!(other.card_revision(), initial);
+
+        source.append_many([
+            (SYNC.to_owned(), synced(3)),
+            ("R1".to_owned(), create("Remote")),
+        ])?;
+        let packet = source.delta(&other.summary()?)?;
+        other.apply(json!([packet[1]]))?;
+        assert_eq!(other.card_revision(), initial);
+        assert!(other.get("R1")?.is_none());
+        // Only a timestamp arrives, but it also exposes the pending request.
+        other.apply(json!([packet[0]]))?;
+        assert_ne!(other.card_revision(), initial);
+        let revision = other.card_revision();
+        assert_eq!(other.cards()?, source.cards()?);
+        other.apply(packet)?;
+        assert_eq!(other.card_revision(), revision);
+        other.append_many([
+            ("R1".to_owned(), patch("Local")),
+            (SYNC.to_owned(), synced(4)),
+        ])?;
+        assert_ne!(other.card_revision(), revision);
+        Ok(())
+    }
+
+    #[test]
+    fn only_plain_repository_sync_rows_can_skip_invalidation() -> Result<()> {
+        let mut plain = memory("one")?;
+        plain.append(SYNC, synced(0))?;
+        for field in ["holder", "pr", "pr_repo"] {
+            let mut linked = plain.get(SYNC)?.unwrap();
+            linked[field] = json!(1);
+            assert!(!plain_sync_update(&plain.db, SYNC, Some(&linked))?);
+        }
+        let mut feed = synced(0);
+        feed["created_feed"] = json!("alice");
+        let mut attached = synced(0);
+        attached["fields"]["attachments"] = json!([{"hash":"file","size":4}]);
+        for action in [create("Visible"), feed, attached] {
+            let mut store = memory("one")?;
+            let initial = store.card_revision();
+            store.append(SYNC, action)?;
+            assert_ne!(store.card_revision(), initial);
+            let revision = store.card_revision();
+            let mut plain = synced(1);
+            plain["fields"]["attachments"] = json!([]);
+            store.append(SYNC, plain)?;
+            assert_ne!(store.card_revision(), revision);
+            let revision = store.card_revision();
+            store.append(SYNC, synced(2))?;
+            assert_eq!(store.card_revision(), revision);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_materialization_does_not_advance_card_revision() -> Result<()> {
+        let mut store = memory("one")?;
+        let initial = store.card_revision();
+        store.db.execute_batch(
+            "CREATE TEMP TRIGGER reject_card BEFORE INSERT ON cards
+             BEGIN SELECT RAISE(ABORT, 'reject card'); END;",
+        )?;
+        assert!(store.append("R1", create("Rejected")).is_err());
+        assert_eq!(store.card_revision(), initial);
+        assert_eq!(store.summary()?, json!({}));
+        Ok(())
     }
 
     #[test]

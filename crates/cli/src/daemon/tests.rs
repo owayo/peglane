@@ -273,6 +273,11 @@ fn desktop_snapshot_skips_unchanged_cards_at_any_board_size() -> Result<()> {
         let full = app.snapshot("snapshot", &json!({}), &Value::Null)?;
         assert_eq!(app.shared.lock().snapshot_reads, reads + 1);
         assert_eq!(full["cards"].as_array().unwrap().len(), count as usize);
+        let at = format!("2026-12-01T00:00:00.{count:09}Z");
+        app.shared.lock().store.append(
+            "sync:org/repo",
+            json!({"op":"github","fields":{"kind":"sync","last_sync":at},"at":at}),
+        )?;
         let params = json!({"cards_version":full["cards_version"]});
         let unchanged = app.snapshot("snapshot", &params, &Value::Null)?;
         assert_eq!(app.shared.lock().snapshot_reads, reads + 1);
@@ -291,6 +296,21 @@ fn desktop_snapshot_skips_unchanged_cards_at_any_board_size() -> Result<()> {
         );
         previous = count;
     }
+    Ok(())
+}
+
+#[test]
+fn desktop_snapshot_invalidates_when_only_the_created_account_changes() -> Result<()> {
+    let (app, _home) = sandbox()?;
+    app.refresh_created(|| Ok(("alice".into(), vec![authored(1)])))?;
+    let poll = |args: Value| app.snapshot("snapshot", &args, &Value::Null);
+    let first = poll(json!({}))?;
+    assert_eq!(first["cards"][0]["number"], 1);
+    app.refresh_created(|| Ok(("bob".into(), Vec::new())))?;
+    let changed = poll(json!({"cards_version": first["cards_version"]}))?;
+    assert_eq!(changed["cards"], json!([]));
+    assert_ne!(changed["cards_version"], first["cards_version"]);
+    assert_eq!(app.shared.lock().snapshot_reads, 2);
     Ok(())
 }
 
@@ -1490,5 +1510,139 @@ fn linking_a_pr_respects_pending_votes_in_the_same_repository() -> Result<()> {
         assert!(app.shared.lock().ballots.begin(&other)?.is_none());
     }
     assert_eq!(app.task("task_update", &link, &b, false)?["ok"], true);
+    Ok(())
+}
+
+#[test]
+fn hook_reads_only_requests_and_conflicts_and_matches_the_board() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let mut s = app.shared.lock();
+    let alice = actor("alice");
+    let bob = actor("bob");
+    let check = |s: &mut State, actor: &Value, expected: usize| -> Result<()> {
+        let before = s.snapshot_reads;
+        let start = json!({"event":"SessionStart"});
+        let hook = s.snapshot("hook", &start, actor, &[], Utc::now())?;
+        assert_eq!(
+            s.snapshot_reads, before,
+            "hook must not read the full board"
+        );
+        let board = s.snapshot("board_list", &json!({}), actor, &[], Utc::now())?;
+        let cards = board["cards"].as_array().unwrap();
+        let ids: Vec<_> = cards
+            .iter()
+            .filter(|c| {
+                c["kind"] == "request"
+                    && c["approved"] == true
+                    && c["status"] == "todo"
+                    && addressed(&c["to"], actor)
+            })
+            .map(|c| &c["id"])
+            .collect();
+        assert_eq!(ids.len(), expected);
+        assert_eq!(hook["requests"], json!(ids));
+        assert_eq!(
+            hook["conflict"],
+            cards.iter().any(|c| peglane_core::in_conflict(c, actor))
+        );
+        let next = s.snapshot(
+            "hook",
+            &json!({"event":"UserPromptSubmit"}),
+            actor,
+            &[],
+            Utc::now(),
+        )?;
+        assert_eq!(next["requests"], json!([]));
+        assert_eq!(next["conflict"], hook["conflict"]);
+        Ok(())
+    };
+    check(&mut s, &alice, 0)?;
+    s.store.append_many((1..=300).map(|n| {
+        (
+            format!("gh:org/other#{n}"),
+            json!({"op":"github","fields":sync::github_fields("org/other", n, &authored(n))}),
+        )
+    }))?;
+    check(&mut s, &alice, 0)?;
+    for (id, holder) in [("gh:org/repo#1", &alice), ("gh:org/repo#2", &bob)] {
+        let stamp = s.store.stamp();
+        s.store.append(
+            id,
+            json!({"op":"claim","stamp":stamp,"base":0,"holder":holder,
+            "fields":{"kind":"issue","repo":"org/repo","pr":23}}),
+        )?;
+    }
+    for (id, to) in [("R1", "any"), ("R2", "elsewhere")] {
+        s.store.append(
+            id,
+            json!({"op":"create","fields":{"kind":"request","to":{"node":to},"approved":true}}),
+        )?;
+    }
+    for who in [&alice, &bob] {
+        assert!(peglane_core::in_conflict(
+            &s.store
+                .get(if who == &alice {
+                    "gh:org/repo#1"
+                } else {
+                    "gh:org/repo#2"
+                })?
+                .unwrap(),
+            who
+        ));
+        check(&mut s, who, 1)?;
+        check(&mut s, who, 1)?;
+    }
+    check(&mut s, &actor("unrelated"), 1)?;
+    Ok(())
+}
+
+#[test]
+fn repo_snapshots_keep_feed_visibility_and_refresh_preserves_concurrent_claims() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let who = actor("owner");
+    let filtered = || -> Result<Value> {
+        let params = json!({"repo":"ORG/Repo"});
+        Ok(app.snapshot("board_list", &params, &who)?["cards"].take())
+    };
+    app.refresh_created(|| Ok(("octo".into(), vec![authored(7)])))?;
+    assert_eq!(filtered()?.as_array().unwrap().len(), 1);
+    app.refresh_created(|| Ok(("other".into(), vec![])))?;
+    assert_eq!(filtered()?, json!([]));
+    app.refresh_repo("org/repo", |numbers| {
+        assert_eq!(numbers, [7]);
+        let claim = json!({"card":"org/repo#9","github_state":authored(9)});
+        assert_eq!(app.claim(&claim, &who, false)?["result"], "granted");
+        Ok(vec![authored(7), authored(9)])
+    })?;
+    let cards = filtered()?;
+    assert_eq!(cards.as_array().unwrap().len(), 2);
+    assert_eq!(cards[1]["holder"]["session"], "owner");
+    Ok(())
+}
+
+#[test]
+fn pr_aliases_follow_unheld_links_in_id_order_and_prefer_direct_cards() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let mut s = app.shared.lock();
+    let pr = "gh:org/fork#7";
+    for id in ["gh:org/repo#2", "gh:org/repo#1"] {
+        s.store.append(
+            id,
+            json!({"op":"github","fields":{
+                "kind":"issue","repo":"org/repo","pr_repo":"Org/Fork","pr":7
+            }}),
+        )?;
+    }
+    assert_eq!(s.lookup(pr)?["id"], "gh:org/repo#1");
+    assert!(s.lookup("gh:org/repo#7")?.is_null());
+    assert!(tasks::pr_blocker(&s, pr, "", &actor("other"))?.is_none());
+    s.store
+        .append("gh:org/repo#1", json!({"op":"patch","fields":{"pr":null}}))?;
+    assert_eq!(s.lookup(pr)?["id"], "gh:org/repo#2");
+    s.store.append(
+        pr,
+        json!({"op":"github","fields":{"kind":"pr","repo":"org/fork"}}),
+    )?;
+    assert_eq!(s.lookup(pr)?["id"], pr);
     Ok(())
 }

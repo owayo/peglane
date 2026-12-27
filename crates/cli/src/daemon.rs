@@ -33,11 +33,11 @@ pub(crate) fn saved_agent_folders() -> Result<Value> {
     Ok(config::read(&home()?)?["agent_folders"].take())
 }
 
-// Store::summary covers local writes and replicated events. Presence and the
+// The store revision covers local writes and replicated cards. Presence and the
 // 30-day retention boundary can change visible cards without a write.
 struct CardVersion {
     id: String,
-    cursor: Value,
+    revision: u64,
     node_id: Value,
     sessions: Value,
     online: HashSet<String>,
@@ -88,7 +88,7 @@ impl State {
             return Ok(c);
         }
         if id.starts_with("gh:") {
-            for c in self.store.cards()? {
+            for c in self.store.pr_candidates(id, false)? {
                 if c["pr"].as_u64().is_some_and(|pr| github_id(&c, pr) == id) {
                     return Ok(c);
                 }
@@ -337,9 +337,9 @@ impl State {
             if p.as_object()
                 .is_some_and(|args| args.keys().all(|k| k == "cards_version"))
             {
-                let cursor = self.store.summary()?;
+                let revision = self.store.card_revision();
                 let previous = self.card_version.as_ref().filter(|v| {
-                    v.cursor == cursor
+                    v.revision == revision
                         && v.node_id == self.settings["node_id"]
                         && v.sessions == result["sessions"]
                         && v.online == online
@@ -355,7 +355,7 @@ impl State {
                     result["cards_version"] = json!(id);
                     next_version = Some(CardVersion {
                         id,
-                        cursor,
+                        revision,
                         node_id: self.settings["node_id"].clone(),
                         sessions: result["sessions"].clone(),
                         online,
@@ -366,11 +366,17 @@ impl State {
             }
         }
         let mut cards = vec![];
-        #[cfg(test)]
-        {
-            self.snapshot_reads += 1;
-        }
-        let stored = self.store.cards()?;
+        let stored = if method == "hook" {
+            self.store.hook_candidates()?
+        } else if let Some(repo) = p["repo"].as_str().filter(|repo| !repo.is_empty()) {
+            self.store.repo_cards(repo, true)?
+        } else {
+            #[cfg(test)]
+            {
+                self.snapshot_reads += 1;
+            }
+            self.store.cards()?
+        };
         let feeds = sync::created_feeds(&stored, self.settings["node_id"].as_str().unwrap());
         for mut c in stored {
             if c["kind"] == "sync"
@@ -448,9 +454,11 @@ impl State {
                     continue;
                 }
             }
-            self.decorate(&mut c, peers);
-            c["mine"] = json!(mine);
-            c.as_object_mut().unwrap().remove("previous");
+            if method != "hook" {
+                self.decorate(&mut c, peers);
+                c["mine"] = json!(mine);
+                c.as_object_mut().unwrap().remove("previous");
+            }
             cards.push(c);
         }
         if method == "hook" {
