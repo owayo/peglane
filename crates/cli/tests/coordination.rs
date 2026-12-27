@@ -190,8 +190,12 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn start(node: &Node) -> Self {
-        let mut child = command(node.home.path())
+    fn start(node: &Node, conversation: Option<&str>) -> Self {
+        let mut cmd = command(node.home.path());
+        if let Some(id) = conversation {
+            cmd.env("CODEX_THREAD_ID", id);
+        }
+        let mut child = cmd
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -249,7 +253,7 @@ fn mcp_tools_control_the_same_board_as_the_cli_and_require_human_approval() {
     let mut node = Node::new("Desk", &peglane_net::new_key().unwrap(), 0, None);
     node.start();
     node.until(&["status"], |s| s["ok"] == true);
-    let mut mcp = Mcp::start(&node);
+    let mut mcp = Mcp::start(&node, None);
     let hello = mcp.rpc(
         "initialize",
         json!({
@@ -489,9 +493,16 @@ fn partitioned_pr_claims_on_different_issues_block_both_sessions_until_release()
     let seen = right.until(&query, |r| {
         r["history"][0]["message"] == "What is left on #13?"
     });
-    let mut mcp = Mcp::start(&right);
+    // The CLI already claimed this issue. Identify its conversation explicitly
+    // when opening a new MCP connection under the same Codex host.
+    let owner = right.run(&["status"], 0)["session"].clone();
+    let mut mcp = Mcp::start(&right, Some(owner["session"].as_str().unwrap()));
     mcp.rpc("initialize",json!({"clientInfo":{"name":"test","version":"1"},"capabilities":{},"protocolVersion":"2025-06-18"}));
     mcp.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    assert_eq!(
+        mcp.call("whoami", json!({}))["session"]["run_id"],
+        owner["run_id"]
+    );
     let reply = mcp.call(
         "task_coordinate",
         json!({"card":pr,"token":seen["token"],"message":"Still investigating."}),
