@@ -195,6 +195,13 @@ switch ($Action) {
         if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
             (Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $shortcut) -or
             (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) { throw 'Expected a clean hosted runner' }
+        if (-not (Select-String -LiteralPath "$PSScriptRoot\windows.nsi" -Pattern '^RequestExecutionLevel user$')) {
+            throw 'The installer must run as the current user'
+        }
+        # Compare the installation with the portable ZIP, independent of the build tree.
+        $bin = Join-Path $env:RUNNER_TEMP 'peglane-portable'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($archive, $bin)
         $oldPath = [Environment]::GetEnvironmentVariable('Path','User')
         foreach ($pass in 1..2) {
             if ($pass -eq 2) {

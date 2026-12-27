@@ -39,7 +39,7 @@ INSTALL_BUILD := release
 PACKAGE := bash packaging/package-macos.sh
 endif
 
-.PHONY: help setup build release dev fmt fmt-check lint check test ci bundle test-install install uninstall run clean store store-check test-store-submit
+.PHONY: help setup build release dev fmt fmt-check lint check test ci bundle test-install verify-ci install uninstall run clean store store-check test-store-submit
 
 help: ## Show this help
 	@echo Peglane development commands
@@ -101,6 +101,9 @@ bundle: release ## Package the release build as an app
 
 test-install: bundle ## Test packaging and installation in a temporary folder
 	$(RUN) $(PACKAGE) test-install
+
+verify-ci: test-install ## Install, upgrade and remove the packages on a GitHub-hosted runner
+	$(RUN) $(PACKAGE) verify-ci
 
 install: $(INSTALL_BUILD) ## Install the release app, CLI and login service
 	$(info Installing Peglane in $(INSTALL_DIR))

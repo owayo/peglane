@@ -1,6 +1,8 @@
 # 0012. Package the desktop and CLI together for Microsoft Store
 
-**Accepted · 2026-12-27**
+**Accepted · 2026-12-27 · Partly superseded by [0014](0014-release-packages.md)**
+
+[0014](0014-release-packages.md) changes the default for submitting updates. The packaging and credential boundaries still apply.
 
 ## Context
 

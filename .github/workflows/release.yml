@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Preview the new version and verify packages without committing, tagging or publishing"
+        description: Build and verify all installers without a commit, tag or release
         type: boolean
         default: false
       store:
-        description: "Submit an update to Microsoft Store after GitHub publication (requires a published Store version)"
+        description: Submit this version and its listing text to Microsoft Store
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -24,7 +24,6 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
-  BINARY_NAME: peglane
 
 jobs:
   prepare-release:
@@ -33,22 +32,22 @@ jobs:
       contents: write
     env:
       MISE_DISABLE_TOOLS: "gh,make,github:tauri-apps/binary-releases"
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     outputs:
-      version: ${{ steps.bump.outputs.version }}
-      tag: ${{ steps.bump.outputs.tag }}
-      commit: ${{ steps.revision.outputs.commit }}
+      version: ${{ steps.next.outputs.version }}
+      tag: ${{ steps.next.outputs.tag }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
-      - name: Require the default branch for publication
+      - name: Check the release branch
         if: ${{ !inputs.dry_run }}
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
-            echo "::error::Run the release from $DEFAULT_BRANCH"
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Only $DEFAULT_BRANCH can publish a release"
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: ${{ !inputs.dry_run }}
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
@@ -65,53 +64,63 @@ jobs:
           DISPLAY: ${{ vars.STORE_PUBLISHER_DISPLAY_NAME }}
           PRODUCT: ${{ vars.STORE_PRODUCT_ID }}
         run: |
-          if [[ -n "$NAME$PUBLISHER$DISPLAY$PRODUCT" || "$SUBMIT" == true ]]; then
+          if [[ -n "$NAME$PUBLISHER$DISPLAY$PRODUCT" ]]; then
             if [[ ! "$NAME" =~ ^[A-Za-z0-9.-]{3,50}$ || "$PUBLISHER" != CN=?* || -z "$DISPLAY" ]]; then
               echo "::error::Set all three Store identity variables from Partner Center"
               exit 1
             fi
-          fi
-          if [[ "$SUBMIT" == true && ! "$PRODUCT" =~ ^[A-Z0-9]{12}$ ]]; then
-            echo "::error::Set STORE_PRODUCT_ID to the Store ID from Partner Center"
-            exit 1
-          fi
-      - name: Bump the workspace version
-        id: bump
-        run: |
-          set -euo pipefail
-          YEAR=$(TZ=Asia/Tokyo date +%y)
-          MONTH=$(TZ=Asia/Tokyo date +%-m)
-          CURRENT=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
-          COUNTER=100
-          if [[ "$CURRENT" =~ ^([0-9]{2,4})\.([0-9]{1,2})\.([0-9]+)$ ]]; then
-            if [[ "${BASH_REMATCH[1]#20}" == "$YEAR" && "${BASH_REMATCH[2]}" == "$MONTH" ]]; then
-              COUNTER=$((BASH_REMATCH[3] + 1))
+            if [[ "$SUBMIT" == true && ! "$PRODUCT" =~ ^[A-Z0-9]{12}$ ]]; then
+              echo "::error::Set STORE_PRODUCT_ID to the Store ID from Partner Center"
+              exit 1
             fi
           fi
-          VERSION="${YEAR}.${MONTH}.${COUNTER}"
-          TAG="v${VERSION}"
-
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null; then
-            echo "::error::Tag $TAG already exists"
-            exit 1
-          elif [ "$?" -ne 2 ]; then
-            echo "::error::Could not check the remote tag"
+      - name: Choose the next release tag
+        id: next
+        run: |
+          set -euo pipefail
+          month=$(TZ=Asia/Tokyo date +%y.%-m)
+          counter=$(git tag -l 'v*' | awk -F. -v m="$month" '
+            BEGIN { n=99 }
+            { sub(/^v/, "", $1) }
+            length($1)==4 { sub(/^20/, "", $1) }
+            NF==3 && $1 "." $2 == m && $3 ~ /^[0-9]+$/ && $3+0>n { n=$3+0 }
+            END {print n+1}')
+          version="$month.$counter"
+          if git show-ref --verify --quiet "refs/tags/v$version"; then
+            echo "::error::Tag v$version already exists"
             exit 1
           fi
-
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Update and verify the Cargo workspace
+        env:
+          VERSION: ${{ steps.next.outputs.version }}
+        run: |
+          set -euo pipefail
           sed -i '/^\[workspace\.package\]/,/^\[/ s/^version = .*/version = "'"$VERSION"'"/' Cargo.toml
           cargo update --workspace --manifest-path Cargo.toml
-          cargo metadata --locked --no-deps --format-version 1 --manifest-path Cargo.toml |
-            jq -e --arg version "$VERSION" '(.packages | length > 0) and all(.packages[]; .version == $version)'
-          git diff -- Cargo.toml Cargo.lock
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          cargo metadata --locked --no-deps --format-version 1 --manifest-path Cargo.toml \
+            | jq -e --arg version "$VERSION" '
+                (.packages | length) > 0 and
+                (.packages | length) == (.workspace_members | length) and
+                all(.packages[]; .version == $version)'
+          python - <<'PY'
+          import os, subprocess, tomllib
+          from pathlib import Path
 
+          before = tomllib.loads(subprocess.check_output(["git", "show", "HEAD:Cargo.lock"], text=True))
+          after = tomllib.loads(Path("Cargo.lock").read_text())
+          for package in before["package"]:
+              if "source" not in package:
+                  package["version"] = os.environ["VERSION"]
+          if before != after:
+              raise SystemExit("Unexpected change to locked dependencies or local package versions")
+          PY
+          git diff -- Cargo.toml Cargo.lock
       - name: Commit, tag and push atomically
         if: ${{ !inputs.dry_run }}
         env:
-          TAG: ${{ steps.bump.outputs.tag }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          TAG: ${{ steps.next.outputs.tag }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -121,15 +130,17 @@ jobs:
           git tag -a "${TAG}" -m "${TAG}"
           git push --atomic origin "HEAD:refs/heads/${DEFAULT_BRANCH}" "refs/tags/${TAG}"
 
-      - name: Pin packages and submission code to the same commit
-        id: revision
-        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      # 試行では公開せずに同じ版の実行ファイルとインストーラーを検査する。
+      - name: Record the build source
+        id: source
+        env:
+          TAG: ${{ steps.next.outputs.tag }}
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Building Peglane $TAG from $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ inputs.dry_run }}
         with:
-          name: preview-version
+          name: cargo-release
           path: |
             Cargo.toml
             Cargo.lock
@@ -137,23 +148,28 @@ jobs:
 
   build:
     needs: prepare-release
-    env:
-      ZIP: peglane-${{ needs.prepare-release.outputs.version }}-${{ matrix.target }}.zip
-      TAR_GZ: peglane-${{ needs.prepare-release.outputs.version }}-${{ matrix.target }}.tar.gz
-      SETUP: peglane-${{ needs.prepare-release.outputs.version }}-windows-x64-setup.exe
-      PKG: peglane-${{ needs.prepare-release.outputs.version }}-macos-arm64.pkg
-    name: Build (${{ matrix.target }})
+    name: Package (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
+            platform: windows-x64
+            installer: windows-x64-setup.exe
             target: x86_64-pc-windows-msvc
+            portable: x86_64-pc-windows-msvc.zip
           - os: macos-latest
+            platform: macos-arm64
+            installer: macos-arm64.pkg
             target: aarch64-apple-darwin
+            portable: aarch64-apple-darwin.tar.gz
+    env:
+      PEGLANE_VERSION: ${{ needs.prepare-release.outputs.version }}
     steps:
-      - run: git config --global core.autocrlf false
+      - name: Keep LF line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare-release.outputs.commit }}
@@ -161,7 +177,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ inputs.dry_run }}
         with:
-          name: preview-version
+          name: cargo-release
       - name: Provide unzip for mise when missing
         if: runner.os == 'Windows'
         shell: pwsh
@@ -173,93 +189,65 @@ jobs:
         with:
           minimum_release_age: 14d
           cache: false
-      - run: rustup target add ${{ matrix.target }}
-      - name: Check native target
+      - name: Check the target, workspace version and tests
         shell: bash
         run: |
-          host=$(rustc -vV | awk '/^host:/ {print $2}')
-          test "$host" = "${{ matrix.target }}"
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace --no-fail-fast
-      - run: cargo build --release --locked --workspace --target-dir target --target ${{ matrix.target }}
-      # 手元と同じ梱包スクリプトに CLI と GUI を一緒に渡す。
-      - name: Build and verify the Windows packages
+          set -euo pipefail
+          test "$(rustc -vV | awk '/^host:/ {print $2}')" = "${{ matrix.target }}"
+          make setup
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -e --arg version "$PEGLANE_VERSION" 'all(.packages[]; .version == $version)'
+          make ci
+      - name: Package and verify installation, upgrade and removal
+        run: mise exec -- make verify-ci
+      - name: Validate Store packaging or build the reserved product
         if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          New-Item -ItemType Directory -Force -Path target/release | Out-Null
-          foreach ($name in 'peglane.exe','peglane-desktop.exe') {
-            Copy-Item -LiteralPath "target/${{ matrix.target }}/release/$name" -Destination target/release
-          }
-          ./packaging/package-windows.ps1 bundle
-          ./packaging/package-windows.ps1 test-install
-      - name: Build and verify the Store package
-        if: runner.os == 'Windows'
-        shell: powershell
+        shell: pwsh
         env:
-          DRY_RUN: ${{ inputs.dry_run }}
           STORE_IDENTITY_NAME: ${{ vars.STORE_IDENTITY_NAME }}
           STORE_PUBLISHER: ${{ vars.STORE_PUBLISHER }}
           STORE_PUBLISHER_DISPLAY_NAME: ${{ vars.STORE_PUBLISHER_DISPLAY_NAME }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           if ($env:DRY_RUN -eq 'true' -or !$env:STORE_IDENTITY_NAME) {
-            ./packaging/package-windows.ps1 store-check
+            make store-check
           } else {
-            ./packaging/package-windows.ps1 store
+            make store
           }
       - name: Save the unsigned MSIX for Partner Center
         if: runner.os == 'Windows' && !inputs.dry_run && vars.STORE_IDENTITY_NAME != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: store-msix
-          path: target/dist/store/peglane-${{ needs.prepare-release.outputs.version }}-windows-x64.msix
-          if-no-files-found: error
-      - name: Build and verify the macOS packages
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p target/release
-          cp target/${{ matrix.target }}/release/{peglane,peglane-desktop} target/release/
-          bash packaging/package-macos.sh bundle
-          bash packaging/package-macos.sh test-install
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: target/dist/${{ runner.os == 'Windows' && env.ZIP || env.TAR_GZ }}
-          archive: false
+          path: target/dist/store/peglane-${{ env.PEGLANE_VERSION }}-windows-x64.msix
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: target/dist/${{ runner.os == 'Windows' && env.SETUP || env.PKG }}
-          archive: false
+          path: target/dist/peglane-${{ env.PEGLANE_VERSION }}-${{ matrix.installer }}
           if-no-files-found: error
-
-  installers:
-    needs: [prepare-release, build]
-    uses: ./.github/workflows/installers.yml
-    with:
-      version: ${{ needs.prepare-release.outputs.version }}
-      revision: ${{ needs.prepare-release.outputs.commit }}
-      preview: ${{ inputs.dry_run }}
+          archive: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/dist/peglane-${{ env.PEGLANE_VERSION }}-${{ matrix.portable }}
+          if-no-files-found: error
+          archive: false
 
   release:
-    needs: [prepare-release, build, installers]
-    if: ${{ !inputs.dry_run }}
+    needs: [prepare-release, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       VERSION: ${{ needs.prepare-release.outputs.version }}
-    outputs:
-      assets: ${{ steps.check.outputs.assets }}
+      TAG: ${{ needs.prepare-release.outputs.tag }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: peglane-${{ env.VERSION }}-*
           path: release
-          pattern: ${{ env.BINARY_NAME }}-${{ needs.prepare-release.outputs.version }}-*
           merge-multiple: true
           skip-decompress: true
       - name: Verify all four packages and write SHA256SUMS
-        id: check
         run: |
           set -euo pipefail
           cd release
@@ -277,27 +265,38 @@ jobs:
           done
           sha256sum -- "${expected[@]}" > "SHA256SUMS-${VERSION}.txt"
           sha256sum --check "SHA256SUMS-${VERSION}.txt"
-          echo "assets=${expected[*]} SHA256SUMS-${VERSION}.txt" >> "$GITHUB_OUTPUT"
-      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+          {
+            echo '### SHA-256'
+            echo '```'
+            cat "SHA256SUMS-$VERSION.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag_name: ${{ needs.prepare-release.outputs.tag }}
-          name: ${{ needs.prepare-release.outputs.tag }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          overwrite_files: false
-          files: release/*
-          body: |
-            Run the Windows x64 setup EXE or the Apple Silicon PKG to install the desktop app and CLI and start the daemon at login.
-
-            Save edits before upgrading. Setup and `make install` automatically close your running copy at the destination, including the tray, daemon, CLI and MCP servers. Reconnect MCP after the update.
-
-            The installers are unsigned. The macOS app is ad-hoc signed and has not been notarized.
-
-            For a portable installation, extract the ZIP on Windows or the tar.gz archive on macOS. Check your download against SHA256SUMS-${{ env.VERSION }}.txt.
-      - name: Verify published names, sizes, states and digests
+          path: release/SHA256SUMS-${{ env.VERSION }}.txt
+          if-no-files-found: error
+          archive: false
+      - name: Publish verified installers and archives
+        if: ${{ !inputs.dry_run }}
+        working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare-release.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          Install the Windows x64 EXE or Apple Silicon PKG to use the desktop app and CLI with automatic login startup.
+          Save edits before upgrading. Setup closes the running app, daemon and MCP sessions at the destination. Reconnect MCP after the update.
+          The installers are unsigned. The macOS app is ad hoc signed and has not been notarized.
+          For a portable installation, extract the ZIP on Windows or the tar.gz on macOS. Check downloads against SHA256SUMS-$VERSION.txt.
+          EOF
+          gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes \
+            --notes-file "$RUNNER_TEMP/notes.md" ./peglane-* "./SHA256SUMS-$VERSION.txt"
+          echo "[Release $TAG]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify published names, sizes, states and digests
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets > "$RUNNER_TEMP/assets.json"
@@ -314,12 +313,15 @@ jobs:
   store:
     name: Submit to Microsoft Store
     needs: [prepare-release, release]
-    if: ${{ !inputs.dry_run && inputs.store && github.ref == 'refs/heads/main' }}
+    if: ${{ !inputs.dry_run && inputs.store && vars.STORE_IDENTITY_NAME != '' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment:
       name: microsoft-store
-      url: https://partner.microsoft.com/dashboard/products/${{ vars.STORE_PRODUCT_ID }}/overview
+      url: https://apps.microsoft.com/detail/9nqd7q6gn5mj
+    env:
+      VERSION: ${{ needs.prepare-release.outputs.version }}
+      PRODUCT: ${{ vars.STORE_PRODUCT_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -336,39 +338,9 @@ jobs:
           path: dist
       - name: Send the MSIX and listing text to certification
         env:
-          VERSION: ${{ needs.prepare-release.outputs.version }}
-          PRODUCT: ${{ vars.STORE_PRODUCT_ID }}
           AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
           AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
           AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
         run: |
           python packaging/store/submit.py "dist/peglane-$VERSION-windows-x64.msix" \
             --version "$VERSION" --product "$PRODUCT"
-
-  release-summary:
-    if: ${{ !cancelled() }}
-    needs: [prepare-release, build, installers, release, store]
-    runs-on: ubuntu-latest
-    env:
-      TAG: ${{ needs.prepare-release.outputs.tag }}
-      DRY_RUN: ${{ inputs.dry_run }}
-      PREPARE: ${{ needs.prepare-release.result }}
-      BUILD: ${{ needs.build.result }}
-      INSTALLERS: ${{ needs.installers.result }}
-      RELEASE: ${{ needs.release.result }}
-      STORE: ${{ needs.store.result }}
-      ASSETS: ${{ needs.release.outputs.assets }}
-    steps:
-      - name: Summarize results
-        run: |
-          {
-            echo "## Peglane $TAG"
-            echo "Dry run — $DRY_RUN"
-            echo "Prepare — $PREPARE / Build — $BUILD / Installers — $INSTALLERS / Release — $RELEASE"
-            echo "Microsoft Store submission — $STORE"
-            if [ "$RELEASE" = success ]; then
-              echo "[Release]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)"
-              read -r -a files <<< "$ASSETS"
-              for file in "${files[@]}"; do echo "- $file"; done
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"

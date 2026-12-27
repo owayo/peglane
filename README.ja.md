@@ -19,7 +19,11 @@
 <p align="center">
   <a href="https://github.com/owayo/peglane/actions/workflows/ci.yml"><img src="https://github.com/owayo/peglane/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/owayo/peglane/releases/latest"><img src="https://img.shields.io/github/v/release/owayo/peglane" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/owayo/peglane" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License"></a>
+</p>
+
+<p align="center">
+  <a href="https://apps.microsoft.com/detail/9nqd7q6gn5mj"><img src="https://get.microsoft.com/images/ja%20dark.svg" alt="Microsoft Store からダウンロード"></a>
 </p>
 
 <p align="center">
@@ -67,20 +71,24 @@ PC 同士は LAN または VPN で直接同期します。依頼や引き継ぎ�
 
 ## インストール
 
-<!-- standard:install:start -->
-[GitHub Releases](https://github.com/owayo/peglane/releases/latest) の **Assets** からお使いの環境に合うファイルをダウンロードします。インストーラーを実行するか、アーカイブを展開してアプリを起動します。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<バージョン>.txt` も添付しています。
+Windows 11 x64 向けの Store 版は [Microsoft Store](https://apps.microsoft.com/detail/9nqd7q6gn5mj) で配布します。EXE 版とボードやデーモンを共有するため、切り替える前に EXE 版をアンインストールしてください。
 
-| プラットフォーム | ファイル |
-|---|---|
-| macOS (Apple Silicon) | `peglane-<バージョン>-aarch64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `peglane-<バージョン>-macos-arm64.pkg` |
-| Windows (x86_64) | `peglane-<バージョン>-x86_64-pc-windows-msvc.zip` |
-| Windows (x86_64) | `peglane-<バージョン>-windows-x64-setup.exe` |
+Store 版は、アプリ実行エイリアスに `peglane.exe` を登録し、ログイン時にトレイで起動します。最初に一度 Peglane を開き、新しい端末で `peglane status --json` を確認してください。
+
+### GitHub Releases からダウンロード
+
+<!-- standard:install:start -->
+[GitHub Releases](https://github.com/owayo/peglane/releases/latest) の **Assets** から、お使いの OS に合うインストーラーをダウンロードします。
+
+| OS | ファイル | インストールと起動 |
+|---|---|---|
+| Windows（x64） | `peglane-<バージョン>-windows-x64-setup.exe` | インストーラーを実行し、スタートメニューから「Peglane」を開きます。 |
+| macOS（Apple Silicon） | `peglane-<バージョン>-macos-arm64.pkg` | パッケージを開いて画面の案内に従い、「アプリケーション」から「Peglane」を開きます。 |
+
+`<バージョン>` は先頭の `v` を除いたリリース番号です。ポータブル版は Windows 用の `peglane-<バージョン>-x86_64-pc-windows-msvc.zip` と macOS 用の `peglane-<バージョン>-aarch64-apple-darwin.tar.gz` です。各ファイルの SHA-256 は `SHA256SUMS-<バージョン>.txt` で確認できます。
 <!-- standard:install:end -->
 
-### デスクトップアプリと CLI
-
-Windows ではセットアップ用の EXE を実行し、スタートメニューから Peglane を開きます。macOS では PKG を実行し、「アプリケーション」から開きます。タイトルバーに `Peglane v0.1.0` のように、起動中のバージョンが表示されます。
+起動中のバージョンはタイトルバーに表示されます。
 
 **更新前に編集中の内容を保存してください。** EXE、PKG、`make install` は、更新先で起動中の自分の Peglane（本体、トレイ、デーモン、CLI、MCP セッション）を自動終了します。未保存の入力は失われることがあります。Claude Code、Codex や別のフォルダにある Peglane は動いたままです。更新後に MCP を再接続してください。
 
@@ -91,10 +99,6 @@ Windows のインストーラーは実行ファイルのパスを大文字と小
 各 PC でインストーラーを実行すると、PATH に `peglane` が加わり、ログイン時にデーモンが起動するようになります。Windows では現在のユーザーのタスク、macOS では LaunchAgent に登録します。新しい端末を開き、`peglane status --json` で確認してください。
 
 両 OS のインストーラーは未署名です。macOS アプリにはアドホック署名を施していますが、Apple の公証は受けていません。アーカイブ版では PATH と自動起動を設定しません。2 つの実行ファイルを同じフォルダに置き、アプリを開く前に展開先でデーモンを起動してください。Windows（ZIP）では PowerShell で `.\peglane.exe daemon`、macOS（tar.gz）ではターミナルで `./Peglane.app/Contents/MacOS/peglane daemon` を実行します。
-
-### Microsoft Store 向けパッケージ
-
-Windows 11 x64 の [Store 版](docs/development.ja.md#microsoft-store)は、アプリ実行エイリアスに `peglane.exe` を登録し、ログイン時にトレイで起動します。最初に一度 Peglane を開き、新しい端末で `peglane status --json` を確認してください。EXE 版とボードやデーモンを共有するため、切り替える前に EXE 版をアンインストールしてください。
 
 ### ソースからインストール
 

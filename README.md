@@ -19,7 +19,11 @@
 <p align="center">
   <a href="https://github.com/owayo/peglane/actions/workflows/ci.yml"><img src="https://github.com/owayo/peglane/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/owayo/peglane/releases/latest"><img src="https://img.shields.io/github/v/release/owayo/peglane" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/owayo/peglane" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License"></a>
+</p>
+
+<p align="center">
+  <a href="https://apps.microsoft.com/detail/9nqd7q6gn5mj"><img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Download from the Microsoft Store"></a>
 </p>
 
 <p align="center">
@@ -67,20 +71,24 @@ The tray lists counts for approvals, incoming work, results and agents waiting f
 
 ## Installation
 
-<!-- standard:install:start -->
-Download the file for your system from **Assets** on the [latest GitHub release](https://github.com/owayo/peglane/releases/latest). Open the installer or extract the archive, then launch the app. Each release also includes `SHA256SUMS-<version>.txt` for checking the downloads.
+For Windows 11 x64, see [Peglane on the Microsoft Store](https://apps.microsoft.com/detail/9nqd7q6gn5mj). Remove the EXE installation before switching editions. Both use the same board and daemon.
 
-| Platform | Download |
-|---|---|
-| macOS (Apple Silicon) | `peglane-<version>-aarch64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `peglane-<version>-macos-arm64.pkg` |
-| Windows (x86_64) | `peglane-<version>-x86_64-pc-windows-msvc.zip` |
-| Windows (x86_64) | `peglane-<version>-windows-x64-setup.exe` |
+The Store edition registers `peglane.exe` as an app execution alias and starts Peglane in the tray at login. Open Peglane once, then run `peglane status --json` in a new terminal.
+
+### Download from GitHub Releases
+
+<!-- standard:install:start -->
+Download the installer for your OS from **Assets** on the [latest GitHub release](https://github.com/owayo/peglane/releases/latest).
+
+| OS | File | Install and launch |
+|---|---|---|
+| Windows (x64) | `peglane-<version>-windows-x64-setup.exe` | Run the installer and open Peglane from the Start menu. |
+| macOS (Apple Silicon) | `peglane-<version>-macos-arm64.pkg` | Open the package, follow the prompts and launch Peglane from Applications. |
+
+`<version>` is the release number without the leading `v`. Portable builds are available as `peglane-<version>-x86_64-pc-windows-msvc.zip` for Windows and `peglane-<version>-aarch64-apple-darwin.tar.gz` for macOS. Check each download against `SHA256SUMS-<version>.txt`.
 <!-- standard:install:end -->
 
-### Desktop and CLI
-
-On Windows, run the setup EXE and open Peglane from the Start menu. On macOS, run the PKG and open Peglane from Applications. The title bar shows the version you're running, for example `Peglane v0.1.0`.
+The title bar shows the version you're running.
 
 **Save your work before updating.** The EXE, PKG and `make install` close your running copy of Peglane at the destination, including the tray, daemon, CLI and MCP sessions. Unsaved edits can be lost. Claude Code, Codex and copies in other folders stay open. Reconnect MCP after the update.
 
@@ -91,10 +99,6 @@ On Windows, the installer ignores differences in letter case when matching execu
 Each installer adds `peglane` to PATH and starts the daemon at login. Windows registers a scheduled task for the current user. macOS registers a LaunchAgent. Open a new terminal and run `peglane status --json`.
 
 Both installers are unsigned. The macOS app is ad hoc signed and has not been notarized. The archives skip PATH and login setup. Keep the two executables together. Before opening the desktop app, start the daemon from the extracted folder with `.\peglane.exe daemon` in Windows PowerShell (ZIP) or `./Peglane.app/Contents/MacOS/peglane daemon` in macOS Terminal (tar.gz).
-
-### Microsoft Store package
-
-The [Store build](docs/development.md#microsoft-store) for Windows 11 x64 registers `peglane.exe` as an app execution alias and starts Peglane in the tray at login. Open Peglane once, then run `peglane status --json` in a new terminal. Remove the EXE installation before switching editions. Both use the same board and daemon.
 
 ### Install from source
 

@@ -53,17 +53,20 @@ Windows では `mise exec -- make install` を実行します。インストー�
 
 ## CI とリリース
 
-[CI](../.github/workflows/ci.yml) は Windows x64 と Apple Silicon Mac でコードを検査し、配布物を作ります。GitHub のランナーでは初回インストール、停止したデーモンの CLI からの再起動、MCP 接続中の上書き、削除を確認します。更新中も別のフォルダのポータブル版が動き続けることを確認します。
+[CI](../.github/workflows/ci.yml) は Windows x64 と Apple Silicon Mac でコードを検査し、配布物を作ります。GitHub がホストする各ランナーで `make verify-ci` を実行します。まず `make test-install` で一時フォルダ内の配布物を検査し、続いて初回インストール、停止したデーモンの CLI からの再起動、MCP 接続中の上書き、削除を確認します。更新中も別のフォルダのポータブル版が動き続けることを確認します。
 
-既定ブランチから [Release](../.github/workflows/release.yml) を手動で実行します。**既定では公開します。** 試すときは `dry_run` を選択してください。コミットやタグを push せず、リリースも公開せずに配布物を検査できます。
+`main` から [Release](../.github/workflows/release.yml) を手動で実行します。**既定では GitHub に公開し、設定済みの Microsoft Store に更新を提出します。** GitHub だけに公開するときや Store の初回審査中は `store` をオフにしてください。どのブランチでも `dry_run` を選ぶと、`store` の設定にかかわらず、コミットやタグの push、公開、提出を行わずに配布物を検査できます。
 
-公開時は `prepare-release` が日本時間で `yy.m.counter` 形式の版を決め、ワークスペースの版とロックファイルを更新します。コミットと注釈付きタグをまとめて push し、そのコミットの SHA をビルド、インストーラーの検査、Store への提出に使います。公開後にインストーラー 2 点、アーカイブ 2 点、`SHA256SUMS-<バージョン>.txt` を確認してください。
+1. `prepare-release` は日本時間の当月のタグから `yy.m.counter` 形式の次の版を決め、ワークスペースの版とロックファイルを検査します。連番は毎月 100 から始まります。本番ではコミットと注釈付きタグをまとめて push し、試行では更新した Cargo のファイルを成果物として渡します。
+2. Windows と macOS の `Package` は同じコミットでそれぞれ `make ci` と `make verify-ci` を実行します。Windows では MSIX も検査または作成します。
+3. `release` は試行でもインストーラー 2 点とアーカイブ 2 点を検査し、`SHA256SUMS-<バージョン>.txt` を作ります。本番では GitHub での公開後にファイルを照合してから Store 提出に進みます。
+4. `Submit to Microsoft Store` は同じコミットと別途保存した MSIX を使います。Store 用の環境を使うのはこのジョブだけです。
 
 ## Microsoft Store
 
 1. Partner Center の「製品 ID」から GitHub Actions のリポジトリ変数に値を転記します。`STORE_IDENTITY_NAME` には `Package/Identity/Name`、`STORE_PUBLISHER` には `Package/Identity/Publisher`（`CN=` を含む）、`STORE_PUBLISHER_DISPLAY_NAME` には `Package/Properties/PublisherDisplayName`、`STORE_PRODUCT_ID` には Store ID を設定します。
-2. **初回公開**では `store` をオフにします。Release の本番実行後、Actions の成果物 `store-msix` を展開し、署名前の x64 MSIX を [Partner Center で初回提出](https://learn.microsoft.com/ja-jp/windows/uwp/monetize/create-and-manage-submissions-using-windows-store-services)します。年齢区分、価格、プライバシー情報、日英の掲載文と画像を登録します。審査用メモには、CLI、常駐デーモン、ユーザーが承認したエージェントの起動に `runFullTrust` が必要な理由を書きます。MSIX は GitHub Releases には添付しません。
-3. **更新**には GitHub の環境 `microsoft-store` を使い、ブランチを `main` に限定します。Partner Center 提出用アプリの `AZURE_AD_TENANT_ID`、`AZURE_AD_APPLICATION_CLIENT_ID`、`AZURE_AD_APPLICATION_SECRET` を環境の Secrets に登録します。初回公開後、`main` の Release で `store` をオンにすると、GitHub での公開を確認後、新しい MSIX と登録済み言語の[掲載文](../packaging/store/listings.toml)を提出します。Microsoft が審査処理を受け付けた時点でジョブは終了します。審査結果や公開時期は Partner Center で確認してください。
+2. **初回公開**が完了するまで `store` をオフにします。Release の本番実行後、Actions の成果物 `store-msix` を展開し、署名前の x64 MSIX を [Partner Center で初回提出](https://learn.microsoft.com/ja-jp/windows/uwp/monetize/create-and-manage-submissions-using-windows-store-services)します。年齢区分、価格、プライバシー情報、日英の掲載文と画像を登録します。審査用メモには、CLI、常駐デーモン、ユーザーが承認したエージェントの起動に `runFullTrust` が必要な理由を書きます。MSIX は GitHub Releases には添付しません。
+3. **更新**には GitHub の環境 `microsoft-store` を使い、ブランチを `main` に限定します。Partner Center 提出用アプリの `AZURE_AD_TENANT_ID`、`AZURE_AD_APPLICATION_CLIENT_ID`、`AZURE_AD_APPLICATION_SECRET` を環境の Secrets に登録します。初回公開後は `main` の Release で `store` を既定のオンのままにすると、GitHub での公開を確認後、新しい MSIX と登録済み言語の[掲載文](../packaging/store/listings.toml)を提出します。Microsoft が審査処理を受け付けた時点でジョブは終了します。審査結果や公開時期は Partner Center で確認してください。
 
 自動提出の対象は x64 パッケージが 1 つの無料アプリです。価格、対象地域、画像、言語の追加は Partner Center で管理します。手動で更新する版では `store` をオフにして成果物を使います。失敗したジョブを再実行する前に、処理中の申請や下書きを確認してください。API で作った下書きは画面で編集しないでください。確定後のタイムアウトでも申請が受理されている場合があります。
 

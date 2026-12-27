@@ -75,6 +75,9 @@ case "$1" in
         verify_app "$stage/Peglane.app"
         pkgutil --expand-full "$pkg" "$stage/check"
         verify_app "$stage/check/Payload/Peglane.app"
+        for bin in peglane peglane-desktop; do
+            cmp "$stage/Peglane.app/Contents/MacOS/$bin" "$stage/check/Payload/Peglane.app/Contents/MacOS/$bin"
+        done
         for name in preinstall postinstall agent.sh; do
             test -x "$stage/check/Scripts/$name"
             cmp "packaging/macos/$name" "$stage/check/Scripts/$name"
