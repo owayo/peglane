@@ -415,6 +415,37 @@ fn delayed_stop_allows_board_reads_and_preserves_the_newer_branch() -> Result<()
 }
 
 #[test]
+fn hook_sync_tracks_session_changes_and_skips_unchanged_worktrees() -> Result<()> {
+    let (app, dir) = sandbox()?;
+    let run = |event: &str, branch: &str| -> Result<_> {
+        let hook = json!({"session_id":"chat", "event":event, "cwd":dir.path()});
+        app.dispatch_with_probes(
+            std::process::id(),
+            "hook",
+            hook,
+            &StatusTrace::default(),
+            &mut sessions::inspect,
+            |_| sessions::Worktree {
+                repo: Some("sample/repo".into()),
+                branch: branch.into(),
+            },
+        )?;
+        Ok(app.shared.lock().sync_revision())
+    };
+    let initial = app.shared.lock().sync_revision();
+    let started = run("SessionStart", "main")?;
+    assert_ne!(initial, started);
+    assert_eq!(started, run("UserPromptSubmit", "main")?);
+    let stop = run("Stop", "main")?;
+    assert_ne!(stop, started);
+    assert_eq!(stop, run("Stop", "main")?);
+    let changed = run("Stop", "feature")?;
+    assert_ne!(changed, stop);
+    assert_ne!(changed, run("SessionEnd", "feature")?);
+    Ok(())
+}
+
+#[test]
 fn delayed_worktree_cannot_restore_an_ended_session() -> Result<()> {
     let (app, dir) = sandbox()?;
     let start = json!({"session_id":"chat","event":"SessionStart","cwd":dir.path()});

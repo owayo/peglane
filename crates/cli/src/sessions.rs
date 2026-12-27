@@ -165,6 +165,7 @@ impl Caller {
 
 #[derive(Default)]
 pub struct Sessions {
+    revision: u64,
     live: BTreeMap<String, Value>,
     // Keep the binding until the peer exits, even if the run ends. None
     // means this peer has served multiple runs and needs an explicit ID.
@@ -248,6 +249,11 @@ fn nonempty(value: &Value) -> Option<&str> {
 }
 
 impl Sessions {
+    /// Track only the public presence sent by Handler::delta, not pending reads.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// A manually started agent can send SessionEnd without a run ID. Its
     /// provider is not known until the parent process lookup finishes.
     pub fn end_targets(&self, params: &Value) -> Vec<String> {
@@ -298,6 +304,7 @@ impl Sessions {
             // Do not display the previous folder's branch while Git is running.
             live["cwd"] = json!(cwd);
             Worktree::default().apply(live);
+            self.revision += 1;
         } else if !hook || params["event"] != "Stop" {
             return None;
         }
@@ -321,7 +328,10 @@ impl Sessions {
         }
         if self.pending_worktrees.get(run) == Some(&request) {
             self.pending_worktrees.remove(run);
-            worktree.apply(live);
+            if live["branch"] != worktree.branch || live["repo"] != json!(worktree.repo) {
+                worktree.apply(live);
+                self.revision += 1;
+            }
         }
         (live["session"] == actor["session"]).then(|| live.clone())
     }
@@ -478,7 +488,10 @@ impl Sessions {
                     })
                     .or_insert_with(|| Some(id.clone()));
             }
-            self.live.insert(id, holder.clone());
+            if self.live.get(&id) != Some(&holder) {
+                self.live.insert(id, holder.clone());
+                self.revision += 1;
+            }
         }
         holder
     }
@@ -490,7 +503,9 @@ impl Sessions {
     pub fn remove(&mut self, run_id: &str) {
         self.pending_worktrees.remove(run_id);
         self.status_only.remove(run_id);
-        self.live.remove(run_id);
+        if self.live.remove(run_id).is_some() {
+            self.revision += 1;
+        }
     }
 
     pub fn restore_claims(store: &peglane_core::Store, node_id: &str) -> anyhow::Result<Self> {
@@ -511,9 +526,11 @@ impl Sessions {
                 Some("starting" | "active" | "waiting")
             )
         {
-            self.live
-                .entry(id.to_owned())
-                .or_insert_with(|| holder.clone());
+            if let std::collections::btree_map::Entry::Vacant(slot) = self.live.entry(id.to_owned())
+            {
+                slot.insert(holder.clone());
+                self.revision += 1;
+            }
             self.checked = None;
         }
     }
@@ -557,6 +574,7 @@ impl Sessions {
                 gone.live.get(run) != Some(holder)
             };
             if !keep {
+                self.revision += 1;
                 self.status_only.remove(run);
                 self.pending_worktrees.remove(run);
                 holder["state"] = json!("interrupted");

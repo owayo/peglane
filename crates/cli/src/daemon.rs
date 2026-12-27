@@ -187,6 +187,10 @@ fn show_session(holder: &mut Value, current: Option<&Value>) {
 }
 
 impl State {
+    fn sync_revision(&self) -> (u64, u64) {
+        (self.sessions.revision(), self.store.card_revision())
+    }
+
     fn lookup(&self, id: &str) -> Result<Value> {
         if let Some(c) = self.store.get(id)? {
             return Ok(c);
@@ -716,6 +720,7 @@ impl App {
             "launch" => return self.launch(&p),
             _ => {}
         }
+        let mut hook_changed = false;
         let actor = {
             let hook = method == "hook";
             let ending = (!gui && hook && p["event"] == "SessionEnd")
@@ -754,6 +759,7 @@ impl App {
                     }
                 }
                 let settings = s.settings.clone();
+                let before = s.sync_revision();
                 let (mut actor, request) =
                     s.sessions
                         .resolve(caller, &settings, &p, method, departed.as_ref());
@@ -781,6 +787,8 @@ impl App {
                 }
                 trace.mark(StatusStage::ObservingRun);
                 s.observe_run(&actor)?;
+                // Resolving a hook can bind imported claims without changing presence.
+                hook_changed = hook && before != s.sync_revision();
                 trace.mark(StatusStage::RunObserved);
                 actor
             } else {
@@ -797,10 +805,18 @@ impl App {
             "request_create" => self.create(&p, &actor, gui),
             _ => self.task(method, &p, &actor, gui),
         };
-        if !matches!(
-            method,
-            "whoami" | "board_list" | "inbox" | "task_get" | "task_verify" | "attachment_save"
-        ) {
+        if hook_changed
+            || !matches!(
+                method,
+                "hook"
+                    | "whoami"
+                    | "board_list"
+                    | "inbox"
+                    | "task_get"
+                    | "task_verify"
+                    | "attachment_save"
+            )
+        {
             self.net().notify();
         }
         result

@@ -173,6 +173,40 @@ fn sync_votes_objects_and_offline_names() -> Result<()> {
 }
 
 #[test]
+fn a_failed_manual_sync_does_not_exclude_the_address_from_claim_votes() -> Result<()> {
+    let home = tempdir()?;
+    let server = Arc::new(TestHandler::default());
+    let mac = Network::start(config(&home, "Mac", None), server.clone())?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let address = listener.local_addr()?.to_string();
+    let mut cfg = config(&home, "Win", Some(&mac));
+    cfg.manual_peers.push(address.clone());
+    let win = Network::start(cfg, Arc::new(TestHandler::default()))?;
+    // Drop the first probe before it can complete the handshake.
+    wait_for(|| listener.accept().is_ok());
+    wait_for(|| win.peers().iter().any(|p| p.name == "Mac" && p.online));
+    let answers = thread::scope(|scope| {
+        let vote = scope.spawn(|| win.vote(json!("claim")));
+        wait_for(|| listener.accept().is_ok());
+        vote.join().unwrap()
+    });
+    assert_eq!(answers.len(), 2);
+    assert!(
+        answers
+            .iter()
+            .any(|(p, answer)| { p.name == "Mac" && *answer == Some(json!({"against":"claim"})) })
+    );
+    assert!(
+        answers
+            .iter()
+            .any(|(p, answer)| { p.address == address && !p.online && answer.is_none() })
+    );
+    assert_eq!(server.votes.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
 fn mismatched_keys_and_duplicate_nodes_never_receive_votes() -> Result<()> {
     let home = tempdir()?;
     let server = Arc::new(TestHandler::default());
