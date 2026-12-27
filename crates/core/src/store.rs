@@ -520,7 +520,9 @@ fn replay_history(db: &Connection, card: &str) -> Result<Option<Value>> {
 
 // The card_history index gives us the last event in replay order. Checking
 // all events is conservative: a later event behind a gap forces full replay.
-fn replay_sync_tail(db: &Connection, card: &str, added: (&str, i64)) -> Result<Option<Value>> {
+fn replay_tail(db: &Connection, card: &str, added: (&str, i64)) -> Result<Option<Value>> {
+    // Read the base row, never current_cards: a derived PR conflict would
+    // otherwise survive a later unlink and could change release decisions.
     let last: Option<(String, i64, String, String)> = db
         .query_row(
             "SELECT e.node, e.seq, e.action, c.value FROM events e JOIN cards c ON c.id = e.card
@@ -536,22 +538,36 @@ fn replay_sync_tail(db: &Connection, card: &str, added: (&str, i64)) -> Result<O
     if (node.as_str(), seq) != added {
         return Ok(None);
     }
-    let action: Value = serde_json::from_str(&action)?;
-    let Some(at) = action["at"].as_str() else {
-        return Ok(None);
-    };
     let Ok(current) = serde_json::from_str::<Value>(&cached) else {
         return Ok(None);
     };
-    let sync = serde_json::json!({"op":"github","fields":{"kind":"sync","last_sync":at},"at":at});
-    if current["id"] == card
-        && current["kind"] == "sync"
-        && at.parse::<DateTime<Utc>>().is_ok()
-        && action == sync
-    {
-        return Ok(replay_action(card, Some(current), &action));
+    if current["id"] != card {
+        return Ok(None);
     }
-    Ok(None)
+    let action: Value = serde_json::from_str(&action)?;
+    if let Some(repo) = card.strip_prefix("sync:") {
+        let Some(at) = action["at"].as_str() else {
+            return Ok(None);
+        };
+        let sync =
+            serde_json::json!({"op":"github","fields":{"kind":"sync","last_sync":at},"at":at});
+        if crate::validate_repo(repo).is_err()
+            || current["kind"] != "sync"
+            || at.parse::<DateTime<Utc>>().is_err()
+            || action != sync
+        {
+            return Ok(None);
+        }
+    } else if !matches!(current["kind"].as_str(), Some("request" | "issue" | "pr"))
+        || !current["generation"].is_u64()
+        || !current["thread"].is_array()
+        || !current["attachments"].is_array()
+        || current.get("pr_conflict").is_some()
+        || current["approval_hash"] != crate::approval_hash(&current)
+    {
+        return Ok(None);
+    }
+    Ok(replay_action(card, Some(current), &action))
 }
 
 // Check both sides of the write: a repository marker may replace a visible
@@ -612,6 +628,9 @@ fn materialize<'a>(
             )?;
         }
     }
+    // A gap can release multiple cards. Keep the existing fast path for
+    // plain repository sync timestamps in those batches.
+    let single_card = dirty.len() == 1;
     let mut only_sync = true;
     let mut attachments_changed = false;
     for (card, single) in dirty {
@@ -619,8 +638,8 @@ fn materialize<'a>(
             .strip_prefix("sync:")
             .is_some_and(|repo| crate::validate_repo(repo).is_ok());
         let current = if let Some(added) = single
-            && repository_sync
-            && let Some(updated) = replay_sync_tail(&tx, &card, added)?
+            && (single_card || repository_sync)
+            && let Some(updated) = replay_tail(&tx, &card, added)?
         {
             Some(updated)
         } else {
@@ -915,6 +934,119 @@ mod tests {
     }
 
     #[test]
+    fn ordered_comments_replay_one_event_even_with_long_threads() -> Result<()> {
+        let mut store = memory("one")?;
+        let comment = |i| json!({"op":"comment","note":format!("Message {i}")});
+        store.append("R1", create("Title"))?;
+        let mut start = 1;
+        for len in [10, 100, 1_000] {
+            store.append_many((start..len).map(|i| ("R1".into(), comment(i))))?;
+            REPLAYED.set(0);
+            store.append("R1", comment(len))?;
+            assert_eq!(REPLAYED.get(), 1);
+            let card = store.get("R1")?.unwrap();
+            assert_eq!(card["thread"].as_array().unwrap().len(), len);
+            // Serialization and storage still span the entire resulting card.
+            let bytes: i64 = store.db.query_row(
+                "SELECT length(CAST(value AS BLOB)) FROM cards WHERE id = 'R1'",
+                [],
+                |row| row.get(0),
+            )?;
+            eprintln!("prior events={len}, replayed=1, stored JSON={bytes} bytes");
+            assert_eq!(Some(card), replay_history(&store.db, "R1")?);
+            start = len + 1;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_tails_fall_back_on_reordering_batches_and_invalid_cache() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("board.sqlite");
+        let event = |seq: i64, millis: i64, action: Value| {
+            json!({"stamp":{"node":"peer","millis":millis,"counter":0},
+                "seq":seq,"card":"R1","action":action})
+        };
+        let check = |store: &mut Store, packet: Value, count: usize| -> Result<()> {
+            REPLAYED.set(0);
+            store.apply(packet)?;
+            assert_eq!(REPLAYED.get(), count);
+            assert_eq!(store.get("R1")?, replay_history(&store.db, "R1")?);
+            Ok(())
+        };
+        let mut store = Store::open(&path, "local")?;
+        check(&mut store, json!([event(1, 10, create("A"))]), 1)?;
+        drop(store);
+        let mut store = Store::open(&path, "local")?;
+        let second = event(2, 30, patch("B"));
+        check(&mut store, json!([second]), 1)?;
+        assert_eq!(store.get("R1")?.unwrap()["approved"], false);
+        check(&mut store, json!([second]), 0)?;
+        check(&mut store, json!([event(3, 20, patch("Earlier"))]), 3)?;
+        assert_eq!(store.get("R1")?.unwrap()["title"], "B");
+        check(&mut store, json!([event(5, 50, patch("D"))]), 0)?;
+        check(&mut store, json!([event(4, 40, patch("C"))]), 5)?;
+        check(
+            &mut store,
+            json!([event(6, 60, patch("E")), event(7, 70, patch("F"))]),
+            7,
+        )?;
+        store.db.execute(
+            "UPDATE cards SET value = json_set(value,'$.approval_hash','stale') WHERE id = 'R1'",
+            [],
+        )?;
+        check(&mut store, json!([event(8, 80, patch("G"))]), 8)?;
+        store.db.execute("DELETE FROM cards WHERE id = 'R1'", [])?;
+        check(&mut store, json!([event(9, 90, patch("H"))]), 9)?;
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_approval_and_competing_claim_tails_match_full_replay() -> Result<()> {
+        let mut store = memory("local")?;
+        let id = "gh:org/repo#1";
+        let append = |store: &mut Store, action: Value| -> Result<Value> {
+            REPLAYED.set(0);
+            store.append(id, action)?;
+            assert_eq!(REPLAYED.get(), 1);
+            let current = store.get(id)?;
+            assert_eq!(current, replay_history(&store.db, id)?);
+            Ok(current.unwrap())
+        };
+        let owner = store.stamp();
+        append(
+            &mut store,
+            json!({"op":"claim","base":0,"stamp":owner,
+            "holder":{"session":"sender"},"fields":{"kind":"issue"}}),
+        )?;
+        let offer = append(
+            &mut store,
+            json!({"op":"handoff","base":1,"owner":owner,
+            "handoff":{"approved":false,"to":{},"note":"Ready"}}),
+        )?;
+        let approve = |card: &Value| json!({"op":"approve","approval_hash":card["approval_hash"]});
+        let approved = append(&mut store, approve(&offer))?;
+        assert_eq!(approved["handoff"]["approved"], true);
+        let changed = append(&mut store, patch("Updated"))?;
+        assert_eq!(changed["handoff"]["approved"], false);
+        append(&mut store, approve(&changed))?;
+        for session in ["first", "second"] {
+            let stamp = store.stamp();
+            let current = append(
+                &mut store,
+                json!({
+                    "op":"claim","base":1,"stamp":stamp,"owner":owner,"holder":{"session":session},
+                    "replace":true,"handoff":true,"approval_hash":changed["approval_hash"]
+                }),
+            )?;
+            assert_eq!(current["holder"]["session"], "first");
+            assert_eq!(current["conflict"], session == "second");
+            assert_eq!(current["thread"].as_array().unwrap().len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sync_append_replays_one_action_regardless_of_history_length() -> Result<()> {
         let mut store = memory("one")?;
         let mut counts = Vec::new();
@@ -1018,7 +1150,9 @@ mod tests {
             assert_eq!(dest.delta(&json!({}))?, json!([all[0]]));
         }
         let mut dest = Store::open(&path, "mac")?;
+        REPLAYED.set(0);
         dest.apply(json!([all[1]]))?;
+        assert_eq!(REPLAYED.get(), 3);
         assert_eq!(dest.summary()?, json!({"win":3}));
         assert_eq!(dest.get("R1")?.unwrap()["title"], "Hi");
         assert_eq!(dest.get("R2")?.unwrap()["title"], "Build on Mac");
@@ -1136,6 +1270,10 @@ mod tests {
         a.apply(packet)?;
         assert!(a.cards()?.iter().all(|card| card["conflict"] == true));
         assert_eq!(a.cards()?, b.cards()?);
+        REPLAYED.set(0);
+        a.append(second, json!({"op":"comment","note":"Still working"}))?;
+        assert_eq!(REPLAYED.get(), 1);
+        assert_eq!(a.get(second)?.unwrap()["pr_conflict"], true);
 
         c.apply(base)?;
         claim(&mut c, first, "org/repo")?;
@@ -1146,6 +1284,7 @@ mod tests {
         assert_eq!(card["conflict"], true);
         assert_eq!(card["other_claimants"].as_array().unwrap().len(), 1);
         assert_eq!(a.get(second)?.unwrap()["conflict"], false);
+        assert_eq!(a.get(second)?, replay_history(&a.db, second)?);
         assert_eq!(a.get(third)?.unwrap()["conflict"], false);
         Ok(())
     }
