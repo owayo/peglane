@@ -16,6 +16,16 @@ const MAX_EVENTS: usize = 256;
 const MAX_DELTA: usize = 24 * 1024 * 1024;
 const MAX_EVENT: usize = 16 * 1024 * 1024;
 
+// Select IDs on the base table so derived PR conflicts are evaluated only
+// for the requested repository, even when the other claimant is elsewhere.
+const REPO_CARDS: &str = "
+    SELECT value FROM current_cards WHERE id IN (
+        SELECT id FROM cards WHERE json_extract(value, '$.repo') COLLATE NOCASE = ?1
+        UNION ALL
+        SELECT id FROM cards WHERE ?2 AND json_extract(value, '$.kind') = 'sync'
+            AND json_extract(value, '$.created_feed') IS NOT NULL
+    ) ORDER BY id";
+
 // Include unclaimed aliases, unlike the links used to derive conflicts.
 // Use the original JSON digits so a u64 need not fit in a SQLite integer.
 const PR_CARDS: &str = "
@@ -144,6 +154,9 @@ impl Store {
              CREATE INDEX IF NOT EXISTS rebind_conflict ON cards (
                 json_extract(value, '$.conflict'), id
              ) WHERE json_extract(value, '$.conflict') = 1;
+             CREATE INDEX IF NOT EXISTS card_repo ON cards (
+                json_extract(value, '$.repo') COLLATE NOCASE, id
+             ) WHERE json_extract(value, '$.repo') IS NOT NULL;
              CREATE INDEX IF NOT EXISTS pending_requests ON cards (id)
                 WHERE json_extract(value, '$.kind') = 'request'
                   AND json_extract(value, '$.status') = 'todo'
@@ -320,6 +333,10 @@ impl Store {
     /// standalone PR and discard cards without a holder before decoding.
     pub fn pr_candidates(&self, pr: &str, claimed_only: bool) -> Result<Vec<Value>> {
         self.query_cards(PR_CARDS, params![pr, claimed_only])
+    }
+
+    pub fn repo_cards(&self, repo: &str, include_feeds: bool) -> Result<Vec<Value>> {
+        self.query_cards(REPO_CARDS, params![repo, include_feeds])
     }
 
     fn cursors(&self) -> Result<BTreeMap<String, i64>> {
@@ -684,6 +701,46 @@ mod tests {
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0]["id"], "gh:org/issues#7");
         assert!(store.pr_candidates("gh:other/repo#7", false)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn repo_cards_resolve_only_matching_ids_and_optional_feeds() -> Result<()> {
+        let mut store = memory("one")?;
+        let mut stmt = store
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {REPO_CARDS}"))?;
+        let plan = stmt
+            .query_map(params!["org/repo", true], |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH") && line.contains("card_repo")),
+            "{plan:?}"
+        );
+        drop(stmt);
+        store.append(
+            "sync:created:one",
+            json!({"op":"github","created_feed":"viewer","fields":{"kind":"sync"}}),
+        )?;
+        for repo in ["Org/Repo", "org/other"] {
+            let stamp = store.stamp();
+            store.append(&format!("gh:{}#1",repo.to_ascii_lowercase()), json!({
+                "op":"claim","base":0,"stamp":stamp,"holder":{"session":repo,"node_id":"one","provider":"codex"},
+                "fields":{"kind":"issue","repo":repo,"pr_repo":"org/shared","pr":7}
+            }))?;
+        }
+        store.append_many((2..=300).map(|n| {
+            (
+                format!("gh:org/other#{n}"),
+                json!({"op":"github","fields":{"kind":"issue","repo":"org/other"}}),
+            )
+        }))?;
+        let cards = store.repo_cards("org/REPO", false)?;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["pr_conflict"], true);
+        assert_eq!(store.repo_cards("org/repo", true)?.len(), 2);
+        assert!(store.repo_cards("org/empty", false)?.is_empty());
         Ok(())
     }
 

@@ -1577,6 +1577,30 @@ fn hook_reads_only_requests_and_conflicts_and_matches_the_board() -> Result<()> 
 }
 
 #[test]
+fn repo_snapshots_keep_feed_visibility_and_refresh_preserves_concurrent_claims() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let who = actor("owner");
+    let filtered = || -> Result<Value> {
+        let params = json!({"repo":"ORG/Repo"});
+        Ok(app.snapshot("board_list", &params, &who)?["cards"].take())
+    };
+    app.refresh_created(|| Ok(("octo".into(), vec![authored(7)])))?;
+    assert_eq!(filtered()?.as_array().unwrap().len(), 1);
+    app.refresh_created(|| Ok(("other".into(), vec![])))?;
+    assert_eq!(filtered()?, json!([]));
+    app.refresh_repo("org/repo", |numbers| {
+        assert_eq!(numbers, [7]);
+        let claim = json!({"card":"org/repo#9","github_state":authored(9)});
+        assert_eq!(app.claim(&claim, &who, false)?["result"], "granted");
+        Ok(vec![authored(7), authored(9)])
+    })?;
+    let cards = filtered()?;
+    assert_eq!(cards.as_array().unwrap().len(), 2);
+    assert_eq!(cards[1]["holder"]["session"], "owner");
+    Ok(())
+}
+
+#[test]
 fn pr_aliases_follow_unheld_links_in_id_order_and_prefer_direct_cards() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let mut s = app.shared.lock();

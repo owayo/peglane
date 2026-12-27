@@ -368,6 +368,8 @@ impl State {
         let mut cards = vec![];
         let stored = if method == "hook" {
             self.store.hook_candidates()?
+        } else if let Some(repo) = p["repo"].as_str().filter(|repo| !repo.is_empty()) {
+            self.store.repo_cards(repo, true)?
         } else {
             #[cfg(test)]
             {
