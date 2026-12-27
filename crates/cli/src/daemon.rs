@@ -273,15 +273,16 @@ impl State {
     }
 
     fn expire(&mut self, h: &Value) -> Result<()> {
-        for c in self.store.cards()? {
-            if c["holder"]["run_id"] == h["run_id"] && c["holder"]["state"] == "starting" {
-                let stamp = self.store.stamp();
-                self.write(
-                    &c,
-                    h,
-                    json!({"op":"cancel","note":"Launch cancelled","stamp":stamp}),
-                )?;
-            }
+        let Some(run_id) = h["run_id"].as_str() else {
+            return Ok(());
+        };
+        for c in self.store.starting_cards(run_id)? {
+            let stamp = self.store.stamp();
+            self.write(
+                &c,
+                h,
+                json!({"op":"cancel","note":"Launch cancelled","stamp":stamp}),
+            )?;
         }
         Ok(())
     }
