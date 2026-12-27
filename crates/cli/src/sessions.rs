@@ -176,6 +176,34 @@ pub struct Sessions {
     checked: Option<Instant>,
 }
 
+/// A delayed OS response must not expire a new or rebound conversation.
+#[derive(Default)]
+pub struct ProcessCheck {
+    live: BTreeMap<String, Value>,
+    mcp_runs: BTreeMap<McpPeer, Option<String>>,
+}
+
+impl ProcessCheck {
+    pub fn exited(mut self, probe: &mut ProcessProbe<'_>) -> Self {
+        let pids: Vec<_> = self
+            .live
+            .values()
+            .filter_map(pid)
+            .chain(self.mcp_runs.keys().map(|peer| Pid::from_u32(peer.pid)))
+            .collect();
+        if pids.is_empty() {
+            return Self::default();
+        }
+        let Some(system) = probe(&pids, ProcessRefreshKind::nothing()) else {
+            return Self::default();
+        };
+        self.live.retain(|_, holder| exited(&system, holder));
+        self.mcp_runs
+            .retain(|peer, _| exited_pid(&system, Pid::from_u32(peer.pid), peer.started));
+        self
+    }
+}
+
 fn new_holder(settings: &Value, provider: &str) -> Value {
     let run_id = Uuid::new_v4().to_string();
     json!({
@@ -490,41 +518,43 @@ impl Sessions {
         }
     }
 
-    /// 起動待ちは毎回、実行中のプロセスは 30 秒ごとに確認する。
+    #[cfg(test)]
     pub fn refresh(&mut self) -> Vec<Value> {
-        let now = Utc::now();
-        let processes = self
+        let gone = self.process_check().exited(&mut inspect);
+        self.finish_refresh(&gone)
+    }
+
+    /// Take a snapshot only when the 30 second process check is due.
+    pub fn process_check(&mut self) -> ProcessCheck {
+        if self
             .checked
-            .is_none_or(|last| last.elapsed() >= PROCESS_INTERVAL)
-            .then(|| {
-                self.checked = Some(Instant::now());
-                let pids: Vec<_> = self
-                    .live
-                    .values()
-                    .filter_map(pid)
-                    .chain(self.mcp_runs.keys().map(|peer| Pid::from_u32(peer.pid)))
-                    .collect();
-                if pids.is_empty() {
-                    None
-                } else {
-                    inspect(&pids, ProcessRefreshKind::nothing())
-                }
-            })
-            .flatten();
-        if let Some(system) = &processes {
-            self.mcp_runs
-                .retain(|peer, _| same_process(system, Pid::from_u32(peer.pid), peer.started));
+            .is_some_and(|last| last.elapsed() < PROCESS_INTERVAL)
+        {
+            return ProcessCheck::default();
         }
+        self.checked = Some(Instant::now());
+        ProcessCheck {
+            live: self.live.clone(),
+            mcp_runs: self.mcp_runs.clone(),
+        }
+    }
+
+    /// Check launch reservations every tick, even between OS queries.
+    pub fn finish_refresh(&mut self, gone: &ProcessCheck) -> Vec<Value> {
+        for (peer, run) in &gone.mcp_runs {
+            if self.mcp_runs.get(peer) == Some(run) {
+                self.mcp_runs.remove(peer);
+            }
+        }
+        let now = Utc::now();
         let mut expired = Vec::new();
         self.live.retain(|run, holder| {
             let keep = if holder["state"] == "starting" {
                 nonempty(&holder["since"])
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                     .is_some_and(|t| now.timestamp() - t.timestamp() < START_TIMEOUT)
-            } else if let Some(system) = &processes {
-                alive(system, holder)
             } else {
-                true
+                gone.live.get(run) != Some(holder)
             };
             if !keep {
                 self.status_only.remove(run);
@@ -551,14 +581,20 @@ pub fn process_exited(holder: &Value, probe: &mut ProcessProbe<'_>) -> bool {
     let Some(system) = probe(&[pid], ProcessRefreshKind::nothing()) else {
         return false;
     };
+    exited(&system, holder)
+}
+
+fn exited(system: &System, holder: &Value) -> bool {
+    let Some(pid) = pid(holder) else { return false };
+    exited_pid(system, pid, holder["started"].as_u64().unwrap_or_default())
+}
+
+fn exited_pid(system: &System, pid: Pid, started: u64) -> bool {
     match system.process(pid) {
         None => true,
         Some(p) => {
             matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie)
-                || p.start_time() != 0
-                    && holder["started"]
-                        .as_u64()
-                        .is_some_and(|start| start != 0 && start != p.start_time())
+                || p.start_time() != 0 && started != 0 && started != p.start_time()
         }
     }
 }
@@ -567,20 +603,6 @@ fn pid(holder: &Value) -> Option<Pid> {
     u32::try_from(holder["pid"].as_u64()?)
         .ok()
         .map(Pid::from_u32)
-}
-
-fn alive(system: &System, holder: &Value) -> bool {
-    pid(holder)
-        .zip(holder["started"].as_u64())
-        .is_some_and(|(id, started)| same_process(system, id, started))
-}
-
-fn same_process(system: &System, id: Pid, started: u64) -> bool {
-    system.process(id).is_some_and(|p| {
-        p.start_time() != 0
-            && started == p.start_time()
-            && !matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie)
-    })
 }
 
 #[cfg(test)]
@@ -880,6 +902,29 @@ mod tests {
             sessions.bind(reused, &Value::Null, &params, "whoami")["run_id"],
             params["run_id"]
         );
+    }
+
+    #[test]
+    fn delayed_process_check_preserves_changed_mcp_bindings() {
+        let mut sessions = Sessions::default();
+        let peer = McpPeer {
+            pid: std::process::id(),
+            started: 1,
+        };
+        sessions.mcp_runs.insert(peer, Some("old".into()));
+        let check = sessions.process_check();
+        let gone = check.exited(&mut inspect);
+        assert!(gone.mcp_runs.contains_key(&peer));
+        sessions.mcp_runs.insert(peer, None);
+        sessions.finish_refresh(&gone);
+        assert_eq!(sessions.mcp_runs.get(&peer), Some(&None));
+        sessions.checked = None;
+        let unknown = sessions.process_check().exited(&mut |_, _| None);
+        sessions.finish_refresh(&unknown);
+        assert!(sessions.mcp_runs.contains_key(&peer));
+        sessions.checked = None;
+        sessions.refresh();
+        assert!(sessions.mcp_runs.is_empty());
     }
 
     #[test]

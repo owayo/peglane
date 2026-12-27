@@ -321,22 +321,26 @@ fn prefetch_tracks_destination_approval_handoff_and_completion() -> Result<()> {
 }
 
 impl App {
+    pub(super) fn refresh_sessions(&self, probe: &mut sessions::ProcessProbe<'_>) {
+        let check = self.shared.lock().sessions.process_check();
+        let gone = check.exited(probe);
+        let mut s = self.shared.lock();
+        for holder in s.sessions.finish_refresh(&gone) {
+            if let Some(id) = holder["run_id"].as_str() {
+                s.announced.remove(id);
+                s.last_reply.retain(|(run, _), _| run != id);
+            }
+            if let Err(err) = s.expire(&holder) {
+                s.errors.insert("sessions".into(), err.to_string());
+            }
+        }
+    }
+
     pub(super) fn background(self: &Arc<Self>) {
         let app = self.clone();
         thread::spawn(move || {
             loop {
-                {
-                    let mut s = app.shared.lock();
-                    for holder in s.sessions.refresh() {
-                        if let Some(id) = holder["run_id"].as_str() {
-                            s.announced.remove(id);
-                            s.last_reply.retain(|(run, _), _| run != id);
-                        }
-                        if let Err(err) = s.expire(&holder) {
-                            s.errors.insert("sessions".into(), err.to_string());
-                        }
-                    }
-                }
+                app.refresh_sessions(&mut sessions::inspect);
                 thread::sleep(Duration::from_secs(1));
             }
         });

@@ -406,7 +406,7 @@ impl App {
     }
 
     pub(super) fn task(&self, method: &str, p: &Value, actor: &Value, gui: bool) -> Result<Value> {
-        let mut card = self.shared.lock().card(p)?;
+        let mut card = self.shared.request_lock(method)?.card(p)?;
         if !gui {
             card = visible(card, actor).context("Card not found")?;
         }

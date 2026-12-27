@@ -25,9 +25,9 @@ use std::{
     fs::{self, File},
     io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, RwLock},
+    sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) fn saved_agent_folders() -> Result<Value> {
@@ -65,6 +65,28 @@ struct Shared(Mutex<State>);
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A blocked writer must not make a check look like an empty board or an
+    /// available claim. Only short observations have this wait limit.
+    fn request_lock(&self, method: &str) -> Result<MutexGuard<'_, State>> {
+        if !matches!(method, "whoami" | "board_list" | "task_verify") {
+            return Ok(self.lock());
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            match self.0.try_lock() {
+                Ok(state) => return Ok(state),
+                Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                bail!("Board state is busy. Ownership is unknown. Retry before proceeding.");
+            };
+            thread::sleep(backoff.min(remaining));
+            backoff = (backoff * 2).min(Duration::from_millis(16));
+        }
     }
 }
 
@@ -350,10 +372,10 @@ impl App {
         trace.mark(StatusStage::ReadingPeers);
         let net = self.net();
         let peers = net.peers();
-        trace.mark(StatusStage::WaitingForSnapshot);
-        let mut s = self.shared.lock();
-        trace.mark(StatusStage::SnapshotLocked);
         let mut warnings = net.warnings();
+        trace.mark(StatusStage::WaitingForSnapshot);
+        let mut s = self.shared.request_lock(method)?;
+        trace.mark(StatusStage::SnapshotLocked);
         warnings.extend(s.errors.values().cloned());
         if method == "whoami" {
             return Ok(
@@ -700,7 +722,7 @@ impl App {
                 sessions::Caller::identify(pid, &p, hook, probe)
             });
             trace.mark(StatusStage::WaitingForState);
-            let mut s = self.shared.lock();
+            let mut s = self.shared.request_lock(method)?;
             trace.mark(StatusStage::StateLocked);
             if let Some(caller) = caller {
                 let occupant = s
@@ -711,7 +733,7 @@ impl App {
                 let departed = if let Some(old) = occupant {
                     drop(s);
                     let exited = sessions::process_exited(&old, probe);
-                    s = self.shared.lock();
+                    s = self.shared.request_lock(method)?;
                     exited.then_some(old)
                 } else {
                     None
@@ -744,7 +766,7 @@ impl App {
                     let cwd = actor["cwd"].as_str().context("Missing working directory")?;
                     drop(s);
                     let worktree = read(std::path::Path::new(cwd));
-                    s = self.shared.lock();
+                    s = self.shared.request_lock(method)?;
                     let Some(current) = s.sessions.finish_worktree(&actor, request, worktree)
                     else {
                         if method == "hook" {

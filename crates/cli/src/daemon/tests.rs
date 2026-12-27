@@ -137,6 +137,76 @@ fn status_reports_the_lock_wait_before_the_session_can_be_resolved() -> Result<(
 }
 
 #[test]
+fn busy_state_never_reports_an_empty_board_or_available_claim() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    thread::scope(|scope| -> Result<()> {
+        let _held = app.shared.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let methods = ["whoami", "board_list", "task_verify"];
+        for method in methods {
+            let app = &app;
+            let tx = tx.clone();
+            scope.spawn(move || {
+                let result = app.dispatch(std::process::id(), method, json!({"card":"org/repo#1"}));
+                let _ = tx.send(result);
+            });
+        }
+        for _ in methods {
+            let error = rx.recv_timeout(Duration::from_secs(15))?.unwrap_err();
+            assert!(
+                error.to_string().contains("Ownership is unknown"),
+                "{error}"
+            );
+        }
+        Ok(())
+    })?;
+    assert_eq!(
+        app.dispatch(std::process::id(), "whoami", json!({}))?["ok"],
+        true
+    );
+    Ok(())
+}
+
+#[test]
+fn periodic_process_check_allows_status_board_and_verification() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let mut owner = actor("owner");
+    owner["pid"] = json!(std::process::id());
+    owner["started"] = json!(1);
+    let issue = json!({"card":"org/repo#1","github_state":authored(1)});
+    let claim = app.claim(&issue, &owner, false)?;
+    app.shared.lock().sessions.restore(&owner);
+    let mut resumed = owner.clone();
+    resumed["session"] = json!("resumed");
+    app.refresh_sessions(&mut |pids, kind| {
+        assert!(
+            app.shared.0.try_lock().is_ok(),
+            "periodic check holds state"
+        );
+        assert_eq!(
+            app.snapshot("whoami", &json!({}), &owner).unwrap()["ok"],
+            true
+        );
+        let board = app.snapshot("board_list", &json!({}), &owner).unwrap();
+        assert_eq!(board["cards"][0]["holder"]["session"], "owner");
+        let args = json!({"card":claim["card"], "generation":claim["generation"]});
+        assert_eq!(
+            app.task("task_verify", &args, &owner, false).unwrap()["ok"],
+            true
+        );
+        let mut s = app.shared.lock();
+        s.sessions.remove("owner");
+        s.sessions.restore(&resumed);
+        drop(s);
+        sessions::inspect(pids, kind)
+    });
+    assert_eq!(app.shared.lock().sessions.list(), [resumed.clone()]);
+    app.refresh_sessions(&mut |_, _| None);
+    assert_eq!(app.shared.lock().sessions.list(), [resumed]);
+    Ok(())
+}
+
+#[test]
 fn github_credentials_are_desktop_only_and_optional() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let pid = std::process::id();
