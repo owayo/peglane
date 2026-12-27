@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub fn s<'a>(value: &'a Value, field: &str) -> &'a str {
@@ -528,14 +528,94 @@ enum Pending {
     Other,
 }
 
-// デーモンの起動や他の PC からの応答を待つため、通信を専用スレッドにまとめる。
-pub struct Worker {
+// Each worker has at most one outstanding IPC request. The UI decides
+// which results are still current before issuing the next request.
+struct IpcWorker {
     send: mpsc::Sender<(&'static str, Value)>,
     replies: mpsc::Receiver<Reply>,
+}
+
+impl IpcWorker {
+    fn start() -> Self {
+        let (send, requests) = mpsc::channel::<(&'static str, Value)>();
+        let (reply, replies) = mpsc::channel();
+        thread::spawn(move || {
+            for (method, args) in requests {
+                let result = peglane_cli::desktop_call(method, args)
+                    .map_err(|e| format!("{e:#}"))
+                    .and_then(|result| {
+                        if result["ok"] == false {
+                            let reason = s(&result, "reason");
+                            Err(if reason.is_empty() {
+                                s(&result, "result")
+                            } else {
+                                reason
+                            }
+                            .to_owned())
+                        } else {
+                            Ok(result)
+                        }
+                    });
+                if reply.send((method, result)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { send, replies }
+    }
+
+    fn request(&self, method: &'static str, params: Value) -> Result<(), String> {
+        self.send
+            .send((method, params))
+            .map_err(|_| t!("worker_error").into_owned())
+    }
+
+    fn reply(&self) -> Option<Reply> {
+        match self.replies.try_recv() {
+            Ok(reply) => Some(reply),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(("worker", Err(t!("worker_error").into_owned())))
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+        }
+    }
+}
+
+enum SnapshotPoll {
+    Due(Instant),
+    Waiting,
+    Stale,
+}
+
+pub struct Worker {
+    actions: IpcWorker,
     pending: Option<Pending>,
+    snapshots: IpcWorker,
+    poll: SnapshotPoll,
+    version: Option<String>,
+    details: IpcWorker,
+    reading: Option<String>,
+    wanted: Option<String>,
 }
 
 impl Worker {
+    pub fn start() -> Self {
+        Self::new(IpcWorker::start(), IpcWorker::start(), IpcWorker::start())
+    }
+
+    fn new(actions: IpcWorker, snapshots: IpcWorker, details: IpcWorker) -> Self {
+        Self {
+            actions,
+            pending: None,
+            snapshots,
+            poll: SnapshotPoll::Due(Instant::now()),
+            version: None,
+            details,
+            reading: None,
+            wanted: None,
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -553,92 +633,236 @@ impl Worker {
         } else {
             Pending::Other
         };
-        self.send
-            .send((method, params))
-            .map_err(|_| t!("worker_error").into_owned())?;
+        self.actions.request(method, params)?;
         self.pending = Some(pending);
         Ok(())
     }
 
-    pub fn next_reply(&mut self) -> Option<Reply> {
-        match self.replies.try_recv() {
-            // 操作への応答より先に定期取得の結果が届くことがある。
-            Ok(reply @ ("snapshot", _)) => Some(reply),
-            Ok(reply) => {
-                self.pending = None;
-                Some(reply)
-            }
-            Err(mpsc::TryRecvError::Disconnected) if self.pending.take().is_some() => {
-                Some(("worker", Err(t!("worker_error").into_owned())))
-            }
-            Err(_) => None,
-        }
+    pub fn request_detail(&mut self, id: &str) {
+        self.wanted = (!id.is_empty()).then(|| id.to_owned());
     }
 
-    pub fn start() -> Self {
-        let (send, requests) = mpsc::channel::<(&'static str, Value)>();
-        let (reply, replies) = mpsc::channel();
-        thread::spawn(move || {
-            let mut next = Some(("snapshot", json!({})));
-            let mut version: Option<String> = None;
-            loop {
-                let (method, mut args) = match next
-                    .take()
-                    .map(Ok)
-                    .unwrap_or_else(|| requests.recv_timeout(Duration::from_secs(2)))
-                {
-                    Ok(msg) => msg,
-                    Err(mpsc::RecvTimeoutError::Timeout) => ("snapshot", json!({})),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                };
-                if method == "snapshot"
-                    && let Some(id) = &version
-                {
-                    args["cards_version"] = json!(id);
-                }
-                let result = peglane_cli::desktop_call(method, args)
-                    .map_err(|e| format!("{e:#}"))
-                    .and_then(|result| {
-                        if result["ok"] == false {
-                            let reason = s(&result, "reason");
-                            Err(if reason.is_empty() {
-                                s(&result, "result")
-                            } else {
-                                reason
-                            }
-                            .to_owned())
-                        } else {
-                            Ok(result)
-                        }
-                    });
-                let result = if method == "snapshot" {
-                    let previous = version.take();
-                    result.and_then(|snapshot| {
-                        version = snapshot_version(previous.as_deref(), &snapshot)?;
-                        Ok(snapshot)
-                    })
-                } else {
-                    result
-                };
-                if reply.send((method, result)).is_err() {
-                    break;
-                }
-                if method != "snapshot" {
-                    next = Some(("snapshot", json!({})));
+    fn detail_reply(&mut self) -> Option<Reply> {
+        if self.reading.is_some() {
+            let (_, result) = self.details.reply()?;
+            if self.reading.take() == self.wanted {
+                self.wanted = None;
+                return Some(("task_get", result));
+            }
+        }
+        // Discard both errors and missing-file warnings for an old selection.
+        // Collapse any intervening clicks to the most recently selected card.
+        if let Some(id) = &self.wanted {
+            if let Err(error) = self.details.request("task_get", json!({"card":id})) {
+                self.wanted = None;
+                return Some(("task_get", Err(error)));
+            }
+            self.reading = self.wanted.clone();
+        }
+        None
+    }
+
+    fn poll(&mut self, now: Instant) -> Option<Reply> {
+        let next = SnapshotPoll::Due(now + Duration::from_secs(2));
+        match self.poll {
+            SnapshotPoll::Due(at) if now < at => return None,
+            SnapshotPoll::Due(_) => {}
+            SnapshotPoll::Waiting => {
+                let (_, result) = self.snapshots.reply()?;
+                self.poll = next;
+                let previous = self.version.take();
+                let result = result.and_then(|snapshot| {
+                    self.version = snapshot_version(previous.as_deref(), &snapshot)?;
+                    Ok(snapshot)
+                });
+                return Some(("snapshot", result));
+            }
+            SnapshotPoll::Stale => {
+                // Never advertise a version the UI did not consume.
+                if self.snapshots.reply()?.1.is_err() {
+                    self.version = None;
                 }
             }
-        });
-        Self {
-            send,
-            replies,
-            pending: None,
         }
+        let mut args = json!({});
+        if let Some(version) = &self.version {
+            args["cards_version"] = json!(version);
+        }
+        if let Err(error) = self.snapshots.request("snapshot", args) {
+            self.poll = next;
+            self.version = None;
+            return Some(("snapshot", Err(error)));
+        }
+        self.poll = SnapshotPoll::Waiting;
+        None
+    }
+
+    pub fn next_reply(&mut self) -> Option<Reply> {
+        self.next_reply_at(Instant::now())
+    }
+
+    fn next_reply_at(&mut self, now: Instant) -> Option<Reply> {
+        if self.pending.is_some()
+            && let Some(reply) = self.actions.reply()
+        {
+            self.pending = None;
+            // The daemon may have read the board before this action completed.
+            // Drain that response first, then fetch the post-action state.
+            self.poll = match self.poll {
+                SnapshotPoll::Due(_) => SnapshotPoll::Due(now),
+                SnapshotPoll::Waiting | SnapshotPoll::Stale => SnapshotPoll::Stale,
+            };
+            return Some(reply);
+        }
+        self.poll(now).or_else(|| self.detail_reply())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Stub {
+        requests: mpsc::Receiver<(&'static str, Value)>,
+        replies: mpsc::Sender<Reply>,
+    }
+
+    impl Stub {
+        fn take(&self, expected: &str) -> Value {
+            let (method, args) = self.requests.try_recv().unwrap();
+            assert_eq!(method, expected);
+            args
+        }
+
+        fn reply(&self, method: &'static str, result: Result<Value, String>) {
+            self.replies.send((method, result)).unwrap();
+        }
+    }
+
+    fn stub() -> (IpcWorker, Stub) {
+        let (send, requests) = mpsc::channel();
+        let (reply, replies) = mpsc::channel();
+        (
+            IpcWorker { send, replies },
+            Stub {
+                requests,
+                replies: reply,
+            },
+        )
+    }
+
+    fn test_worker() -> (Worker, Stub, Stub, Stub) {
+        let (actions, action) = stub();
+        let (snapshots, snapshot) = stub();
+        let (details, detail) = stub();
+        (
+            Worker::new(actions, snapshots, details),
+            action,
+            snapshot,
+            detail,
+        )
+    }
+
+    #[test]
+    fn polls_report_changes_during_refresh_and_discard_the_pre_completion_snapshot() {
+        let (mut worker, action, snapshot, _detail) = test_worker();
+        worker.submit("refresh", json!({})).unwrap();
+        action.take("refresh");
+        let mut now = Instant::now();
+        let mut data = Value::Null;
+        let mut alerts = Notices::new();
+        let mut count = 0;
+        for version in ["a", "b", "b"] {
+            assert!(worker.next_reply_at(now).is_none());
+            let params = snapshot.take("snapshot");
+            assert_eq!(params["cards_version"], data["cards_version"]);
+            assert!(worker.next_reply_at(now).is_none());
+            assert!(snapshot.requests.try_recv().is_err());
+            let mut value = json!({"cards_version":version,"settings":{}});
+            if params["cards_version"] != version {
+                value["cards"] =
+                    json!([{"id":"R1","conflict":version=="b","holder":{"node":version}}]);
+            }
+            snapshot.reply("snapshot", Ok(value));
+            let reply = worker.next_reply_at(now).unwrap().1.unwrap();
+            if let Some(updated) = snapshot_update(&mut data, reply, false) {
+                let next = notices(&updated);
+                count += next.difference(&alerts).count();
+                alerts = next;
+                data = updated;
+            }
+            assert!(worker.busy());
+            now += Duration::from_secs(2);
+        }
+        assert_eq!(count, 1);
+        assert_eq!(data["cards"][0]["holder"]["node"], "b");
+        assert!(worker.next_reply_at(now).is_none());
+        assert_eq!(snapshot.take("snapshot")["cards_version"], "b");
+        now += Duration::from_secs(10);
+        assert!(worker.next_reply_at(now).is_none());
+        assert!(snapshot.requests.try_recv().is_err());
+        action.reply("refresh", Ok(json!({"ok":true})));
+        assert_eq!(worker.next_reply_at(now).unwrap().0, "refresh");
+        assert!(!worker.busy());
+        snapshot.reply("snapshot", Ok(json!({"cards_version":"stale","cards":[]})));
+        assert!(worker.next_reply_at(now).is_none());
+        assert_eq!(snapshot.take("snapshot")["cards_version"], "b");
+        snapshot.reply("snapshot", Ok(json!({"cards_version":"b","settings":{}})));
+        let reply = worker.next_reply_at(now).unwrap().1.unwrap();
+        assert!(snapshot_update(&mut data, reply, false).is_none());
+        assert_eq!(notices(&data), alerts);
+    }
+
+    #[test]
+    fn reconnect_discards_the_last_version_and_accepts_a_legacy_response() {
+        let (mut worker, _action, snapshot, _detail) = test_worker();
+        let mut now = Instant::now();
+        for (version, result) in [
+            (Value::Null, Ok(json!({"cards_version":"v","cards":[]}))),
+            (json!("v"), Err("offline".to_owned())),
+            (Value::Null, Ok(json!({"cards":[{"id":"R1"}]}))),
+            (Value::Null, Ok(json!({"cards":[]}))),
+        ] {
+            assert!(worker.next_reply_at(now).is_none());
+            assert_eq!(snapshot.take("snapshot")["cards_version"], version);
+            snapshot.reply("snapshot", result.clone());
+            assert_eq!(worker.next_reply_at(now).unwrap().1, result);
+            now += Duration::from_secs(2);
+        }
+    }
+
+    #[test]
+    fn slow_details_coalesce_selection_and_do_not_consume_action_replies() {
+        let (mut worker, action, snapshot, detail) = test_worker();
+        worker.request_detail("R1");
+        assert!(worker.next_reply().is_none());
+        assert_eq!(detail.take("task_get")["card"], "R1");
+        snapshot.take("snapshot");
+        worker.request_detail("R2");
+        worker.request_detail("R3");
+        worker.submit("comment", json!({"card":"R3"})).unwrap();
+        assert!(worker.submit("comment", json!({"card":"R3"})).is_err());
+        action.take("comment");
+        snapshot.reply("snapshot", Ok(json!({"cards":[]})));
+        assert_eq!(worker.next_reply().unwrap().0, "snapshot");
+        assert!(detail.requests.try_recv().is_err());
+        detail.reply("task_get", Err("stale".into()));
+        assert!(worker.next_reply().is_none());
+        assert_eq!(detail.take("task_get")["card"], "R3");
+        detail.reply("task_get", Ok(json!({"card":{"id":"R3"}})));
+        assert_eq!(worker.next_reply().unwrap().1.unwrap()["card"]["id"], "R3");
+        assert!(worker.busy());
+        action.reply("comment", Ok(json!({})));
+        assert_eq!(worker.next_reply().unwrap().0, "comment");
+        assert!(!worker.busy());
+        worker.request_detail("R4");
+        assert!(worker.next_reply().is_none());
+        assert_eq!(detail.take("task_get")["card"], "R4");
+        worker.request_detail("");
+        detail.reply("task_get", Err("closed".into()));
+        assert!(worker.next_reply().is_none());
+        assert!(detail.requests.try_recv().is_err());
+    }
 
     #[test]
     fn snapshot_reuse_requires_a_matching_version_and_keeps_live_metadata() {
@@ -713,13 +937,11 @@ mod tests {
 
     #[test]
     fn only_the_submitted_folder_and_action_spin_until_success_or_failure() {
-        let (send, requests) = mpsc::channel();
-        let (reply, replies) = mpsc::channel();
-        let mut worker = Worker {
-            send,
-            replies,
-            pending: None,
-        };
+        let (mut worker, action, snapshot, _detail) = test_worker();
+        let Stub {
+            requests,
+            replies: reply,
+        } = action;
         for (provider, other, result) in [
             ("claude-code", "codex", Ok(json!({"ok":true}))),
             ("codex", "claude-code", Err("setup failed".to_owned())),
@@ -738,7 +960,9 @@ mod tests {
             assert!(worker.submit("setup", json!({"provider":other})).is_err());
             assert_eq!(requests.try_recv().unwrap(), ("setup", params.clone()));
             assert!(requests.try_recv().is_err());
-            reply.send(("snapshot", Ok(json!({})))).unwrap();
+            assert!(worker.next_reply().is_none());
+            snapshot.take("snapshot");
+            snapshot.reply("snapshot", Ok(json!({"cards":[]})));
             assert_eq!(worker.next_reply().unwrap().0, "snapshot");
             assert!(worker.integrating("setup", &params));
             reply.send(("setup", result.clone())).unwrap();
