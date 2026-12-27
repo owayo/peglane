@@ -88,7 +88,7 @@ impl State {
             return Ok(c);
         }
         if id.starts_with("gh:") {
-            for c in self.store.cards()? {
+            for c in self.store.pr_candidates(id, false)? {
                 if c["pr"].as_u64().is_some_and(|pr| github_id(&c, pr) == id) {
                     return Ok(c);
                 }

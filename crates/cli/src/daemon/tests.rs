@@ -1575,3 +1575,30 @@ fn hook_reads_only_requests_and_conflicts_and_matches_the_board() -> Result<()> 
     check(&mut s, &actor("unrelated"), 1)?;
     Ok(())
 }
+
+#[test]
+fn pr_aliases_follow_unheld_links_in_id_order_and_prefer_direct_cards() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let mut s = app.shared.lock();
+    let pr = "gh:org/fork#7";
+    for id in ["gh:org/repo#2", "gh:org/repo#1"] {
+        s.store.append(
+            id,
+            json!({"op":"github","fields":{
+                "kind":"issue","repo":"org/repo","pr_repo":"Org/Fork","pr":7
+            }}),
+        )?;
+    }
+    assert_eq!(s.lookup(pr)?["id"], "gh:org/repo#1");
+    assert!(s.lookup("gh:org/repo#7")?.is_null());
+    assert!(tasks::pr_blocker(&s, pr, "", &actor("other"))?.is_none());
+    s.store
+        .append("gh:org/repo#1", json!({"op":"patch","fields":{"pr":null}}))?;
+    assert_eq!(s.lookup(pr)?["id"], "gh:org/repo#2");
+    s.store.append(
+        pr,
+        json!({"op":"github","fields":{"kind":"pr","repo":"org/fork"}}),
+    )?;
+    assert_eq!(s.lookup(pr)?["id"], pr);
+    Ok(())
+}

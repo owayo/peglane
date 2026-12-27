@@ -16,6 +16,15 @@ const MAX_EVENTS: usize = 256;
 const MAX_DELTA: usize = 24 * 1024 * 1024;
 const MAX_EVENT: usize = 16 * 1024 * 1024;
 
+// Include unclaimed aliases, unlike the links used to derive conflicts.
+// Use the original JSON digits so a u64 need not fit in a SQLite integer.
+const PR_CARDS: &str = "
+    SELECT value FROM current_cards WHERE id IN (
+        SELECT id FROM pr_aliases WHERE alias = ?1
+        UNION ALL SELECT ?1 WHERE ?2
+    ) AND (NOT ?2 OR json_type(value, '$.holder') = 'object')
+    ORDER BY id";
+
 // Resolve links at read time: a change to a different card can create or
 // remove a conflict. Feed selectors are needed by the normal visibility check.
 const HOOK_CARDS: &str = "
@@ -150,6 +159,10 @@ impl Store {
         // Match github_id and same across active cards. Keep this derived
         // conflict out of the single-card replay so a release or relink clears
         // it immediately without erasing any conflict on the card itself.
+        const ALIAS: &str = "CASE WHEN json_type(value, '$.pr') = 'integer' THEN
+            'gh:' || lower(CASE WHEN json_type(value, '$.pr_repo') = 'text'
+                THEN json_extract(value, '$.pr_repo') ELSE json_extract(value, '$.repo') END)
+            || '#' || (value -> '$.pr') END";
         const HELD_PR: &str = "CASE WHEN json_type(value, '$.holder') = 'object' THEN
             CASE json_extract(value, '$.kind')
               WHEN 'pr' THEN id
@@ -158,6 +171,8 @@ impl Store {
             END END";
         db.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS held_pr ON cards ({HELD_PR}) WHERE {HELD_PR} IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS pr_alias ON cards ({ALIAS}, id) WHERE {ALIAS} IS NOT NULL;
+             CREATE TEMP VIEW pr_aliases AS SELECT id, {ALIAS} AS alias FROM cards;
              CREATE TEMP VIEW linked_cards AS
                 SELECT id, value, {HELD_PR} AS pr,
                        json_extract(value, '$.holder.node_id', '$.holder.provider', '$.holder.session') AS actor
@@ -299,6 +314,12 @@ impl Store {
 
     pub fn hook_candidates(&self) -> Result<Vec<Value>> {
         self.query_cards(HOOK_CARDS, [])
+    }
+
+    /// Look up aliases even before a claim. For a vote, also include the
+    /// standalone PR and discard cards without a holder before decoding.
+    pub fn pr_candidates(&self, pr: &str, claimed_only: bool) -> Result<Vec<Value>> {
+        self.query_cards(PR_CARDS, params![pr, claimed_only])
     }
 
     fn cursors(&self) -> Result<BTreeMap<String, i64>> {
@@ -632,6 +653,37 @@ mod tests {
         assert_eq!(cards.len(), 3);
         assert_eq!(cards[0]["id"], "R3");
         assert!(cards[1..].iter().all(|c| c["pr_conflict"] == true));
+        Ok(())
+    }
+
+    #[test]
+    fn pr_candidates_use_indexed_aliases_and_only_decode_relevant_rows() -> Result<()> {
+        let store = memory("one")?;
+        let pr = "gh:org/repo#7";
+        let mut stmt = store
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {PR_CARDS}"))?;
+        let plan = stmt
+            .query_map(params![pr, true], |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH") && line.contains("pr_alias")),
+            "{plan:?}"
+        );
+        for n in 1..=300 {
+            let id = format!("gh:org/issues#{n}");
+            let card = json!({"id":id,"kind":"issue","pr_repo":"Org/Repo","pr":n});
+            store.db.execute(
+                "INSERT INTO cards VALUES (?1, ?2)",
+                params![id, card.to_string()],
+            )?;
+        }
+        assert!(store.pr_candidates(pr, true)?.is_empty());
+        let cards = store.pr_candidates(pr, false)?;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["id"], "gh:org/issues#7");
+        assert!(store.pr_candidates("gh:other/repo#7", false)?.is_empty());
         Ok(())
     }
 
