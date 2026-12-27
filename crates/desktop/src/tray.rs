@@ -47,11 +47,8 @@ pub struct Activity {
 }
 
 impl Activity {
-    pub fn new(alerts: &crate::model::Notices, error: bool) -> Self {
-        let mut activity = Self {
-            error,
-            ..Self::default()
-        };
+    pub fn new(alerts: &crate::model::Notices) -> Self {
+        let mut activity = Self::default();
         for (kind, _) in alerts {
             match *kind {
                 "conflict" => activity.error = true,
@@ -63,6 +60,11 @@ impl Activity {
             }
         }
         activity
+    }
+
+    pub fn with_error(mut self, error: bool) -> Self {
+        self.error |= error;
+        self
     }
 
     fn status(self) -> Status {
@@ -330,13 +332,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transient_errors_leave_cached_notifications_intact() {
+        let notices = crate::model::Notices::from([("incoming", "request".into())]);
+        let cached = Activity::new(&notices);
+        assert_eq!(cached.with_error(true).status(), Status::Error);
+        assert_eq!(cached.with_error(false).status(), Status::Pending);
+        assert_eq!(cached.with_error(false).summary(false), "Incoming (1)");
+        let conflict = crate::model::Notices::from([("conflict", "card".into())]);
+        assert_eq!(
+            Activity::new(&conflict).with_error(false).status(),
+            Status::Error
+        );
+        assert_eq!(Activity::default().with_error(true).status(), Status::Error);
+    }
+
+    #[test]
     fn waiting_and_incoming_alerts_never_imply_approval() {
         let alerts = crate::model::Notices::from([
             ("waiting", "agent".into()),
             ("incoming", "request".into()),
             ("report", "result".into()),
         ]);
-        let activity = Activity::new(&alerts, false);
+        let activity = Activity::new(&alerts);
         assert_eq!(activity.status(), Status::Pending);
         assert!(!activity.summary(true).contains("承認"));
         assert!(!activity.summary(false).contains("approval"));
@@ -344,7 +361,7 @@ mod tests {
         let mut combined = alerts;
         combined.insert(("pending", "one".into()));
         combined.insert(("pending", "two".into()));
-        let activity = Activity::new(&combined, true);
+        let activity = Activity::new(&combined).with_error(true);
         assert_eq!(activity.status(), Status::Error);
         assert!(activity.summary(true).contains("承認待ち 2件"));
         assert!(activity.summary(false).contains("Awaiting approval (2)"));

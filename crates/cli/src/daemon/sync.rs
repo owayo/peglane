@@ -9,8 +9,15 @@ impl Handler for Shared {
         self.lock().store.summary().unwrap_or_else(|_| json!({}))
     }
     fn delta(&self, summary: Value) -> Result<Value> {
-        let s = self.lock();
-        Ok(json!({"events":s.store.delta(&summary)?,"presence":s.sessions.list()}))
+        let (events, presence) = {
+            let s = self.lock();
+            (s.store.delta(&summary)?, s.sessions.list())
+        };
+        // Move both trees into the packet without serializing them again.
+        let mut packet = json!({});
+        packet["events"] = events;
+        packet["presence"] = Value::Array(presence);
+        Ok(packet)
     }
     fn apply(&self, node_id: &str, mut delta: Value) -> Result<()> {
         let mut s = self.lock();
