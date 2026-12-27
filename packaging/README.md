@@ -22,6 +22,26 @@ mise exec -- make test-install
 
 ## macOS Apple Silicon
 
+### Homebrew
+
+[Peglane の Cask](https://github.com/owayo/homebrew-peglane) は GitHub Releases の [PKG 版](#pkg-版)をインストールします。アプリ、CLI、LaunchAgent の配置先は PKG を直接実行した場合と同じです。別の方法で導入済みなら、先にその方法で削除してください。ソースから入れた場合は `make uninstall`、PKG を直接実行した場合は下記の `agent.sh uninstall` を使います。
+
+Mac にログインしてターミナルで実行します。インストールと削除には管理者権限が必要です。
+
+```sh
+brew install --cask owayo/peglane/peglane
+peglane status --json
+```
+
+更新や削除の前に編集内容を保存し、メニューバーから Peglane を終了して、MCP セッションを閉じてください。インストールしたユーザーで操作します。
+
+| 操作 | コマンド |
+|---|---|
+| 更新 | `brew update` を実行してから `brew upgrade --cask owayo/peglane/peglane` |
+| 削除 | `brew uninstall --cask owayo/peglane/peglane` |
+
+更新後は MCP を再接続してください。削除時には Homebrew がアプリに付属のスクリプトを実行し、アプリと CLI のリンク、LaunchAgent を削除します。設定、カード、添付は残ります。
+
 ### ソースからのローカルインストール
 
 `make install` はアプリを署名して `/Applications/Peglane.app` に直接配置し、CLI へのリンクを `~/.local/bin/peglane` に作ります。`sudo` は使いません。LaunchAgent は配置先の CLI を起動します。必要に応じて `~/.local/bin` を PATH に加えてください。
@@ -32,7 +52,7 @@ mise exec -- make test-install
 
 `peglane-<バージョン>-macos-arm64.pkg` をログイン中の Mac で実行します。アプリは `/Applications/Peglane.app` に入り、`/usr/local/bin/peglane` から CLI を呼び出せます。デーモンはログインユーザーの `~/Library/LaunchAgents/com.owayo.peglane.daemon.plist` に登録されます。別のファイルがすでに CLI 用のパスを使っている場合はインストールを中止します。
 
-削除するときは Peglane を終了し、ログイン中のユーザーで次を実行します。アプリと CLI の削除には管理者権限が必要です。
+PKG を直接実行してインストールした場合は、Peglane を終了し、ログイン中のユーザーで次を実行して削除します。アプリと CLI の削除には管理者権限が必要です。Homebrew で導入した場合は [`brew uninstall`](#homebrew) を使ってください。
 
 ```bash
 bash /Applications/Peglane.app/Contents/Resources/agent.sh uninstall

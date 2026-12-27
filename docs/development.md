@@ -43,7 +43,7 @@ On macOS, run this at the repository root.
 make install
 ```
 
-This installs the signed release build directly in `/Applications` without `sudo`. If you cannot write there, use `make install INSTALL_DIR="$HOME/Applications"`. Add `~/.local/bin` to PATH if needed. Remove an existing [PKG installation](../packaging/README.md) first. To change folders, run `make uninstall` with the old `INSTALL_DIR` before reinstalling.
+This installs the signed release build directly in `/Applications` without `sudo`. If you cannot write there, use `make install INSTALL_DIR="$HOME/Applications"`. Add `~/.local/bin` to PATH if needed. Remove an existing [Homebrew or standalone PKG installation](../packaging/README.md#homebrew) first. To change folders, run `make uninstall` with the old `INSTALL_DIR` before reinstalling.
 
 On Windows, run `mise exec -- make install`. The per-user installer adds `%LOCALAPPDATA%\Programs\Peglane` to PATH.
 
@@ -58,6 +58,12 @@ Both installers are unsigned. The macOS app has an ad hoc signature and has not 
 Start [Release](../.github/workflows/release.yml) manually from the default branch. **The default run publishes.** Select `dry_run` to check artifacts without pushing a commit or tag or publishing a release.
 
 For publication, `prepare-release` calculates `yy.m.counter` using Tokyo time, updates the workspace version and lockfile, and pushes the commit and annotated tag together. Packaging, installer checks and Store submission use that commit SHA. Check the release for both installers, both archives and `SHA256SUMS-<version>.txt`.
+
+### Homebrew
+
+After Release verifies the published assets, [Update Homebrew](../.github/workflows/homebrew.yml) downloads the Apple silicon PKG and checks it against the same tag’s `SHA256SUMS-<version>.txt`. It updates the version and SHA-256 in the [Cask](https://github.com/owayo/homebrew-peglane/blob/main/Casks/peglane.rb). The [tap’s CI](https://github.com/owayo/homebrew-peglane/actions/workflows/test.yml) then checks installation, daemon access and removal. A dry run skips publication.
+
+The `homebrew` environment allows only the `main` branch and holds the private key for write access to the tap. To retry the latest release without creating a new tag, run **Update Homebrew** on `main`. A matching version and checksum leave the Cask unchanged. A downgrade or a changed checksum for the same version fails the job. See [ADR 0022](adr/0022-homebrew-cask.md).
 
 ## Microsoft Store
 

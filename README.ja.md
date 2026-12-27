@@ -78,6 +78,12 @@ PC 同士は LAN または VPN で直接同期します。依頼や引き継ぎ�
 | Windows (x86_64) | `peglane-<バージョン>-windows-x64-setup.exe` |
 <!-- standard:install:end -->
 
+### Homebrew（Apple Silicon 搭載 Mac）
+
+[Homebrew の Cask](https://github.com/owayo/homebrew-peglane) は macOS 用の PKG を使い、アプリと CLI の導入、ログイン時のデーモン起動をまとめて設定します。ソースからビルドした版や、PKG を直接実行して入れた版がある場合は、[先に削除してください](packaging/README.md#homebrew)。
+
+ターミナルで `brew install --cask owayo/peglane/peglane` を実行し、`peglane status --json` でデーモンの動作を確認します。「アプリケーション」から Peglane を開いてください。PKG は未署名で、アプリは Apple の公証を受けていないため、[macOS の警告](https://support.apple.com/ja-jp/102445)が出ることがあります。
+
 ### デスクトップアプリと CLI
 
 **macOS で `make install` から PKG に切り替える場合**は、先にローカル版を削除してください。どちらも同じ LaunchAgent を使います。
@@ -108,7 +114,7 @@ Windows 11 x64 の [Store 版](docs/development.ja.md#microsoft-store)は、ア�
 
 [ビルド環境](docs/development.ja.md)を用意し、リポジトリ直下で `make install` を実行します。macOS では `sudo` を使わずに `/Applications/Peglane.app` を配置し、`~/.local/bin/peglane` に CLI のリンクを作って LaunchAgent を起動します。自分のホームに入れる場合は `make install INSTALL_DIR="$HOME/Applications"` を使います。Windows では `mise exec -- make install` で現在のユーザーにインストールします。
 
-インストール後に画面も開くには `make run`、ボードのデータを残して削除するには `make uninstall` を使います。インストール時に `INSTALL_DIR` を指定した場合は、どちらにも同じ値を指定してください。macOS の PKG 版を削除する方法は[配布と削除の手順](packaging/README.md)にあります。
+インストール後に画面も開くには `make run`、ボードのデータを残して削除するには `make uninstall` を使います。インストール時に `INSTALL_DIR` を指定した場合は、どちらにも同じ値を指定してください。Homebrew や PKG で導入した場合は[配布と削除の手順](packaging/README.md)を参照してください。
 
 ## クイックスタート
 

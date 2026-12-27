@@ -1,0 +1,87 @@
+name: Update Homebrew
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  # Retry the latest published release without creating another tag.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew-peglane
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'owayo/peglane' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: homebrew
+      url: https://github.com/owayo/homebrew-peglane
+    steps:
+      - name: Verify the published Apple silicon PKG
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAG" ]]; then
+            TAG=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          fi
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=${TAG#v}
+          pkg="peglane-$version-macos-arm64.pkg"
+          sums="SHA256SUMS-$version.txt"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$pkg" -p "$sums"
+          digest=$(awk -v pkg="$pkg" '$2 == pkg { print $1 }' "$sums")
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$digest" "$pkg" | sha256sum --check --strict -
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the tap with its deploy key
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: owayo/homebrew-peglane
+          ref: main
+          ssh-key: ${{ secrets.HOMEBREW_TAP_KEY }}
+
+      - name: Publish the Cask
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+          DIGEST: ${{ steps.package.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cask=Casks/peglane.rb
+          current=$(sed -nE 's/^  version "([^"]+)"$/\1/p' "$cask")
+          previous=$(sed -nE 's/^  sha256 "([^"]+)"$/\1/p' "$cask")
+          [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$previous" =~ ^[0-9a-f]{64}$ ]]
+          if [[ "$current" == "$VERSION" ]]; then
+            if [[ "$previous" != "$DIGEST" ]]; then
+              echo "::error::The published PKG changed for v$VERSION"
+              exit 1
+            fi
+            echo "Peglane $VERSION is already in the tap."
+            git push --dry-run origin HEAD:main
+            exit 0
+          fi
+          if ! printf '%s\n' "$current" "$VERSION" | sort -V -C; then
+            echo "::error::Refusing to downgrade the Cask from $current to $VERSION"
+            exit 1
+          fi
+          sed -i -E \
+            -e "s/^  version \"[^\"]+\"$/  version \"$VERSION\"/" \
+            -e "s/^  sha256 \"[^\"]+\"$/  sha256 \"$DIGEST\"/" "$cask"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(release): v$VERSION" \
+            -m "Point the Apple silicon Cask at the Peglane v$VERSION PKG and pin the SHA-256 verified against SHA256SUMS-$VERSION.txt." -- "$cask"
+          git push origin HEAD:main

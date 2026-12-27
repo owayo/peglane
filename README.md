@@ -78,6 +78,12 @@ Download the file for your system from **Assets** on the [latest GitHub release]
 | Windows (x86_64) | `peglane-<version>-windows-x64-setup.exe` |
 <!-- standard:install:end -->
 
+### Homebrew on Apple silicon
+
+The [Peglane cask](https://github.com/owayo/homebrew-peglane) installs the macOS PKG, including the CLI and login agent. If you installed Peglane from source or ran the PKG yourself, [remove that installation first](packaging/README.md#homebrew).
+
+Run `brew install --cask owayo/peglane/peglane`, then check the daemon with `peglane status --json`. Open Peglane from Applications. The PKG is unsigned and Apple has not notarized the app. See [Apple’s guidance on opening apps safely](https://support.apple.com/102445).
+
 ### Desktop and CLI
 
 **Switching from `make install` to the macOS PKG?** Remove the local copy first. Both use the same LaunchAgent.
@@ -108,7 +114,7 @@ The [Store build](docs/development.md#microsoft-store) for Windows 11 x64 regist
 
 After [setting up the build tools](docs/development.md), run `make install` at the repository root. On macOS this installs `/Applications/Peglane.app`, links the CLI at `~/.local/bin/peglane` and starts the user’s LaunchAgent without `sudo`. For a personal app folder, use `make install INSTALL_DIR="$HOME/Applications"`. On Windows, run `mise exec -- make install` for the current user.
 
-Use `make run` to install and open the app, or `make uninstall` to remove it while keeping board data. Use the same `INSTALL_DIR` for all three commands. See [packaging and removal](packaging/README.md) for the macOS PKG removal procedure.
+Use `make run` to install and open the app, or `make uninstall` to remove it while keeping board data. Use the same `INSTALL_DIR` for all three commands. See [packaging and removal](packaging/README.md) for Homebrew and standalone PKG removal.
 
 ## Quickstart
 
