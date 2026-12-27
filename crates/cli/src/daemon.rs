@@ -366,11 +366,15 @@ impl State {
             }
         }
         let mut cards = vec![];
-        #[cfg(test)]
-        {
-            self.snapshot_reads += 1;
-        }
-        let stored = self.store.cards()?;
+        let stored = if method == "hook" {
+            self.store.hook_candidates()?
+        } else {
+            #[cfg(test)]
+            {
+                self.snapshot_reads += 1;
+            }
+            self.store.cards()?
+        };
         let feeds = sync::created_feeds(&stored, self.settings["node_id"].as_str().unwrap());
         for mut c in stored {
             if c["kind"] == "sync"
@@ -448,9 +452,11 @@ impl State {
                     continue;
                 }
             }
-            self.decorate(&mut c, peers);
-            c["mine"] = json!(mine);
-            c.as_object_mut().unwrap().remove("previous");
+            if method != "hook" {
+                self.decorate(&mut c, peers);
+                c["mine"] = json!(mine);
+                c.as_object_mut().unwrap().remove("previous");
+            }
             cards.push(c);
         }
         if method == "hook" {

@@ -16,6 +16,25 @@ const MAX_EVENTS: usize = 256;
 const MAX_DELTA: usize = 24 * 1024 * 1024;
 const MAX_EVENT: usize = 16 * 1024 * 1024;
 
+// Resolve links at read time: a change to a different card can create or
+// remove a conflict. Feed selectors are needed by the normal visibility check.
+const HOOK_CARDS: &str = "
+    SELECT value FROM current_cards WHERE id IN (
+        SELECT id FROM cards
+         WHERE json_extract(value, '$.kind') = 'request'
+           AND json_extract(value, '$.status') = 'todo'
+           AND json_extract(value, '$.approved') = 1
+        UNION ALL
+        SELECT id FROM cards WHERE json_extract(value, '$.conflict') = 1
+        UNION ALL
+        SELECT a.id FROM linked_cards a WHERE a.pr IS NOT NULL AND EXISTS (
+            SELECT 1 FROM linked_cards b WHERE b.pr = a.pr AND b.actor <> a.actor
+        )
+        UNION ALL
+        SELECT id FROM cards WHERE json_extract(value, '$.kind') = 'sync'
+            AND json_extract(value, '$.created_feed') IS NOT NULL
+    ) ORDER BY id";
+
 // A resumed conversation matches a holder by session, a provisional
 // identity by run. UNION deduplicates cards with more than one role.
 const REBIND_IDS: &str = "
@@ -116,6 +135,13 @@ impl Store {
              CREATE INDEX IF NOT EXISTS rebind_conflict ON cards (
                 json_extract(value, '$.conflict'), id
              ) WHERE json_extract(value, '$.conflict') = 1;
+             CREATE INDEX IF NOT EXISTS pending_requests ON cards (id)
+                WHERE json_extract(value, '$.kind') = 'request'
+                  AND json_extract(value, '$.status') = 'todo'
+                  AND json_extract(value, '$.approved') = 1;
+             CREATE INDEX IF NOT EXISTS feed_selectors ON cards (id)
+                WHERE json_extract(value, '$.kind') = 'sync'
+                  AND json_extract(value, '$.created_feed') IS NOT NULL;
              CREATE TABLE IF NOT EXISTS ended_runs (
                 node TEXT NOT NULL, run_id TEXT NOT NULL,
                 PRIMARY KEY (node, run_id)
@@ -261,12 +287,18 @@ impl Store {
         Ok(cards)
     }
 
-    pub fn cards(&self) -> Result<Vec<Value>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT value FROM current_cards ORDER BY id")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    fn query_cards(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Value>> {
+        let mut stmt = self.db.prepare_cached(sql)?;
+        let rows = stmt.query_map(params, |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    pub fn cards(&self) -> Result<Vec<Value>> {
+        self.query_cards("SELECT value FROM current_cards ORDER BY id", [])
+    }
+
+    pub fn hook_candidates(&self) -> Result<Vec<Value>> {
+        self.query_cards(HOOK_CARDS, [])
     }
 
     fn cursors(&self) -> Result<BTreeMap<String, i64>> {
@@ -543,6 +575,63 @@ mod tests {
                 "{plan:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hook_candidates_skip_unrelated_issues_and_resolve_pr_conflicts() -> Result<()> {
+        let store = memory("one")?;
+        let sql = format!("EXPLAIN QUERY PLAN {HOOK_CARDS}");
+        let mut stmt = store.db.prepare(&sql)?;
+        let plan = stmt
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for index in [
+            "pending_requests",
+            "rebind_conflict",
+            "held_pr",
+            "feed_selectors",
+        ] {
+            assert!(plan.iter().any(|line| line.contains(index)), "{plan:?}");
+        }
+        let insert = |id: &str, mut value: Value| -> Result<()> {
+            value["id"] = json!(id);
+            store.db.execute(
+                "INSERT INTO cards VALUES (?1, ?2)",
+                params![id, value.to_string()],
+            )?;
+            Ok(())
+        };
+        for i in 0..500 {
+            insert(&format!("gh:org/repo#{i}"), json!({"kind":"issue"}))?;
+        }
+        insert(
+            "R1",
+            json!({"kind":"request","status":"todo","approved":false}),
+        )?;
+        insert(
+            "R2",
+            json!({"kind":"request","status":"doing","approved":true}),
+        )?;
+        assert!(store.hook_candidates()?.is_empty());
+        insert(
+            "R3",
+            json!({"kind":"request","status":"todo","approved":true}),
+        )?;
+        insert(
+            "gh:org/repo#501",
+            json!({"kind":"issue","repo":"org/repo","pr":502,
+            "holder":{"session":"a"}}),
+        )?;
+        assert_eq!(store.hook_candidates()?.len(), 1);
+        insert(
+            "gh:org/repo#502",
+            json!({"kind":"pr","holder":{"session":"b"}}),
+        )?;
+        let cards = store.hook_candidates()?;
+        assert_eq!(cards.len(), 3);
+        assert_eq!(cards[0]["id"], "R3");
+        assert!(cards[1..].iter().all(|c| c["pr_conflict"] == true));
         Ok(())
     }
 
