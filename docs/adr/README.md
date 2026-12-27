@@ -18,5 +18,6 @@
 | 0014 | [Stream oversized local replies on one connection](0014-stream-local-replies.md) | Accepted |
 | 0015 | [Resolve the display language on each desktop](0015-desktop-language.md) | Accepted |
 | 0016 | [Use GitHub closure times for the board summary](0016-issue-closure-times.md) | Accepted |
+| 0017 | [Let PR holders negotiate a voluntary release](0017-pr-coordination.md) | Accepted |
 
 [Development guide](../development.md)

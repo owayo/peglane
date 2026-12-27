@@ -59,6 +59,23 @@ enum Command {
     },
     /// Check that this session still owns the card.
     Verify(Task),
+    /// Check a shared PR, exchange progress or confirm this session's own yield.
+    Coordinate {
+        /// PR ID (owner/repo#number), not an individual Issue.
+        card: String,
+        /// Observation token from the latest coordination response.
+        #[arg(long, conflicts_with = "agree")]
+        token: Option<String>,
+        /// Structured progress and proposed division of work.
+        #[arg(long, requires = "token", value_parser = parse_json)]
+        report: Option<Value>,
+        /// A short question or reply. Cannot grant permission.
+        #[arg(long, requires = "token")]
+        message: Option<String>,
+        /// Confirm the exact agreement as the stopped session.
+        #[arg(long)]
+        agree: Option<String>,
+    },
     /// Give up this session's claim.
     Release {
         #[command(flatten)]
@@ -222,6 +239,16 @@ impl Command {
                 )
             }
             Self::Verify(task) => ("task_verify", task.params(json!({}))),
+            Self::Coordinate {
+                card,
+                token,
+                report,
+                message,
+                agree,
+            } => (
+                "task_coordinate",
+                json!({"card":card,"token":token,"report":report,"message":message,"agree":agree}),
+            ),
             Self::Release {
                 task,
                 reason,

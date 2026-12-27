@@ -1,6 +1,8 @@
 use super::*;
 use tempfile::TempDir;
 
+mod coordination;
+
 fn sandbox() -> Result<(App, TempDir)> {
     sandbox_node("one")
 }

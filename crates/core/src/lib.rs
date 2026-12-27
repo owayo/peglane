@@ -1,5 +1,6 @@
 //! Replicated board. Actions are replayed in HLC order, including after a partition.
 mod claims;
+pub mod coordination;
 mod store;
 pub use claims::*;
 pub use store::{Stamp, Store};
@@ -151,6 +152,7 @@ pub fn visible(mut card: Value, actor: &Value) -> Option<Value> {
     }
     card.as_object_mut()?.remove("previous");
     card.as_object_mut()?.remove("accepted_handoff");
+    coordination::hide(&mut card);
     if let Some(others) = card
         .get_mut("other_claimants")
         .and_then(Value::as_array_mut)
@@ -181,6 +183,7 @@ fn discard_pending_files(card: &mut Value) {
 }
 
 fn clear_claim(c: &mut Value) {
+    c.as_object_mut().unwrap().remove("yielded");
     discard_pending_files(c);
     if !c["holder"].is_null() {
         c["generation"] = json!(generation(c) + 1);
@@ -365,6 +368,7 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
             }
             c["holder"] = a["holder"].clone();
             c["generation"] = json!(base + 1);
+            c.as_object_mut()?.remove("yielded");
             c["stamp"] = a["stamp"].clone();
             c["conflict"] = json!(false);
             c["other_claimants"] = json!([]);
@@ -389,7 +393,25 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
                 }
             }
         }
+        "coordinate" => {
+            if coordination::matches_claim(&c, a) {
+                let entries = c
+                    .as_object_mut()?
+                    .entry("exchanges")
+                    .or_insert_with(|| json!([]));
+                entries.as_array_mut()?.push(a["exchange"].clone());
+            }
+            return Some(c);
+        }
         "release" => {
+            if a.get("yielded").is_some()
+                && (!coordination::matches_claim(&c, a)
+                    || c["conflict"] == true
+                    || c["handoff"].is_object()
+                    || a["yielded"]["claim"] != coordination::claim(&c))
+            {
+                return Some(c);
+            }
             if a["completed"] == true {
                 if !matches!(c["kind"].as_str(), Some("issue" | "pr"))
                     || c["conflict"] == true
@@ -405,6 +427,9 @@ pub fn reduce(id: &str, previous: Option<Value>, a: &Value) -> Option<Value> {
                 }
             }
             clear_claim(&mut c);
+            if let Some(yielded) = a.get("yielded") {
+                c["yielded"] = yielded.clone();
+            }
             if c["kind"] == "request" {
                 c["status"] = json!("todo");
             }

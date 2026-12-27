@@ -260,7 +260,7 @@ fn mcp_tools_control_the_same_board_as_the_cli_and_require_human_approval() {
     assert_eq!(hello["result"]["serverInfo"]["name"], "peglane");
     mcp.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
     let catalog = mcp.rpc("tools/list", json!({}));
-    assert_eq!(catalog["result"]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(catalog["result"]["tools"].as_array().unwrap().len(), 13);
 
     let session = mcp.call("whoami", json!({}));
     let claim = mcp.call(
@@ -467,7 +467,40 @@ fn partitioned_pr_claims_on_different_issues_block_both_sessions_until_release()
         let denied = node.run(&["verify", issue, "--generation", "1"], 1);
         assert_eq!(denied["result"], "denied");
         assert_eq!(denied["conflict"], true);
+        assert_eq!(denied["coordinate_pr"], "gh:acme/sample#34");
     }
+    // No GitHub connection in these isolated homes. Peers can still talk
+    // across the real transport, but cannot ratify an unverified PR.
+    let pr = "acme/sample#34";
+    let query = ["coordinate", pr];
+    let status = left.run(&query, 0);
+    assert_eq!(status["reason"], "cannot_confirm_open_pr");
+    left.run(
+        &[
+            "coordinate",
+            pr,
+            "--token",
+            status["token"].as_str().unwrap(),
+            "--message",
+            "What is left on #13?",
+        ],
+        0,
+    );
+    let seen = right.until(&query, |r| {
+        r["history"][0]["message"] == "What is left on #13?"
+    });
+    let mut mcp = Mcp::start(&right);
+    mcp.rpc("initialize",json!({"clientInfo":{"name":"test","version":"1"},"capabilities":{},"protocolVersion":"2025-06-18"}));
+    mcp.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let reply = mcp.call(
+        "task_coordinate",
+        json!({"card":pr,"token":seen["token"],"message":"Still investigating."}),
+    );
+    assert_eq!(reply["result"], "wait");
+    left.until(&query, |r| {
+        r["history"][1]["message"] == "Still investigating."
+    });
+    assert_eq!(left.run(&["verify", ISSUE], 1)["conflict"], true);
     right.run(&["release", other, "--generation", "1"], 0);
     for node in [&left, &right] {
         node.until(&["show", other], |r| r["card"]["holder"].is_null());

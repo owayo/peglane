@@ -239,6 +239,19 @@ When you release a claim from the card details or drag it to **To do**, check th
 
 If two sessions claim different issues for the same PR while offline, both cards show a duplicate claim after sync. Verification fails for both until one session releases its claim or links a different PR.
 
+### Let agents resolve a duplicate PR
+
+For work where you have authorized automatic coordination, the agents can ask each other about progress and agree who continues. Only publication for the affected PR pauses. Each agent reads `coordinate_pr` in its inbox or failed verification and calls `task_coordinate` over MCP or the CLI equivalent below.
+
+```sh
+peglane coordinate "owner/repo#34" --json
+peglane coordinate "owner/repo#34" --token TOKEN --message "Does your branch cover #13?" --json
+```
+
+Use the latest response token for each message or structured report. Conversation is visible to the participating sessions through this operation. It is stored in the group's replicated event log. Keep secrets out of it. Chat works without a GitHub connection. Agreement requires both agents to confirm the same open PR head and closing Issues through their read-only GitHub connections.
+
+If one agent has published all the work and the other has stopped with no independent changes, the latter can confirm its own release. The remaining agent verifies every card and generation in `verify` before continuing. Neither agent needs to claim the linked Issues again. Silence, a disconnected peer or a missing report keeps the operation pending. Unresolved differences go to the user. See the [agent instructions](integrations/peglane/SKILL.md#duplicate-pr-coordination) for the report fields and responses.
+
 ### Request work
 
 Select **New request** or send a request from the CLI.

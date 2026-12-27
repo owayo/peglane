@@ -421,6 +421,7 @@ impl App {
                 }
                 let peers = self.net().peers();
                 self.shared.lock().decorate(&mut card, &peers);
+                peglane_core::coordination::hide(&mut card);
                 card.as_object_mut().unwrap().remove("previous");
                 return Ok(json!({"ok":true,"card":card,"external_input":true,"missing":missing}));
             }
@@ -464,6 +465,7 @@ impl App {
             "task_verify" if mine && card["pr_conflict"] == true => {
                 let mut reply = denied(&id, &card["holder"], "Another session holds the same PR");
                 reply["conflict"] = json!(true);
+                reply["coordinate_pr"] = json!(peglane_core::coordination::linked_pr(&card));
                 return Ok(reply);
             }
             "task_verify" if mine => return Ok(granted(&card, &[])),

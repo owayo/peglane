@@ -1,4 +1,5 @@
 mod config;
+mod coordination;
 mod sync;
 mod tasks;
 #[cfg(test)]
@@ -405,6 +406,8 @@ impl State {
                     continue;
                 };
                 c = filtered;
+            } else {
+                peglane_core::coordination::hide(&mut c);
             }
             let mine = same(actor, &c["holder"]);
             let mine_to = addressed(&c["to"], actor);
@@ -422,6 +425,9 @@ impl State {
                 continue;
             }
             if method == "inbox" {
+                if mine && c["pr_conflict"] == true {
+                    c["coordinate_pr"] = json!(peglane_core::coordination::linked_pr(&c));
+                }
                 let incoming = c["kind"] == "request"
                     && c["approved"] == true
                     && c["status"] == "todo"
@@ -525,6 +531,7 @@ impl App {
                     | "board_list"
                     | "task_get"
                     | "task_verify"
+                    | "task_coordinate"
                     | "task_claim"
                     | "task_release"
                     | "task_update"
@@ -633,6 +640,7 @@ impl App {
                 self.snapshot_traced(method, &p, &actor, trace)
             }
             "task_claim" => self.claim(&p, &actor, false),
+            "task_coordinate" => return self.coordinate(&p, &actor),
             "request_create" => self.create(&p, &actor, gui),
             _ => self.task(method, &p, &actor, gui),
         };
