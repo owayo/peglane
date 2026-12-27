@@ -2,6 +2,7 @@ use super::*;
 use chrono::{DateTime, Utc};
 use peglane_core::validate_repo;
 use std::collections::{BTreeMap, HashSet};
+use std::time::Instant;
 
 impl Handler for Shared {
     fn summary(&self) -> Value {
@@ -382,6 +383,139 @@ fn prefetch_tracks_destination_approval_handoff_and_completion() -> Result<()> {
     Ok(())
 }
 
+// Local to automatic repository monitoring. Manual Created searches and
+// explicit task lookups never consume or reset these retries.
+#[derive(Default)]
+struct RepoRetries {
+    waiting: HashMap<String, RepoRetry>,
+}
+
+struct RepoRetry {
+    next: Instant,
+    backoff: Duration,
+}
+
+impl RepoRetries {
+    fn retain_watches(&mut self, repos: &[String], errors: &mut HashMap<String, String>) {
+        let watched = repos.iter().map(String::as_str).collect::<HashSet<_>>();
+        errors.retain(|repo, _| !repo.contains('/') || watched.contains(repo.as_str()));
+        // Connect and disconnect clear repository warnings, including on token rotation.
+        self.waiting.retain(|repo, _| errors.contains_key(repo));
+    }
+
+    fn attempt(
+        &mut self,
+        repo: &str,
+        clock: impl Fn() -> Instant,
+        refresh: impl FnOnce() -> Result<()>,
+    ) -> Option<Result<(), String>> {
+        let previous = self.waiting.get(repo);
+        if previous.is_some_and(|retry| clock() < retry.next) {
+            return None;
+        }
+        let Err(error) = refresh() else {
+            self.waiting.remove(repo);
+            return Some(Ok(()));
+        };
+        let http = error.downcast_ref::<github::HttpFailure>();
+        let minimum = if http.is_some_and(|e| matches!(e.status, 401 | 403 | 429)) {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(60)
+        };
+        let backoff = previous
+            .map_or(minimum, |retry| retry.backoff * 2)
+            .clamp(minimum, Duration::from_secs(1800));
+        let wait = backoff.max(http.map_or(Duration::ZERO, |e| e.retry_after));
+        self.waiting.insert(
+            repo.to_owned(),
+            RepoRetry {
+                next: clock() + wait,
+                backoff,
+            },
+        );
+        let next = (Utc::now() + wait).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        Some(Err(format!("{repo}: {error:#} Retry after {next}.")))
+    }
+}
+
+#[test]
+fn monitored_repos_back_off_independently_and_honor_rate_limits() {
+    let start = Instant::now();
+    let mut retries = RepoRetries::default();
+    let mut calls = [0; 4];
+    for second in (0..3600).step_by(10) {
+        let clock = || start + Duration::from_secs(second);
+        for (index, repo) in ["org/offline", "org/private", "org/limited", "org/ok"]
+            .iter()
+            .enumerate()
+        {
+            let result = retries.attempt(repo, clock, || {
+                calls[index] += 1;
+                match index {
+                    0 => anyhow::bail!("offline"),
+                    1 => Err(github::HttpFailure {
+                        status: 403,
+                        retry_after: Duration::ZERO,
+                    }
+                    .into()),
+                    2 => Err(github::HttpFailure {
+                        status: 429,
+                        retry_after: Duration::from_secs(3600),
+                    }
+                    .into()),
+                    _ => Ok(()),
+                }
+            });
+            if second == 0 && index < 3 {
+                let message = result.unwrap().unwrap_err();
+                assert!(message.contains(repo) && message.contains("Retry after"));
+            }
+        }
+    }
+    // The healthy repository still gets its normal last_sync check on every pass.
+    assert_eq!(calls, [6, 4, 1, 360]);
+    assert_eq!(
+        retries.waiting["org/offline"].backoff,
+        Duration::from_secs(1800)
+    );
+}
+
+#[test]
+fn success_reconnection_and_removing_a_watch_clear_repo_retries() {
+    let mut retries = RepoRetries::default();
+    let repo = "org/project";
+    let start = Instant::now();
+    let failed = || -> Result<()> { anyhow::bail!("offline") };
+    let warning = retries
+        .attempt(repo, || start, failed)
+        .unwrap()
+        .unwrap_err();
+    let mut errors = HashMap::from([(repo.to_owned(), warning)]);
+    let watched = [repo.to_owned()];
+    retries.retain_watches(&watched, &mut errors);
+    assert!(
+        retries
+            .attempt(repo, || start, || panic!("early retry"))
+            .is_none()
+    );
+    let later = || start + Duration::from_secs(60);
+    assert!(retries.attempt(repo, later, || Ok(())).unwrap().is_ok());
+    assert!(retries.waiting.is_empty());
+    assert!(retries.attempt(repo, later, failed).unwrap().is_err());
+    assert_eq!(retries.waiting[repo].backoff, Duration::from_secs(60));
+    // Credential changes clear the daemon warnings even for the same login.
+    errors.clear();
+    retries.retain_watches(&watched, &mut errors);
+    let warning = retries.attempt(repo, later, failed).unwrap().unwrap_err();
+    errors.insert(repo.to_owned(), warning);
+    errors.insert("sessions".into(), "unrelated".into());
+    retries.retain_watches(&[], &mut errors);
+    assert!(retries.waiting.is_empty());
+    assert_eq!(errors.len(), 1);
+    assert!(errors.contains_key("sessions"));
+}
+
 impl App {
     pub(super) fn refresh_sessions(&self, probe: &mut sessions::ProcessProbe<'_>) {
         let check = self.shared.lock().sessions.process_check();
@@ -408,8 +542,9 @@ impl App {
         });
         let app = self.clone();
         thread::spawn(move || {
+            let mut retries = RepoRetries::default();
             loop {
-                let _ = app.refresh_repos();
+                let _ = app.refresh_repos(&mut retries);
                 thread::sleep(Duration::from_secs(10));
             }
         });
@@ -450,7 +585,7 @@ impl App {
             .map_err(|_| anyhow::anyhow!("An issue refresh is already running"))?;
         // A search started before a claim was completed cannot prove that
         // the issue reopened. Release the lock before fetching any pages.
-        let before = self.shared.lock().store.cards()?;
+        let before = self.shared.lock().store.issue_refresh_candidates()?;
         let known: HashMap<_, _> = before
             .iter()
             .filter_map(|c| Some((c["id"].as_str()?, c)))
@@ -586,28 +721,36 @@ impl App {
         Ok(json!({"ok":true,"login":login,"created_ids":ids,"closed":closed,"unchecked":unchecked}))
     }
 
-    fn refresh_repos(&self) -> Result<()> {
+    fn refresh_repos(&self, retries: &mut RepoRetries) -> Result<()> {
         if !self.github.is_connected() {
+            retries.waiting.clear();
             return Ok(());
         }
-        let repos: Vec<String> =
+        let mut repos: Vec<String> =
             serde_json::from_value(self.shared.lock().settings["repos"].clone())?;
-        let mut errors = vec![];
-        for repo in repos {
-            let repo = repo.to_lowercase();
-            let outcome = self.github.with_client(|client| {
-                self.refresh_repo(&repo, |numbers| client.refresh(&repo, numbers))
-            });
-            let mut s = self.shared.lock();
-            if let Err(e) = outcome {
-                let text = format!("{repo}: {e:#}");
-                s.errors.insert(repo, text.clone());
-                errors.push(text);
-            } else {
-                s.errors.remove(&repo);
-            }
+        for repo in &mut repos {
+            repo.make_ascii_lowercase();
         }
-        ensure!(errors.is_empty(), "{}", errors.join("\n"));
+        retries.retain_watches(&repos, &mut self.shared.lock().errors);
+        for repo in repos {
+            self.github.with_client(|client| {
+                let result = retries.attempt(&repo, Instant::now, || {
+                    self.refresh_repo(&repo, |numbers| client.refresh(&repo, numbers))
+                });
+                // Publish while the account is still held so a reconnect cannot
+                // clear the error and then receive a stale warning from this attempt.
+                match result {
+                    Some(Err(message)) => {
+                        self.shared.lock().errors.insert(repo, message);
+                    }
+                    Some(Ok(())) => {
+                        self.shared.lock().errors.remove(&repo);
+                    }
+                    None => {}
+                }
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
