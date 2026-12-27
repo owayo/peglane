@@ -11,12 +11,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs::{self, File},
     net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -75,6 +75,37 @@ pub trait Handler: Send + Sync + 'static {
 pub struct Network {
     runtime: Arc<Runtime>,
     listener: Mutex<Option<JoinHandle<()>>>,
+    fetches: Fetches,
+}
+
+type FetchResult = Arc<OnceLock<Result<(), String>>>;
+
+#[derive(Default)]
+struct Fetches {
+    active: Mutex<HashMap<(String, u64), FetchResult>>,
+}
+
+impl Fetches {
+    fn run(&self, hash: &str, size: u64, fetch: impl FnOnce() -> Result<()>) -> Result<()> {
+        let key = (hash.to_owned(), size);
+        let shared = self
+            .active
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        shared
+            .get_or_init(|| {
+                // Do not hold the registry lock during local verification or peer I/O.
+                let result = fetch().map_err(|e| format!("{e:#}"));
+                // Waiters retain this result. Later callers must check the file again.
+                self.active.lock().unwrap().remove(&key);
+                result
+            })
+            .clone()
+            .map_err(anyhow::Error::msg)
+    }
 }
 
 struct Runtime {
@@ -199,6 +230,7 @@ impl Network {
         Ok(Self {
             runtime,
             listener: Mutex::new(Some(listener)),
+            fetches: Fetches::default(),
         })
     }
 
@@ -269,11 +301,16 @@ impl Network {
     /// Stream to a temporary file. Never expose partial or unverified bytes.
     pub fn fetch(&self, hash: &str, size: u64) -> Result<()> {
         let path = self.runtime.object_path(hash, size)?;
-        if let Ok(metadata) = fs::symlink_metadata(&path)
+        self.fetches
+            .run(hash, size, || self.fetch_object(&path, hash, size))
+    }
+
+    fn fetch_object(&self, path: &Path, hash: &str, size: u64) -> Result<()> {
+        if let Ok(metadata) = fs::symlink_metadata(path)
             && metadata.is_file()
             && metadata.len() == size
             && blake3::Hasher::new()
-                .update_reader(File::open(&path)?)?
+                .update_reader(File::open(path)?)?
                 .finalize()
                 .to_hex()
                 .as_str()
@@ -292,7 +329,7 @@ impl Network {
                         size,
                     })
                     .is_ok()
-                && conn.download(&path, hash, size).is_ok()
+                && conn.download(path, hash, size).is_ok()
             {
                 return Ok(());
             }

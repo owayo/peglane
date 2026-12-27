@@ -414,8 +414,11 @@ impl App {
         match method {
             "task_get" => {
                 let mut missing = vec![];
+                let mut checked = HashMap::new();
                 for a in files(&card) {
-                    if self.fetch(a).is_err() {
+                    // Multiple names can refer to one object. Preserve the original missing list.
+                    let key = (a["hash"].as_str(), a["size"].as_u64());
+                    if *checked.entry(key).or_insert_with(|| self.fetch(a).is_err()) {
                         missing.push(a["hash"].clone());
                     }
                 }
@@ -429,8 +432,13 @@ impl App {
                 let a = files(&card)
                     .find(|a| a["hash"] == p["hash"])
                     .context("Attachment not found")?;
-                self.fetch(a)?;
-                attachments::save(&self.home, a, Path::new(text(p, "path")?), self.limit())?;
+                attachments::save_with_fetch(
+                    &self.home,
+                    a,
+                    Path::new(text(p, "path")?),
+                    self.limit(),
+                    || self.fetch(a),
+                )?;
                 return Ok(json!({"ok":true}));
             }
             "fetch_git" => {
