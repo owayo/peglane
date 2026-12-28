@@ -1,6 +1,9 @@
 use super::*;
 use gpui_component::{Size, button::Toggle};
 
+#[cfg(windows)]
+mod startup;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsTab {
     General,
@@ -57,6 +60,8 @@ struct Preferences {
     peers: Entity<TextareaState>,
     language: Language,
     notify: bool,
+    #[cfg(windows)]
+    startup: Option<Entity<startup::Startup>>,
     confirm_group: bool,
 }
 
@@ -164,6 +169,8 @@ impl Fields {
                 }),
                 language: Language::read(settings),
                 notify: settings["notify_waiting"] == true,
+                #[cfg(windows)]
+                startup: startup::Startup::for_window(window, cx),
                 confirm_group: false,
             }
         });
@@ -1046,6 +1053,8 @@ impl Screen {
                     ))
                     .child(notify),
             );
+        #[cfg(windows)]
+        let pc = pc.children(prefs.startup.clone());
         let repos = section(IconName::FolderGit2, tr("ローカルのリポジトリ", "Local repositories"))
             .child(hint(tr(
                 "AI を起動するフォルダを探すため、クローンが入っている親フォルダの絶対パスを指定します。",

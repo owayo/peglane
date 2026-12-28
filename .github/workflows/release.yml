@@ -189,7 +189,7 @@ jobs:
         shell: powershell
         run: |
           New-Item -ItemType Directory -Force -Path target/release | Out-Null
-          foreach ($name in 'peglane.exe','peglane-desktop.exe') {
+          foreach ($name in 'peglane.exe','peglane-desktop.exe','peglane-launcher.exe') {
             Copy-Item -LiteralPath "target/${{ matrix.target }}/release/$name" -Destination target/release
           }
           ./packaging/package-windows.ps1 bundle

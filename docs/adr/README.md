@@ -8,7 +8,7 @@
 | 0004 | [Connect a GitHub account per Peglane home](0004-github-credentials.md) | Accepted |
 | 0005 | [Detect local agents independently of their configuration folders](0005-local-agent-folders.md) | Accepted, single-folder selection superseded by [0006](0006-multiple-agent-folders.md) |
 | 0006 | [Select several configuration folders per agent](0006-multiple-agent-folders.md) | Accepted |
-| 0007 | [Stop only the copy being upgraded](0007-stop-running-installation.md) | Accepted |
+| 0007 | [Stop only the copy being upgraded](0007-stop-running-installation.md) | Accepted, extended to the Windows launcher by [0024](0024-windows-logon-launcher.md) |
 | 0008 | [Remember ended runs on the computer that observed them](0008-remember-ended-runs.md) | Accepted |
 | 0009 | [Show assigned issues without a Peglane claim](0009-assigned-issues.md) | Accepted |
 | 0010 | [Reuse the desktop’s copy of unchanged cards](0010-version-desktop-snapshots.md) | Accepted, cursor check superseded by [0013](0013-board-revisions.md) |
@@ -25,5 +25,7 @@
 | 0021 | [Stack cards independently in each board column](0021-board-columns.md) | Accepted |
 | 0022 | [Install the Apple silicon PKG with Homebrew Cask](0022-homebrew-cask.md) | Accepted |
 | 0023 | [Wait for the installed Windows daemon before finishing setup](0023-windows-daemon-startup.md) | Accepted |
+| 0024 | [Start the Windows daemon without a console at sign-in](0024-windows-logon-launcher.md) | Accepted |
+| 0025 | [Let Windows manage the sign-in preference for each edition](0025-windows-startup-setting.md) | Accepted |
 
 [Development guide](../development.md)

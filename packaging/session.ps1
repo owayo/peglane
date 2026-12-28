@@ -3,11 +3,12 @@ param(
     [Parameter(Mandatory)] [string]$Root
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\processes.ps1"
 $expected = Join-Path $env:LOCALAPPDATA 'Programs\Peglane'
-if ($Root -ne $expected -or $Root.Contains(';')) { throw "Unexpected install location: $Root" }
+if (!$peglanePathComparer.Equals($Root, $expected) -or $Root.Contains(';')) { throw "Unexpected install location: $Root" }
 $registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.owayo.peglane'
 $previous = Get-ItemProperty -LiteralPath $registry -ErrorAction SilentlyContinue
-if ($previous -and $previous.InstallLocation -ne $Root) { throw 'Unrecognized installation' }
+if ($previous -and !$peglanePathComparer.Equals($previous.InstallLocation, $Root)) { throw 'Unrecognized installation' }
 if (Test-Path -LiteralPath $Root) {
     $folder = Get-Item -LiteralPath $Root -Force
     if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Cannot use a linked install directory' }
@@ -42,15 +43,17 @@ function Update-UserPath {
 
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $name = "Peglane Daemon $sid"
-$exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-$arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $Root + '\daemon.ps1"'
 $task = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
-if ($task -and ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ne $exe -or $task.Actions[0].Arguments -ne $arguments)) {
+if ($task -and (!$previous -or !(Test-PeglaneTask $task $Root))) {
     throw "Unrecognized task named $name"
 }
 if ($Action -eq 'register') {
-    $command = New-ScheduledTaskAction -Execute $exe -Argument $arguments
+    $command = New-ScheduledTaskAction -Execute "$Root\peglane-launcher.exe"
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $sid
+    # A disabled trigger still allows the CLI and setup to run the task on demand.
+    if ($task -and $task.Triggers.Count -eq 1 -and $task.Triggers[0].Enabled -eq $false) {
+        $trigger.Enabled = $false
+    }
     $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $name -TaskPath '\' -Principal $principal -Action $command -Trigger $trigger -Settings $settings -Force | Out-Null
@@ -59,7 +62,6 @@ if ($Action -eq 'register') {
     return
 }
 
-. "$PSScriptRoot\processes.ps1"
 $removing = $Action -eq 'unregister'
 if ($removing) { Get-PeglaneProcesses $Root -DaemonOnly | Out-Null }
 if ($task) { Stop-ScheduledTask -InputObject $task }

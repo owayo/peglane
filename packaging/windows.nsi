@@ -81,7 +81,7 @@ Section "Install"
   SetOutPath "$INSTDIR"
   File "${BIN}\peglane.exe"
   File "${BIN}\peglane-desktop.exe"
-  File "daemon.ps1"
+  File "${BIN}\peglane-launcher.exe"
   File "..\LICENSE"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Peglane.lnk" "$INSTDIR\peglane-desktop.exe"
@@ -94,6 +94,8 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINSTALL}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL}" "NoRepair" 1
   !insertmacro UserIntegration register
+  ; The previous logon task no longer needs its PowerShell wrapper.
+  Delete "$INSTDIR\daemon.ps1"
 
   ; Starting the task can return well before the daemon opens its pipe.
   DetailPrint "$(WaitingForDaemon)"
@@ -118,6 +120,7 @@ Section "Uninstall"
   !insertmacro UserIntegration unregister
   Delete "$INSTDIR\peglane.exe"
   Delete "$INSTDIR\peglane-desktop.exe"
+  Delete "$INSTDIR\peglane-launcher.exe"
   Delete "$INSTDIR\daemon.ps1"
   Delete "$INSTDIR\LICENSE"
   Delete "$SMPROGRAMS\Peglane.lnk"
