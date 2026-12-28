@@ -35,6 +35,8 @@ PowerShell では `$env:PEGLANE_HOME = Join-Path $HOME ".peglane-demo"`、macOS 
 
 `mise exec -- make test-install` で `target/dist/` にインストーラーとアーカイブを作り、中身を検査します。macOS では一時ホームと模擬の LaunchAgent を使い、ローカルへの導入、更新、失敗時の復旧、削除も試します。PATH やログイン時の設定は変わりません。
 
+Windows では `mise exec -- cargo test --locked -p peglane-cli --test windows_launcher` で、デーモンの代わりに検証用のコンソールアプリを起動します。引数と作業フォルダ、コンソールがないこと、終了コードを確認します。実機での確認には、検証用 PC で Windows Terminal を既定の端末にして EXE 版をインストールし、サインアウトしてから再度サインインします。端末が一瞬も表示されず、`peglane-launcher.exe` とその子の `peglane.exe daemon` が 1 つずつ動くことを確認してください。アプリや `status` はタスクを再起動することがあるため、先に `peglane check-daemon` を実行します。
+
 更新前に編集中の内容を保存してください。EXE、PKG、`make install` は更新先で現在のユーザーが起動した Peglane 本体、デーモン、CLI（MCP サーバーを含む）を自動終了します。更新後に MCP を再接続してください。削除前には手動で Peglane と MCP セッションを終了します。
 
 macOS ではリポジトリ直下で次を実行します。

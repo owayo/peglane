@@ -56,6 +56,23 @@ function Test-Payload([string]$Directory) {
     }
 }
 
+function Test-LogonActions([string]$Directory, [string]$OtherDirectory) {
+    $native = @{ Execute = "$Directory\peglane-launcher.exe" }
+    $legacy = @{
+        Execute = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+        Arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $Directory + '\daemon.ps1"'
+    }
+    foreach ($command in $native, $legacy) {
+        $fixture = @{ Actions = @($command) }
+        if (!(Test-PeglaneTask $fixture $Directory) -or (Test-PeglaneTask $fixture $OtherDirectory)) {
+            throw 'Expected a task for this installation only'
+        }
+        if (Test-PeglaneTask @{ Actions = @($command, $command) } $Directory) { throw 'Accepted an extra action' }
+        $command.Arguments += ' extra'
+        if (Test-PeglaneTask $fixture $Directory) { throw 'Accepted extra task arguments' }
+    }
+}
+
 function Test-PeglaneProcessPaths([string]$Directory, [string]$OtherDirectory) {
     # Scope the process stubs to this test. Simulate a PID changing paths
     # between the CIM snapshot and the check on the open process handle.
@@ -69,6 +86,8 @@ function Test-PeglaneProcessPaths([string]$Directory, [string]$OtherDirectory) {
         [pscustomobject]@{ ProcessId = 3; ExecutablePath = (Join-Path $Directory 'peglane-desktop.exe'); CreationDate = $created }
         [pscustomobject]@{ ProcessId = 4; ExecutablePath = $portable; CreationDate = $created }
         [pscustomobject]@{ ProcessId = 5; ExecutablePath = $installed; CreationDate = $created }
+        [pscustomobject]@{ ProcessId = 6; ExecutablePath = (Join-Path $Directory 'peglane-launcher.exe'); CreationDate = $created }
+        [pscustomobject]@{ ProcessId = 7; ExecutablePath = (Join-Path $OtherDirectory 'peglane-launcher.exe'); CreationDate = $created }
     )
     function Get-CimInstance { if (!$stopped.Count) { $snapshot } }
     function Get-Process([int]$Id) {
@@ -83,16 +102,16 @@ function Test-PeglaneProcessPaths([string]$Directory, [string]$OtherDirectory) {
     }
 
     $all = $snapshot
-    $snapshot = @($all[0], $all[3])
-    if ((@(Get-PeglaneProcesses $Directory -DaemonOnly).ProcessId -join ',') -ne '1') {
-        throw 'Expected only the installed daemon'
+    $snapshot = $all[0,3,5,6]
+    if ((@(Get-PeglaneProcesses $Directory -DaemonOnly).ProcessId -join ',') -ne '1,6') {
+        throw 'Expected only the installed daemon and its launcher'
     }
     $snapshot = $all
-    if ((@(Get-PeglaneProcesses $Directory).ProcessId -join ',') -ne '1,2,3,5') {
+    if ((@(Get-PeglaneProcesses $Directory).ProcessId -join ',') -ne '1,2,3,5,6') {
         throw 'Unexpected upgrade candidates'
     }
     Stop-PeglaneProcesses $Directory
-    if (($stopped -join ',') -ne '1,2,3') { throw "Unexpected processes stopped: $stopped" }
+    if (($stopped -join ',') -ne '1,2,3,6') { throw "Unexpected processes stopped: $stopped" }
 }
 
 function Test-RunningUpgrade([string]$Directory, [scriptblock]$Upgrade) {
@@ -130,15 +149,22 @@ function Test-RunningUpgrade([string]$Directory, [scriptblock]$Upgrade) {
     }
 }
 
-function Assert-WindowsBinaries {
-    foreach ($binary in $binaries) {
+function Assert-WindowsBinaries([switch]$WithLauncher) {
+    $files = $binaries
+    if ($WithLauncher) { $files += 'peglane-launcher.exe' }
+    foreach ($binary in $files) {
         $stream = [IO.BinaryReader]::new([IO.File]::OpenRead("$bin\$binary"))
         try {
             $stream.BaseStream.Position = 0x3c
-            $stream.BaseStream.Position = $stream.ReadInt32()
+            $pe = $stream.ReadInt32()
+            $stream.BaseStream.Position = $pe
             if ($stream.ReadInt32() -ne 0x4550 -or $stream.ReadUInt16() -ne 0x8664) {
                 throw "Expected an x64 executable: $binary"
             }
+            # PE signature + COFF header + offset of Subsystem in the optional header.
+            $stream.BaseStream.Position = $pe + 4 + 20 + 68
+            $expected = if ($binary -eq 'peglane.exe') { 3 } else { 2 } # Console or Windows GUI
+            if ($stream.ReadUInt16() -ne $expected) { throw "Wrong Windows subsystem: $binary" }
         } finally { $stream.Dispose() }
     }
 }
@@ -155,7 +181,7 @@ switch ($Action) {
             throw 'Run mise install and use mise exec to select the pinned NSIS version'
         }
         New-Item -ItemType Directory -Force -Path $dist | Out-Null
-        Assert-WindowsBinaries
+        Assert-WindowsBinaries -WithLauncher
         Compress-Archive -LiteralPath "$bin\peglane.exe","$bin\peglane-desktop.exe",'LICENSE' -DestinationPath $archive -Force
         & $compiler /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" "/DBIN=$bin" "/DOUTPUT=$installer" "$PSScriptRoot\windows.nsi"
         if ($LASTEXITCODE -ne 0) { throw 'NSIS build failed' }
@@ -170,6 +196,7 @@ switch ($Action) {
             if ((Get-Item -LiteralPath $installer).VersionInfo.ProductVersion -ne $version) { throw 'Wrong installer version' }
             . "$PSScriptRoot\processes.ps1"
             # Soft hyphen and composed vs. decomposed Japanese voiced kana.
+            Test-LogonActions "$temp\Peglane" "$temp\Peg$([char]0x00AD)lane"
             Test-PeglaneProcessPaths "$temp\Peglane" "$temp\Peg$([char]0x00AD)lane"
             Test-PeglaneProcessPaths "$temp\$([char]0x304C)" "$temp\$([char]0x304B)$([char]0x3099)"
             Test-RunningUpgrade $temp {
@@ -196,8 +223,9 @@ switch ($Action) {
             (Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $shortcut) -or
             (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) { throw 'Expected a clean hosted runner' }
         $oldPath = [Environment]::GetEnvironmentVariable('Path','User')
-        foreach ($pass in 1..2) {
-            if ($pass -eq 2) {
+        . "$PSScriptRoot\processes.ps1"
+        foreach ($pass in 1..3) {
+            if ($pass -gt 1) {
                 Test-RunningUpgrade $root { Invoke-PeglaneInstaller $installer '/S' }
             } else {
                 Invoke-PeglaneInstaller $installer '/S'
@@ -206,29 +234,49 @@ switch ($Action) {
             $path = [Environment]::GetEnvironmentVariable('Path','User')
             if (@($path.Split(';') | Where-Object { $_ -eq $root }).Count -ne 1) { throw 'Wrong user PATH' }
             if (-not (Test-Path -LiteralPath $shortcut)) { throw 'Missing Start menu shortcut' }
-            Get-ScheduledTask -TaskName $task -ErrorAction Stop | Out-Null
+            $registered = Get-ScheduledTask -TaskName $task -TaskPath '\' -ErrorAction Stop
+            if (!(Test-PeglaneTask $registered $root) -or $registered.Actions[0].Execute -ne "$root\peglane-launcher.exe" -or
+                (Test-Path -LiteralPath "$root\daemon.ps1")) { throw 'Expected the native logon task' }
             # status can restart a stopped task. Check the pipe owner first,
             # without waiting for or launching another daemon.
             & "$root\peglane.exe" check-daemon
             if ($LASTEXITCODE -ne 0) { throw "Setup returned before the installed daemon was ready on pass $pass" }
+            $running = @(Get-PeglaneProcesses $root -DaemonOnly)
+            $launcher = @($running | Where-Object Name -eq 'peglane-launcher.exe')
+            $daemon = @($running | Where-Object Name -eq 'peglane.exe')
+            if ($launcher.Count -ne 1 -or $daemon.Count -ne 1 -or $daemon[0].ParentProcessId -ne $launcher[0].ProcessId) {
+                throw "Expected one launcher with one daemon on pass $pass"
+            }
             & "$root\peglane.exe" status --json
             if ($LASTEXITCODE -ne 0) { throw "Installed daemon unreachable on pass $pass" }
-            if ($pass -eq 1) {
+            if ($pass -lt 3) {
                 # Test the same shutdown path as an in-place upgrade, including
                 # the case where the launcher exits before its daemon.
                 & "$PSScriptRoot\session.ps1" prepare $root
                 for ($i = 0; $i -lt 100; $i++) {
-                    $busy = Get-Process -Name peglane -ErrorAction SilentlyContinue | Where-Object Path -eq "$root\peglane.exe"
+                    $busy = Get-PeglaneProcesses $root
                     if (-not $busy -and (Get-ScheduledTask -TaskName $task).State -eq 'Ready') { break }
                     Start-Sleep -Milliseconds 100
                 }
                 if ($i -eq 100) { throw 'Could not stop the installed daemon' }
-                & "$root\peglane.exe" status --json
-                if ($LASTEXITCODE -ne 0) { throw 'CLI did not restart the login task' }
+                if ($pass -eq 2) {
+                    & "$root\peglane.exe" status --json
+                    if ($LASTEXITCODE -ne 0) { throw 'CLI did not restart the login task' }
+                    continue
+                }
+                # Recreate the v26.12.107 action and a running daemon before upgrading.
+                Set-Content -LiteralPath "$root\daemon.ps1" -Encoding ASCII -Value '& "$PSScriptRoot\peglane.exe" daemon'
+                $legacy = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument (
+                    '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $root + '\daemon.ps1"')
+                Set-ScheduledTask -TaskName $task -TaskPath '\' -Action $legacy | Out-Null
+                Start-ScheduledTask -TaskName $task -TaskPath '\'
+                & "$root\peglane.exe" check-daemon --wait
+                if ($LASTEXITCODE -ne 0) { throw 'Could not start the legacy task' }
             }
         }
         Uninstall-Peglane
-        if ((Test-Path -LiteralPath "$root\peglane.exe") -or (Test-Path -LiteralPath $shortcut) -or
+        if ((Get-PeglaneProcesses $root) -or (Test-Path -LiteralPath "$root\peglane-launcher.exe") -or
+            (Test-Path -LiteralPath "$root\peglane.exe") -or (Test-Path -LiteralPath $shortcut) -or
             (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) -or
             [Environment]::GetEnvironmentVariable('Path','User') -ne $oldPath) { throw 'Uninstall failed' }
     }

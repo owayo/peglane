@@ -2,6 +2,8 @@
 
 **Accepted · 2026-12-26**
 
+[0024](0024-windows-logon-launcher.md) extends the same checks to the Windows logon launcher.
+
 ## Context
 
 An open tray app or MCP server can keep Windows executables locked. On macOS an old process can keep running after its bundle is replaced. A user can also run a portable copy or a development build alongside an installed copy.

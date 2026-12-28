@@ -102,7 +102,7 @@ On Windows, the installer ignores differences in letter case when matching execu
 
 The Windows EXE installer shows a progress bar until it can connect to the daemon in the installation folder. If you open the app early, it shows a spinner and “Waiting for the daemon to start…” during the same startup period. Each waits up to three minutes. If setup cannot connect, check the installer details and the `Peglane Daemon` task in Task Scheduler.
 
-Each installer adds `peglane` to PATH and starts the daemon at login. Windows registers a scheduled task for the current user. macOS registers a LaunchAgent. Open a new terminal and run `peglane status --json`.
+Each installer adds `peglane` to PATH and starts the daemon at login. On Windows, a scheduled task starts the daemon without opening a terminal. Upgrading the EXE installation replaces the old PowerShell task automatically. macOS uses a LaunchAgent. Open a new terminal and run `peglane status --json`.
 
 Both installers are unsigned. The macOS app is ad hoc signed and has not been notarized. The archives skip PATH and login setup. Keep the two executables together. Before opening the desktop app, start the daemon from the extracted folder with `.\peglane.exe daemon` in Windows PowerShell (ZIP) or `./Peglane.app/Contents/MacOS/peglane daemon` in macOS Terminal (tar.gz).
 

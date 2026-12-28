@@ -35,6 +35,8 @@ Use the two executables from the same build directory. Check [how the daemon ide
 
 Run `mise exec -- make test-install` to build and inspect the installer and archive in `target/dist/`. On macOS this also tests local installation, upgrade, rollback and removal in a temporary home with a simulated LaunchAgent. These checks leave PATH and login settings unchanged.
 
+On Windows, `mise exec -- cargo test --locked -p peglane-cli --test windows_launcher` runs a temporary console executable in place of the daemon. It checks the arguments, working directory, absence of a console and exit code. To check sign-in on a test PC, set Windows Terminal as the default terminal, install the EXE and sign out and back in. Confirm that no terminal appears and that one `peglane-launcher.exe` owns one `peglane.exe daemon` process. Run `peglane check-daemon` before opening the app or running `status`, since either can restart the task.
+
 Save edits before upgrading. The EXE, PKG and `make install` stop the current user's desktop app, daemon and CLI processes at the destination, including MCP servers. Reconnect MCP after the upgrade. Before uninstalling, quit the app and close MCP sessions yourself.
 
 On macOS, run this at the repository root.
