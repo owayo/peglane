@@ -108,6 +108,42 @@ fn absent_daemon_fails_closed_in_an_isolated_home() {
     assert_eq!(response["ok"], false);
 }
 
+#[cfg(windows)]
+#[test]
+fn setup_waits_for_the_installed_daemon_and_rejects_another_copy() {
+    let mut node = Node::new("Desk", &peglane_net::new_key().unwrap(), 0, None);
+    let probe = || {
+        let mut cmd = command(node.home.path());
+        cmd.arg("check-daemon");
+        cmd
+    };
+    assert!(!probe().output().unwrap().status.success());
+    assert!(!node.home.path().join("daemon.lock").exists());
+
+    let mut waiting = probe().arg("--wait").spawn().unwrap();
+    assert!(waiting.try_wait().unwrap().is_none());
+    node.start();
+    assert!(waiting.wait().unwrap().success());
+    assert!(
+        command(node.home.path())
+            .arg("check-daemon")
+            .status()
+            .unwrap()
+            .success()
+    );
+    node.run(&["status"], 0);
+
+    let portable = node.home.path().join("peglane.exe");
+    fs::copy(env!("CARGO_BIN_EXE_peglane"), &portable).unwrap();
+    let other = Command::new(portable)
+        .env("PEGLANE_HOME", node.home.path())
+        .args(["check-daemon", "--wait"])
+        .output()
+        .unwrap();
+    assert!(!other.status.success());
+    assert!(String::from_utf8_lossy(&other.stderr).contains("different copy"));
+}
+
 #[test]
 fn confirmed_claim_and_completed_release_require_matching_github_state() {
     let mut node = Node::new("Desk", &peglane_net::new_key().unwrap(), 0, None);

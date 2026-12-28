@@ -24,5 +24,6 @@
 | 0020 | [Wait for network events and local updates](0020-wait-for-network-events.md) | Accepted |
 | 0021 | [Stack cards independently in each board column](0021-board-columns.md) | Accepted |
 | 0022 | [Install the Apple silicon PKG with Homebrew Cask](0022-homebrew-cask.md) | Accepted |
+| 0023 | [Wait for the installed Windows daemon before finishing setup](0023-windows-daemon-startup.md) | Accepted |
 
 [Development guide](../development.md)

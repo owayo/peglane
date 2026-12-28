@@ -55,6 +55,8 @@ Both installers are unsigned. The macOS app has an ad hoc signature and has not 
 
 [CI](../.github/workflows/ci.yml) checks the workspace and builds packages on Windows x64 and Apple Silicon macOS. The hosted runners test installation, restarting the stopped daemon from the CLI, upgrading during an MCP session and uninstalling. A separate portable copy must survive the upgrade.
 
+On Windows, the runner uses the installed CLI's internal `check-daemon` command immediately after setup and again after the upgrade. This checks the executable that owns the named pipe before `status` can restart a stopped task. The installer uses `check-daemon --wait` to allow up to three minutes for startup.
+
 Start [Release](../.github/workflows/release.yml) manually from the default branch. **The default run publishes.** Select `dry_run` to check artifacts without pushing a commit or tag or publishing a release.
 
 For publication, `prepare-release` calculates `yy.m.counter` using Tokyo time, updates the workspace version and lockfile, and pushes the commit and annotated tag together. Packaging, installer checks and Store submission use that commit SHA. Check the release for both installers, both archives and `SHA256SUMS-<version>.txt`.

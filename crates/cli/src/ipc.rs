@@ -336,7 +336,51 @@ pub(crate) fn serve(
     }
 }
 
-fn connect(home: &Path) -> Result<platform::Stream> {
+#[derive(Clone, Copy)]
+enum ConnectWait {
+    Restart,
+    #[cfg(windows)]
+    Startup,
+    #[cfg(windows)]
+    Once,
+}
+
+// Retry opening the endpoint only. Never repeat a request after writing it.
+fn wait_for_connection<T>(wait: ConnectWait, mut open: impl FnMut() -> Result<T>) -> Result<T> {
+    let timeout = match wait {
+        ConnectWait::Restart => Duration::from_secs(4),
+        #[cfg(windows)]
+        ConnectWait::Startup => Duration::from_secs(180),
+        #[cfg(windows)]
+        ConnectWait::Once => return open(),
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match open() {
+            Ok(connection) => return Ok(connection),
+            #[cfg(windows)]
+            Err(e) if matches!(wait, ConnectWait::Startup) && !platform::startup_pending(&e) => {
+                return Err(e);
+            }
+            Err(e) if Instant::now() >= deadline => return Err(e),
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn check_installed_daemon(wait: bool) -> Result<()> {
+    // Setup has already started the task. An ordinary call would try to start
+    // it again and could hide a failed launch.
+    let wait = if wait {
+        ConnectWait::Startup
+    } else {
+        ConnectWait::Once
+    };
+    platform::wait_for_installed_daemon(&crate::home()?, wait)
+}
+
+fn connect(home: &Path, wait: ConnectWait) -> Result<platform::Stream> {
     let first = match platform::connect(home) {
         Ok(stream) => return Ok(stream),
         Err(e) => e,
@@ -346,19 +390,24 @@ fn connect(home: &Path) -> Result<platform::Stream> {
         return Err(first.context(hint));
     }
     platform::start_service().with_context(|| format!("{hint} Initial connection: {first:#}"))?;
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        thread::sleep(Duration::from_millis(100));
-        match platform::connect(home) {
-            Ok(stream) => return Ok(stream),
-            Err(e) if Instant::now() >= deadline => return Err(e.context(hint)),
-            Err(_) => {}
-        }
-    }
+    wait_for_connection(wait, || platform::connect(home)).context(hint)
 }
 
 pub(crate) fn call(home: &Path, method: &str, params: Value) -> Result<Value> {
-    let mut stream = connect(home)?;
+    request(connect(home, ConnectWait::Restart)?, method, params)
+}
+
+/// Only the first desktop snapshot can be waiting for Windows Setup or logon.
+/// Keep the normal deadline for later refreshes, actions, CLI and MCP calls.
+pub fn initial_snapshot(params: Value) -> Result<Value> {
+    #[cfg(windows)]
+    let wait = ConnectWait::Startup;
+    #[cfg(not(windows))]
+    let wait = ConnectWait::Restart;
+    request(connect(&crate::home()?, wait)?, "snapshot", params)
+}
+
+fn request(mut stream: platform::Stream, method: &str, params: Value) -> Result<Value> {
     let mut request = json!({"jsonrpc":"2.0","id":1,"method":method,"accept_chunks":true});
     request["params"] = params;
     write_frame(&mut stream, &request)?;

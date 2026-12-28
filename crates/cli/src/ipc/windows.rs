@@ -39,7 +39,8 @@ use windows_sys::Win32::{
         },
         Threading::{
             CREATE_NO_WINDOW, CreateEventW, GetCurrentProcess, INFINITE, OpenProcess,
-            OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+            OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            WaitForSingleObject,
         },
     },
 };
@@ -205,6 +206,16 @@ impl Listener {
 }
 
 pub(super) fn connect(home: &Path) -> Result<Stream> {
+    Ok(connect_with_server(home)?.0)
+}
+
+pub(super) fn startup_pending(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|e| {
+        e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+    })
+}
+
+fn connect_with_server(home: &Path) -> Result<(Stream, OwnedHandle)> {
     let sid = current_account()?;
     let name = name(home, &sid)?;
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -242,7 +253,32 @@ pub(super) fn connect(home: &Path) -> Result<Stream> {
         account(server.as_raw_handle())? == sid,
         "Unexpected pipe owner"
     );
-    Ok(Stream::new(pipe.into(), 120)?)
+    Ok((Stream::new(pipe.into(), 120)?, server))
+}
+
+pub(super) fn wait_for_installed_daemon(home: &Path, wait: super::ConnectWait) -> Result<()> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    // The listener is bound after initialization. Keep the verified pipe and
+    // process handle alive while checking which installation owns the endpoint.
+    let (_stream, server) = super::wait_for_connection(wait, || connect_with_server(home))?;
+    let mut path = vec![0; 32768];
+    let mut len = path.len() as u32;
+    // SAFETY: server has query access and len is the buffer capacity in WCHARs.
+    unsafe {
+        check(QueryFullProcessImageNameW(
+            server.as_raw_handle(),
+            0,
+            path.as_mut_ptr(),
+            &mut len,
+        ))?;
+    }
+    let exe = OsString::from_wide(&path[..len as usize]);
+    ensure!(
+        Path::new(&exe).canonicalize()? == std::env::current_exe()?.canonicalize()?,
+        "A different copy of Peglane is running"
+    );
+    Ok(())
 }
 
 // Only one operation can use the pipe and its manual-reset event at a time.

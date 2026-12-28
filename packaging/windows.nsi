@@ -3,6 +3,9 @@ Unicode true
 !include "WordFunc.nsh"
 !include "x64.nsh"
 !include "LogicLib.nsh"
+!include "nsDialogs.nsh"
+
+!define PBS_MARQUEE 0x08
 
 !define APP "Peglane"
 !define ID "com.owayo.peglane"
@@ -39,6 +42,10 @@ LangString UpgradeNotice ${LANG_ENGLISH} "Save your work before continuing. Setu
 LangString UpgradeNotice ${LANG_JAPANESE} "先に編集中の内容を保存してください。更新先の Peglane 本体、トレイ、デーモン、CLI、MCP セッションを自動終了します。更新後に MCP を再接続してください。"
 LangString Failed ${LANG_ENGLISH} "Could not update Peglane. Check the details for running processes, task or PATH errors. Close Peglane and its MCP sessions before uninstalling."
 LangString Failed ${LANG_JAPANESE} "Peglane の変更に失敗しました。実行中のプロセス、タスク、PATH のエラーを詳細画面で確認してください。削除前には Peglane と MCP セッションを終了してください。"
+LangString WaitingForDaemon ${LANG_ENGLISH} "Waiting for the Peglane daemon to start..."
+LangString WaitingForDaemon ${LANG_JAPANESE} "Peglane デーモンの起動を待っています…"
+LangString DaemonFailed ${LANG_ENGLISH} "The files were installed, but Setup could not connect to the installed Peglane daemon. Check the details and the Peglane Daemon task in Task Scheduler."
+LangString DaemonFailed ${LANG_JAPANESE} "ファイルをインストールしましたが、インストール先のデーモンに接続できませんでした。詳細画面とタスク スケジューラの Peglane Daemon タスクを確認してください。"
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -87,6 +94,23 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINSTALL}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL}" "NoRepair" 1
   !insertmacro UserIntegration register
+
+  ; Starting the task can return well before the daemon opens its pipe.
+  DetailPrint "$(WaitingForDaemon)"
+  ${IfNot} ${Silent}
+    ${NSD_AddStyle} $mui.InstFilesPage.ProgressBar ${PBS_MARQUEE}
+    SendMessage $mui.InstFilesPage.ProgressBar ${PBM_SETMARQUEE} 1 0
+  ${EndIf}
+  nsExec::ExecToLog '"$INSTDIR\peglane.exe" check-daemon --wait'
+  Pop $0
+  ${IfNot} ${Silent}
+    SendMessage $mui.InstFilesPage.ProgressBar ${PBM_SETMARQUEE} 0 0
+    ${NSD_RemoveStyle} $mui.InstFilesPage.ProgressBar ${PBS_MARQUEE}
+  ${EndIf}
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "$(DaemonFailed)" /SD IDOK
+    Abort
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"

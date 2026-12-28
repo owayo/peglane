@@ -207,6 +207,10 @@ switch ($Action) {
             if (@($path.Split(';') | Where-Object { $_ -eq $root }).Count -ne 1) { throw 'Wrong user PATH' }
             if (-not (Test-Path -LiteralPath $shortcut)) { throw 'Missing Start menu shortcut' }
             Get-ScheduledTask -TaskName $task -ErrorAction Stop | Out-Null
+            # status can restart a stopped task. Check the pipe owner first,
+            # without waiting for or launching another daemon.
+            & "$root\peglane.exe" check-daemon
+            if ($LASTEXITCODE -ne 0) { throw "Setup returned before the installed daemon was ready on pass $pass" }
             & "$root\peglane.exe" status --json
             if ($LASTEXITCODE -ne 0) { throw "Installed daemon unreachable on pass $pass" }
             if ($pass -eq 1) {
