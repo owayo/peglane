@@ -8,7 +8,7 @@
   "success": "Saved",
   "verify_claude_mcp": "Check the existing MCP server in each marked folder.",
   "copied_group_key": "Group key copied.",
-  "connecting": "Connecting to the daemon…",
+  "connecting": "Waiting for the daemon to start…",
   "busy": "Working…",
   "now": "Now",
   "minutes": "%{n}m ago",

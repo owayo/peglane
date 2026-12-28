@@ -8,6 +8,7 @@ use gpui_component::{
     Disableable, Root, Sizable, Theme, ThemeMode,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    spinner::Spinner,
     switch::Switch,
 };
 use gpui_kit_assets::IconName;
@@ -679,14 +680,19 @@ impl Render for Screen {
             .text_color(rgb(INK))
             .text_size(px(14.));
         if self.data.is_null() {
-            return body
-                .items_center()
-                .justify_center()
+            let startup = body.items_center().justify_center().gap_3().px_6();
+            if let Some(error) = &self.disconnected {
+                return startup
+                    .child(title("Peglane"))
+                    .child(div().text_color(rgb(RED)).child(error.clone()));
+            }
+            return startup
+                .child(Spinner::new().with_size(px(32.)).color(rgb(BLUE).into()))
                 .child(title("Peglane"))
                 .child(
-                    self.disconnected
-                        .clone()
-                        .unwrap_or_else(|| t!("connecting").into_owned()),
+                    div()
+                        .text_color(rgb(SUB))
+                        .child(t!("connecting").into_owned()),
                 );
         }
         let has_detail = self.card_index.get(&self.data, &self.selected).is_some();

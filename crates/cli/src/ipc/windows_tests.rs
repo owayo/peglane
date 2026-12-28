@@ -14,6 +14,29 @@ use super::*;
 use crate::ipc;
 
 #[test]
+fn startup_retries_a_missing_pipe_but_stops_on_access_failure() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    assert!(wait_for_installed_daemon(home.path(), ipc::ConnectWait::Once).is_err());
+    let mut attempts = 0;
+    let mut listener = None;
+    let _client = ipc::wait_for_connection(ipc::ConnectWait::Startup, || {
+        attempts += 1;
+        if attempts == 2 {
+            listener = Some(Listener::bind(home.path())?);
+        }
+        connect(home.path())
+    })?;
+    assert_eq!(attempts, 2);
+    let result = ipc::wait_for_connection(ipc::ConnectWait::Startup, || {
+        attempts += 1;
+        Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied).into())
+    });
+    assert!(result.is_err());
+    assert_eq!(attempts, 3);
+    Ok(())
+}
+
+#[test]
 fn msix_clients_start_their_own_daemon_only() {
     let root = Path::new(r"C:\Program Files\WindowsApps\Example_1.0_x64");
     for name in ["peglane.exe", "peglane-desktop.exe"] {

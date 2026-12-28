@@ -172,6 +172,13 @@ enum Command {
     Mcp,
     /// Run the local background service.
     Daemon,
+    /// Used by Windows Setup after starting the scheduled task.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    CheckDaemon {
+        #[arg(long)]
+        wait: bool,
+    },
 }
 
 fn parse_json(text: &str) -> serde_json::Result<Value> {
@@ -360,6 +367,8 @@ pub fn run() -> i32 {
     };
     match command {
         Command::Daemon => crate::daemon::run(),
+        #[cfg(windows)]
+        Command::CheckDaemon { wait } => crate::ipc::check_installed_daemon(wait),
         Command::Mcp => crate::mcp::run(),
         Command::Hook { event, provider } => crate::hooks::run(&event, provider.as_deref()),
         Command::Setup { target } => {

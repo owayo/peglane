@@ -540,22 +540,26 @@ impl IpcWorker {
         let (send, requests) = mpsc::channel::<(&'static str, Value)>();
         let (reply, replies) = mpsc::channel();
         thread::spawn(move || {
-            for (method, args) in requests {
-                let result = peglane_cli::desktop_call(method, args)
-                    .map_err(|e| format!("{e:#}"))
-                    .and_then(|result| {
-                        if result["ok"] == false {
-                            let reason = s(&result, "reason");
-                            Err(if reason.is_empty() {
-                                s(&result, "result")
-                            } else {
-                                reason
-                            }
-                            .to_owned())
+            for (index, (method, args)) in requests.into_iter().enumerate() {
+                let result = if index == 0 && method == "snapshot" {
+                    peglane_cli::initial_snapshot(args)
+                } else {
+                    peglane_cli::desktop_call(method, args)
+                }
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|result| {
+                    if result["ok"] == false {
+                        let reason = s(&result, "reason");
+                        Err(if reason.is_empty() {
+                            s(&result, "result")
                         } else {
-                            Ok(result)
+                            reason
                         }
-                    });
+                        .to_owned())
+                    } else {
+                        Ok(result)
+                    }
+                });
                 if reply.send((method, result)).is_err() {
                     break;
                 }

@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 pub use commands::run;
+pub use ipc::initial_snapshot;
 pub use peglane_net::valid_emoji;
 
 fn home() -> Result<PathBuf> {
