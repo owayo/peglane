@@ -237,6 +237,9 @@ switch ($Action) {
             $registered = Get-ScheduledTask -TaskName $task -TaskPath '\' -ErrorAction Stop
             if (!(Test-PeglaneTask $registered $root) -or $registered.Actions[0].Execute -ne "$root\peglane-launcher.exe" -or
                 (Test-Path -LiteralPath "$root\daemon.ps1")) { throw 'Expected the native logon task' }
+            if ($registered.Triggers.Count -ne 1 -or $registered.Triggers[0].Enabled -ne ($pass -lt 3)) {
+                throw "Unexpected logon trigger on pass $pass"
+            }
             # status can restart a stopped task. Check the pipe owner first,
             # without waiting for or launching another daemon.
             & "$root\peglane.exe" check-daemon
@@ -260,6 +263,10 @@ switch ($Action) {
                 }
                 if ($i -eq 100) { throw 'Could not stop the installed daemon' }
                 if ($pass -eq 2) {
+                    # Verify on-demand startup and preservation of the opt-out on upgrade.
+                    $trigger = $registered.Triggers[0]
+                    $trigger.Enabled = $false
+                    Set-ScheduledTask -TaskName $task -TaskPath '\' -Trigger $trigger | Out-Null
                     & "$root\peglane.exe" status --json
                     if ($LASTEXITCODE -ne 0) { throw 'CLI did not restart the login task' }
                     continue

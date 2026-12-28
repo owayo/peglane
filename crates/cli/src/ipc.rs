@@ -22,6 +22,8 @@ mod platform;
 #[cfg(windows)]
 #[path = "ipc/windows.rs"]
 mod platform;
+#[cfg(windows)]
+pub use platform::windows_daemon_task_name;
 
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 const CHUNK_BYTES: usize = 1024 * 1024;

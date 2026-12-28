@@ -50,6 +50,10 @@ if ($task -and (!$previous -or !(Test-PeglaneTask $task $Root))) {
 if ($Action -eq 'register') {
     $command = New-ScheduledTaskAction -Execute "$Root\peglane-launcher.exe"
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $sid
+    # A disabled trigger still allows the CLI and setup to run the task on demand.
+    if ($task -and $task.Triggers.Count -eq 1 -and $task.Triggers[0].Enabled -eq $false) {
+        $trigger.Enabled = $false
+    }
     $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $name -TaskPath '\' -Principal $principal -Action $command -Trigger $trigger -Settings $settings -Force | Out-Null

@@ -26,5 +26,6 @@
 | 0022 | [Install the Apple silicon PKG with Homebrew Cask](0022-homebrew-cask.md) | Accepted |
 | 0023 | [Wait for the installed Windows daemon before finishing setup](0023-windows-daemon-startup.md) | Accepted |
 | 0024 | [Start the Windows daemon without a console at sign-in](0024-windows-logon-launcher.md) | Accepted |
+| 0025 | [Let Windows manage the sign-in preference for each edition](0025-windows-startup-setting.md) | Accepted |
 
 [Development guide](../development.md)

@@ -4816,6 +4816,7 @@ dependencies = [
  "sys-locale",
  "tauri-winrt-notification",
  "tray-icon",
+ "windows 0.62.2",
  "windows-sys 0.101.0",
 ]
 

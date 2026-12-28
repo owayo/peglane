@@ -17,6 +17,8 @@ use std::path::PathBuf;
 
 pub use commands::run;
 pub use ipc::initial_snapshot;
+#[cfg(windows)]
+pub use ipc::windows_daemon_task_name;
 pub use peglane_net::valid_emoji;
 
 fn home() -> Result<PathBuf> {

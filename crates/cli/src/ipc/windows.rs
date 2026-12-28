@@ -438,6 +438,10 @@ fn packaged_daemon(root: &Path, client: &Path) -> Option<Command> {
     Some(daemon)
 }
 
+pub fn windows_daemon_task_name() -> io::Result<String> {
+    Ok(format!("Peglane Daemon {}", current_account()?))
+}
+
 pub(super) fn start_service() -> Result<()> {
     if let Some(root) = package_root()?
         && let Some(mut daemon) = packaged_daemon(&root, &std::env::current_exe()?)
@@ -447,7 +451,7 @@ pub(super) fn start_service() -> Result<()> {
         drop(daemon.spawn()?);
         return Ok(());
     }
-    let task = format!("Peglane Daemon {}", current_account()?);
+    let task = windows_daemon_task_name()?;
     let output = Command::new("schtasks.exe")
         .args(["/Run", "/TN", &task])
         .creation_flags(CREATE_NO_WINDOW)
