@@ -6,7 +6,7 @@ members = ["crates/*"]
 desktop-bin = "peglane-desktop"
 
 [workspace.package]
-version = "26.12.105"
+version = "26.12.106"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
