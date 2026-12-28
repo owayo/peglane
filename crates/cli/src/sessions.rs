@@ -1,6 +1,7 @@
 //! 実行中のプロセス情報はこの PC にだけ保管し、再開時はセッション ID だけ引き継ぐ。
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -22,18 +23,79 @@ pub fn inspect(pids: &[Pid], kind: ProcessRefreshKind) -> Option<System> {
     Some(system)
 }
 
+// On Windows, each sysinfo refresh enumerates the process table even with
+// a PID filter. Keep a bounded list of PIDs to request together next time.
+// Never cache process details, desktop access or the resolved conversation.
+#[derive(Default)]
+pub struct McpAncestry(Mutex<VecDeque<Vec<Pid>>>);
+
+const MAX_BRIDGES: usize = 128;
+
+pub struct CheckedPeer<'a> {
+    pid: u32,
+    pub desktop: bool,
+    batch: Option<Batch<'a>>,
+}
+
+struct Batch<'a> {
+    ancestry: &'a McpAncestry,
+    requested: Vec<Pid>,
+    snapshot: Option<System>,
+}
+
+impl McpAncestry {
+    fn hints(&self, peer: Pid) -> Vec<Pid> {
+        let paths = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        paths
+            .iter()
+            .find(|path| path.first() == Some(&peer))
+            .cloned()
+            .unwrap_or_else(|| vec![peer])
+    }
+
+    fn remember(&self, path: Vec<Pid>) {
+        let mut paths = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        paths.retain(|old| old.first() != path.first());
+        paths.push_front(path);
+        paths.truncate(MAX_BRIDGES);
+    }
+
+    pub fn check_peer(
+        &self,
+        pid: u32,
+        method: &str,
+        params: &Value,
+        probe: &mut ProcessProbe<'_>,
+    ) -> CheckedPeer<'_> {
+        let peer = Pid::from_u32(pid);
+        let kind = ProcessRefreshKind::nothing().with_exe(UpdateKind::Always);
+        if method != "hook" && params.get("clientInfo").is_some() {
+            let requested = self.hints(peer);
+            let snapshot = probe(&requested, kind.with_cmd(UpdateKind::Always));
+            let desktop = is_desktop(peer, snapshot.as_ref());
+            CheckedPeer {
+                pid,
+                desktop,
+                batch: Some(Batch {
+                    ancestry: self,
+                    requested,
+                    snapshot,
+                }),
+            }
+        } else {
+            let desktop = is_desktop(peer, inspect(&[peer], kind).as_ref());
+            CheckedPeer {
+                pid,
+                desktop,
+                batch: None,
+            }
+        }
+    }
+}
+
 /// デスクトップ専用の操作では、パイプやソケットから得た PID で実行ファイルを照合する。
-pub fn is_desktop(pid: u32) -> bool {
-    let pid = Pid::from_u32(pid);
-    let system = inspect(
-        &[pid],
-        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
-    );
-    let Some(exe) = system
-        .as_ref()
-        .and_then(|s| s.process(pid))
-        .and_then(|p| p.exe())
-    else {
+fn is_desktop(pid: Pid, system: Option<&System>) -> bool {
+    let Some(exe) = system.and_then(|s| s.process(pid)).and_then(|p| p.exe()) else {
         return false;
     };
     let Ok(server) = std::env::current_exe() else {
@@ -87,28 +149,41 @@ pub struct Caller {
     bridge: Option<McpPeer>,
 }
 
-impl Caller {
-    pub fn identify(peer: u32, params: &Value, hook: bool, probe: &mut ProcessProbe<'_>) -> Self {
+impl CheckedPeer<'_> {
+    pub fn identify(self, params: &Value, hook: bool, probe: &mut ProcessProbe<'_>) -> Caller {
         let hint = if hook {
             params["provider"].as_str()
         } else {
             params["clientInfo"]["name"].as_str()
         };
-        let mut fallback = Self {
-            pid: peer,
+        let mut caller = Caller {
+            pid: self.pid,
             started: 0,
             provider: hint.and_then(provider).unwrap_or("human"),
-            bridge: (!hook && params.get("clientInfo").is_some()).then_some(McpPeer {
-                pid: peer,
+            bridge: self.batch.as_ref().map(|_| McpPeer {
+                pid: self.pid,
                 started: 0,
             }),
         };
-        let mut pid = Pid::from_u32(peer);
+        let mut pid = Pid::from_u32(self.pid);
+        let mut path = Vec::new();
         let mut child_started = u64::MAX;
         let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
         for depth in 0..32 {
-            let snapshot = probe(&[pid], kind);
-            let Some(process) = snapshot.as_ref().and_then(|s| s.process(pid)) else {
+            // Walk only the current parent links, even if a PID has been reused.
+            // A changed chain may lead outside the batch. Query that PID once.
+            let extra;
+            let snapshot = match &self.batch {
+                Some(batch) if batch.requested.contains(&pid) => batch.snapshot.as_ref(),
+                _ => {
+                    extra = probe(&[pid], kind);
+                    extra.as_ref()
+                }
+            };
+            if self.batch.is_some() {
+                path.push(pid);
+            }
+            let Some(process) = snapshot.and_then(|s| s.process(pid)) else {
                 break;
             };
             if process.start_time() > child_started || process.start_time() == 0 {
@@ -116,24 +191,22 @@ impl Caller {
             }
             child_started = process.start_time();
             if depth == 0
-                && let Some(bridge) = &mut fallback.bridge
+                && let Some(bridge) = &mut caller.bridge
             {
                 bridge.started = child_started;
             }
             // 端末のコマンドは呼び出すたびに PID が変わるため、親シェルで同じ実行を識別する。
             if depth < 2 {
-                fallback.pid = pid.as_u32();
-                fallback.started = child_started;
+                caller.pid = pid.as_u32();
+                caller.started = child_started;
             }
             if depth != 0
                 && let Some(provider) = process_provider(process)
             {
-                return Self {
-                    pid: pid.as_u32(),
-                    started: child_started,
-                    provider,
-                    bridge: fallback.bridge,
-                };
+                caller.pid = pid.as_u32();
+                caller.started = child_started;
+                caller.provider = provider;
+                break;
             }
             let Some(parent) = process.parent() else {
                 break;
@@ -143,9 +216,14 @@ impl Caller {
             }
             pid = parent;
         }
-        fallback
+        if let Some(batch) = self.batch {
+            batch.ancestry.remember(path);
+        }
+        caller
     }
+}
 
+impl Caller {
     fn matches(self, holder: &Value) -> bool {
         self.started != 0
             && holder["pid"] == self.pid
@@ -636,6 +714,58 @@ mod tests {
 
     const MCP: Caller = bridge(21, 101);
 
+    #[test]
+    fn stale_pid_hints_cannot_identify_a_missing_peer_or_grant_desktop_access() {
+        let hints = McpAncestry::default();
+        let pid = std::process::id();
+        let args = json!({"clientInfo":{"name":"codex"}});
+        let peer = hints.check_peer(pid, "whoami", &args, &mut inspect);
+        let caller = peer.identify(&args, false, &mut inspect);
+        assert_ne!(caller.bridge.unwrap().started, 0);
+        let mut sessions = Sessions::default();
+        sessions.bind(caller, &Value::Null, &args, "whoami");
+
+        let missing = hints.check_peer(pid, "whoami", &args, &mut |pids, _| {
+            assert!(hints.0.try_lock().is_ok());
+            assert_eq!(pids[0].as_u32(), pid);
+            Some(System::new().unwrap())
+        });
+        assert!(!missing.desktop);
+        let caller = missing.identify(&args, false, &mut |_, _| panic!("missing peer"));
+        assert_eq!(caller.bridge.unwrap().started, 0);
+        let rejected = sessions.bind(caller, &Value::Null, &args, "whoami");
+        assert!(rejected["session_error"].is_string());
+    }
+
+    #[test]
+    fn pid_hints_are_bounded_and_follow_the_fresh_parent_after_a_change() {
+        let hints = McpAncestry::default();
+        let pid = std::process::id();
+        let peer = Pid::from_u32(pid);
+        // A stale batch contains a PID that is no longer the parent.
+        let stale = Pid::from_u32(1);
+        hints.remember(vec![peer, stale]);
+        let args = json!({"clientInfo":{"name":"codex"}});
+        let checked = hints.check_peer(pid, "whoami", &args, &mut |pids, kind| {
+            assert_eq!(pids, [peer, stale]);
+            inspect(&[peer], kind)
+        });
+        let mut refreshed = Vec::new();
+        checked.identify(&args, false, &mut |pids, kind| {
+            refreshed.extend_from_slice(pids);
+            inspect(pids, kind)
+        });
+        assert!(!refreshed.is_empty());
+        assert!(!refreshed.contains(&stale));
+        assert_eq!(&hints.hints(peer)[1..], refreshed);
+
+        for i in 1..=MAX_BRIDGES {
+            hints.remember(vec![Pid::from_u32(pid.wrapping_add(i as u32)), peer]);
+        }
+        assert_eq!(hints.0.lock().unwrap().len(), MAX_BRIDGES);
+        assert_eq!(hints.hints(peer), [peer]);
+    }
+
     const fn bridge(pid: u32, started: u64) -> Caller {
         Caller {
             bridge: Some(McpPeer { pid, started }),
@@ -1003,7 +1133,12 @@ mod tests {
     fn local_cli_is_not_the_desktop_and_rejoins_the_same_parent() {
         use std::process::{Command, Stdio};
         let pid = std::process::id();
-        assert!(!is_desktop(pid));
+        let ancestry = McpAncestry::default();
+        assert!(
+            !ancestry
+                .check_peer(pid, "whoami", &Value::Null, &mut inspect)
+                .desktop
+        );
         let mut sessions = Sessions::default();
         let mut call = || {
             // Stand in for two short-lived CLI clients of the same shell.
@@ -1013,7 +1148,9 @@ mod tests {
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
-            let caller = Caller::identify(client.id(), &Value::Null, false, &mut inspect);
+            let caller = ancestry
+                .check_peer(client.id(), "whoami", &Value::Null, &mut inspect)
+                .identify(&Value::Null, false, &mut inspect);
             let (result, _) = sessions.resolve(caller, &Value::Null, &Value::Null, "whoami", None);
             assert!(client.wait().unwrap().success());
             result
