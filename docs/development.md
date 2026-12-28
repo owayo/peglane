@@ -65,7 +65,9 @@ For publication, `prepare-release` calculates `yy.m.counter` using Tokyo time, u
 
 After Release verifies the published assets, [Update Homebrew](../.github/workflows/homebrew.yml) downloads the Apple silicon PKG and checks it against the same tag’s `SHA256SUMS-<version>.txt`. It updates the version and SHA-256 in the [Cask](https://github.com/owayo/homebrew-peglane/blob/main/Casks/peglane.rb). The [tap’s CI](https://github.com/owayo/homebrew-peglane/actions/workflows/test.yml) then checks installation, daemon access and removal. A dry run skips publication.
 
-The `homebrew` environment allows only the `main` branch and holds the private key for write access to the tap. To retry the latest release without creating a new tag, run **Update Homebrew** on `main`. A matching version and checksum leave the Cask unchanged. A downgrade or a changed checksum for the same version fails the job. See [ADR 0022](adr/0022-homebrew-cask.md).
+Restrict the `homebrew` environment to `main` and store the tap’s write-enabled deploy key there as `HOMEBREW_TAP_KEY`. Release must [pass the secret by name](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow) even though Update Homebrew selects the environment.
+
+To retry the latest release without creating a new tag, run **Update Homebrew** on `main`. A matching version and checksum leave the Cask unchanged. A downgrade or a changed checksum for the same version fails the job. See [ADR 0022](adr/0022-homebrew-cask.md).
 
 ## Microsoft Store
 
