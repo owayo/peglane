@@ -319,6 +319,8 @@ jobs:
     uses: ./.github/workflows/homebrew.yml
     with:
       tag: ${{ needs.prepare-release.outputs.tag }}
+    secrets:
+      HOMEBREW_TAP_KEY: ${{ secrets.HOMEBREW_TAP_KEY }}
 
   store:
     name: Submit to Microsoft Store
