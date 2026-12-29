@@ -31,7 +31,7 @@ struct Task {
 enum Command {
     /// Show the daemon, peers and current session.
     Status,
-    /// List board cards.
+    /// List active card summaries. Use --column done for completed cards.
     Board {
         #[arg(long)]
         repo: Option<String>,
@@ -41,6 +41,12 @@ enum Command {
         mine: bool,
         #[arg(long)]
         to_me: bool,
+        /// Cards per page (1 to 100, default 50).
+        #[arg(long)]
+        limit: Option<u64>,
+        /// Pass the previous page's next_after value.
+        #[arg(long)]
+        after: Option<String>,
     },
     /// Show a card, thread and attachments.
     Show { card: String },
@@ -225,9 +231,11 @@ impl Command {
                 column,
                 mine,
                 to_me,
+                limit,
+                after,
             } => (
                 "board_list",
-                json!({"repo":repo, "column":column, "mine":mine, "to_me":to_me}),
+                json!({"repo":repo, "column":column, "mine":mine, "to_me":to_me,"limit":limit,"after":after}),
             ),
             Self::Show { card } => ("task_get", json!({"card":card})),
             Self::Claim {
@@ -399,6 +407,12 @@ mod tests {
     #[test]
     fn cli_contract() {
         Cli::command().debug_assert();
+        let page =
+            Cli::try_parse_from(["peglane", "board", "--limit", "10", "--after", "R1"]).unwrap();
+        assert_eq!(
+            page.command.request().unwrap(),
+            ("board_list", json!({"limit":10,"after":"R1"}))
+        );
         let args = Cli::try_parse_from([
             "peglane",
             "claim",

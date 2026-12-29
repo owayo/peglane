@@ -533,7 +533,7 @@ impl App {
         for holder in s.sessions.finish_refresh(&gone) {
             if let Some(id) = holder["run_id"].as_str() {
                 s.announced.remove(id);
-                s.last_reply.retain(|(run, _), _| run != id);
+                s.last_reply.remove(id);
             }
             if let Err(err) = s.expire(&holder) {
                 s.errors.insert("sessions".into(), err.to_string());

@@ -19,6 +19,7 @@ fn sandbox_node(node: &str) -> Result<(App, TempDir)> {
     let shared = Arc::new(Shared(Mutex::new(State {
         store,
         card_version: None,
+        observed: HashMap::new(),
         snapshot_reads: 0,
         settings,
         sessions: Sessions::default(),
@@ -143,7 +144,7 @@ fn busy_state_never_reports_an_empty_board_or_available_claim() -> Result<()> {
     thread::scope(|scope| -> Result<()> {
         let _held = app.shared.lock();
         let (tx, rx) = std::sync::mpsc::channel();
-        let methods = ["whoami", "board_list", "task_verify"];
+        let methods = ["whoami", "board_list", "inbox", "task_verify"];
         for method in methods {
             let app = &app;
             let tx = tx.clone();
@@ -635,6 +636,18 @@ fn desktop_snapshot_versions_are_local_to_the_daemon_and_unfiltered_board() -> R
     Ok(())
 }
 
+impl State {
+    fn desktop_at(&mut self, p: &Value, peers: &[Peer], now: DateTime<Utc>) -> Result<Value> {
+        let (result, version) = self
+            .prepare_board("snapshot", p, &Value::Null, peers, now)?
+            .read(None)?;
+        if let Some(version) = version {
+            self.remember(version);
+        }
+        Ok(result)
+    }
+}
+
 #[test]
 fn desktop_snapshot_expires_done_cards_only_after_thirty_days() -> Result<()> {
     let (app, _dir) = sandbox()?;
@@ -645,7 +658,7 @@ fn desktop_snapshot_expires_done_cards_only_after_thirty_days() -> Result<()> {
         json!({"op":"create","at":done.to_rfc3339(),
         "fields":{"kind":"request","status":"done"}}),
     )?;
-    let mut poll = |p: &Value, at| state.snapshot("snapshot", p, &Value::Null, &[], at);
+    let mut poll = |p: &Value, at| state.desktop_at(p, &[], at);
     let first = poll(&json!({}), done)?;
     assert_eq!(first["cards"][0]["status"], "done");
     let params = json!({"cards_version":first["cards_version"]});
@@ -679,7 +692,7 @@ fn desktop_snapshot_tracks_local_sessions_and_online_peers_without_card_writes()
             address: String::new(),
             online,
         };
-        let response = state.snapshot("snapshot", &request, &Value::Null, &[peer], Utc::now())?;
+        let response = state.desktop_at(&request, &[peer], Utc::now())?;
         request["cards_version"] = response["cards_version"].clone();
         Ok(response)
     };
@@ -1015,6 +1028,37 @@ fn first_hook_rebinds_the_local_holder_by_run() -> Result<()> {
 }
 
 #[test]
+fn filtered_lists_and_empty_inbox_skip_the_full_board() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let me = actor("owner");
+    let other = actor("other");
+    let params = json!({"card":"org/repo#1","github_state":authored(1)});
+    app.claim(&params, &me, false)?;
+    let candidates = |method: &str, p: &Value, actor: &Value| -> Result<usize> {
+        let board = app
+            .shared
+            .lock()
+            .prepare_board(method, p, actor, &[], Utc::now())?;
+        let (reader, data) = board.data.unwrap();
+        Ok(data.candidates(reader)?.len())
+    };
+    assert_eq!(candidates("inbox", &json!({}), &other)?, 0);
+    assert_eq!(candidates("board_list", &json!({"mine":true}), &other)?, 0);
+    assert_eq!(candidates("board_list", &json!({"mine":true}), &me)?, 1);
+    let inbox = app.snapshot("inbox", &json!({}), &other)?;
+    assert_eq!(inbox["cards"], json!([]));
+    for filter in [
+        json!({"mine":true}),
+        json!({"column":"doing"}),
+        json!({"to_me":true}),
+    ] {
+        let list = app.snapshot("board_list", &filter, &me)?;
+        assert_eq!(list["cards"][0]["id"], "gh:org/repo#1");
+    }
+    Ok(())
+}
+
+#[test]
 fn idle_session_skips_unrelated_cards() -> Result<()> {
     let (app, _dir) = sandbox()?;
     app.shared.lock().store.append_many((1..=1000).map(|n| {
@@ -1058,7 +1102,12 @@ fn quiet_hooks_keep_state_and_clear_only_the_ended_runs_history() -> Result<()> 
     {
         let mut s = app.shared.lock();
         for id in [run.as_str(), "other"] {
-            s.last_reply.insert((id.into(), "R1".into()), json!("seen"));
+            s.last_reply
+                .entry(id.into())
+                .or_default()
+                .lock()
+                .unwrap()
+                .insert("R1".into(), json!("seen"));
         }
         s.announced.insert("other".into(), HashSet::new());
     }
@@ -1078,7 +1127,7 @@ fn quiet_hooks_keep_state_and_clear_only_the_ended_runs_history() -> Result<()> 
     assert!(!s.announced.contains_key(&run));
     assert!(s.announced.contains_key("other"));
     assert_eq!(s.last_reply.len(), 1);
-    assert!(s.last_reply.contains_key(&("other".into(), "R1".into())));
+    assert!(s.last_reply.contains_key("other"));
     Ok(())
 }
 
@@ -2120,13 +2169,18 @@ fn hook_reads_only_requests_and_conflicts_and_matches_the_board() -> Result<()> 
     let check = |s: &mut State, actor: &Value, expected: usize| -> Result<()> {
         let before = s.snapshot_reads;
         let start = json!({"event":"SessionStart"});
-        let hook = s.snapshot("hook", &start, actor, &[], Utc::now())?;
+        let hook = s.hook(&start, actor, Utc::now())?;
         assert_eq!(
             s.snapshot_reads, before,
             "hook must not read the full board"
         );
-        let board = s.snapshot("board_list", &json!({}), actor, &[], Utc::now())?;
-        let cards = board["cards"].as_array().unwrap();
+        // Compare with every visible card, including those beyond the first page.
+        let cards: Vec<_> = s
+            .store
+            .cards()?
+            .into_iter()
+            .filter_map(|c| visible(c, actor))
+            .collect();
         let ids: Vec<_> = cards
             .iter()
             .filter(|c| {
@@ -2143,13 +2197,7 @@ fn hook_reads_only_requests_and_conflicts_and_matches_the_board() -> Result<()> 
             hook["conflict"],
             cards.iter().any(|c| peglane_core::in_conflict(c, actor))
         );
-        let next = s.snapshot(
-            "hook",
-            &json!({"event":"UserPromptSubmit"}),
-            actor,
-            &[],
-            Utc::now(),
-        )?;
+        let next = s.hook(&json!({"event":"UserPromptSubmit"}), actor, Utc::now())?;
         assert_eq!(next["requests"], json!([]));
         assert_eq!(next["conflict"], hook["conflict"]);
         Ok(())
@@ -2289,7 +2337,7 @@ fn holder_presence_matches_detail_order_and_is_scoped_to_each_response() -> Resu
             address: String::new(),
             online: id == "three" || online,
         });
-        let response = state.snapshot("snapshot", &json!({}), &Value::Null, &peers, Utc::now())?;
+        let response = state.desktop_at(&json!({}), &peers, Utc::now())?;
         let cards = &response["cards"];
         assert_eq!(cards.as_array().unwrap().len(), 4);
         for c in cards.as_array().unwrap() {
@@ -2313,5 +2361,162 @@ fn holder_presence_matches_detail_order_and_is_scoped_to_each_response() -> Resu
     check(&mut state, false)?;
     state.remote.get_mut("two").unwrap()[0]["branch"] = json!("updated");
     assert_eq!(check(&mut state, true)?, "updated");
+    Ok(())
+}
+
+#[test]
+fn board_summaries_count_attachments_only_after_handoff_visibility() -> Result<()> {
+    let (app, dir) = sandbox()?;
+    let (owner, viewer) = (actor("owner"), actor("viewer"));
+    let args = json!({"card":"org/repo#1","github_state":authored(1)});
+    let grant = app.claim(&args, &owner, false)?;
+    let file = dir.path().join("sample");
+    fs::write(&file, "sample")?;
+    app.task(
+        "task_handoff",
+        &json!({"card":grant["card"],"note":"pending","to":{}}),
+        &owner,
+        false,
+    )?;
+    app.task(
+        "attachment_add",
+        &json!({"card":grant["card"],"path":file}),
+        &owner,
+        false,
+    )?;
+    let summary = |actor| -> Result<Value> {
+        Ok(app.snapshot("board_list", &json!({}), actor)?["cards"][0].take())
+    };
+    assert_eq!(summary(&owner)?["attachment_count"], 1);
+    let pending = summary(&viewer)?;
+    assert_eq!(pending["attachment_count"], 0);
+    assert!(pending.get("handoff").is_none());
+    assert!(pending.get("attachments").is_none());
+    let c = app.shared.lock().card(&args)?;
+    app.task(
+        "approve",
+        &json!({"card":grant["card"],"owner":c["stamp"],"approval_hash":c["approval_hash"]}),
+        &owner,
+        true,
+    )?;
+    assert_eq!(summary(&viewer)?["attachment_count"], 1);
+    Ok(())
+}
+
+#[test]
+fn board_pages_count_only_visible_cards_and_keep_details_out_of_the_list() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let owner = actor("owner");
+    let other = actor("other");
+    let list = |args: Value| app.snapshot("board_list", &args, &owner);
+    let id = "gh:org/repo#1";
+    let claim = app.claim(
+        &json!({"card":id,"github_state":authored(1)}),
+        &owner,
+        false,
+    )?;
+    app.task(
+        "task_update",
+        &json!({"card":id,"note":"details only"}),
+        &owner,
+        false,
+    )?;
+    app.create(&json!({"title":"private","to":{}}), &other, false)?;
+    {
+        let mut state = app.shared.lock();
+        for (id, status) in [("R1", "done"), ("R2", "todo"), ("R3", "todo")] {
+            state.store.append(
+                id,
+                json!({"op":"create","at":now(),
+                "fields":{"kind":"request","title":id,"status":status,"approved":true}}),
+            )?;
+        }
+    }
+    let first = list(json!({"limit":2}))?;
+    assert_eq!(
+        first["counts"],
+        json!({"done":1,"doing":1,"todo":2,"review":0})
+    );
+    assert_eq!(first["cards"].as_array().unwrap().len(), 2);
+    assert_eq!(first["next_after"], "R3");
+    let last = list(json!({"limit":2,"after":first["next_after"]}))?;
+    assert_eq!(last["counts"], first["counts"]);
+    assert!(last.get("next_after").is_none());
+    let card = &last["cards"][0];
+    assert_eq!(card["id"], id);
+    assert_eq!(card["mine"], true);
+    assert_eq!(card["holder"]["session"], "owner");
+    assert_eq!(card["generation"], claim["generation"]);
+    assert!(card["conflict"].is_boolean());
+    assert!(card["holder"].get("cwd").is_none());
+    for field in ["body", "thread", "attachments", "previous"] {
+        assert!(card.get(field).is_none());
+    }
+    let detail = app.task("task_get", &json!({"card":id}), &owner, false)?;
+    let entries = detail["card"]["thread"].as_array().unwrap();
+    assert_eq!(entries.last().unwrap()["note"], "details only");
+    assert_eq!(card["thread_count"], entries.len());
+    assert_eq!(list(json!({"column":"done"}))?["cards"][0]["id"], "R1");
+    assert_eq!(board(&app)?.len(), 5);
+    for bad in [json!({"limit":0}), json!({"limit":101}), json!({"after":7})] {
+        assert!(list(bad).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn pinned_board_allows_verification_and_keeps_one_revision() -> Result<()> {
+    for method in ["board_list", "snapshot"] {
+        let (app, _dir) = sandbox()?;
+        let owner = actor("owner");
+        let id = "gh:org/repo#1";
+        let claim = app.claim(
+            &json!({"card":id,"github_state":authored(1)}),
+            &owner,
+            false,
+        )?;
+        let args = json!({"card":id,"generation":claim["generation"]});
+        let other = actor("other");
+        let before = app.snapshot(method, &json!({}), &other)?;
+        let old = thread::scope(|scope| -> Result<Value> {
+            let (pinned, ready) = std::sync::mpsc::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let a = &app;
+            let viewer = &other;
+            let reader = scope.spawn(move || {
+                a.snapshot_with(method, &json!({}), viewer, &StatusTrace::default(), || {
+                    pinned.send(()).unwrap();
+                    let _ = wait.recv_timeout(Duration::from_secs(15));
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(15))?;
+            assert_eq!(app.snapshot("whoami", &json!({}), &owner)?["ok"], true);
+            assert_eq!(app.task("task_verify", &args, &owner, false)?["ok"], true);
+            {
+                let mut state = app.shared.lock();
+                state
+                    .store
+                    .append(id, json!({"op":"patch","fields":{"title":"changed"}}))?;
+                state.store.append(
+                    "R2",
+                    json!({"op":"create","fields":{
+                    "title":"added","kind":"request","approved":true,"status":"todo"}}),
+                )?;
+                state.sessions.restore(&owner);
+            }
+            resume.send(())?;
+            reader.join().unwrap()
+        })?;
+        assert_eq!(old["cards"], before["cards"]);
+        assert_eq!(old["cards"][0]["holder"]["session"], "owner");
+        let new = app.snapshot(
+            method,
+            &json!({"cards_version":old["cards_version"]}),
+            &other,
+        )?;
+        assert_eq!(new["cards"].as_array().unwrap().len(), 2);
+        assert_eq!(new["cards"][1]["title"], "changed");
+        assert_eq!(new["cards"][1]["holder"]["state"], "active");
+    }
     Ok(())
 }

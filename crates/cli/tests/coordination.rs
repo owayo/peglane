@@ -270,10 +270,14 @@ impl Mcp {
     fn call(&mut self, name: &str, arguments: Value) -> Value {
         let reply = self.rpc("tools/call", json!({"name":name, "arguments":arguments}));
         assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
-        let result = &reply["result"]["structuredContent"];
+        let result = if name == "board_list" {
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        } else {
+            reply["result"]["structuredContent"].clone()
+        };
         assert_eq!(result["ok"], true, "{name}: {reply}");
         assert_eq!(result["external_input"], true);
-        result.clone()
+        result
     }
 }
 

@@ -48,16 +48,19 @@ struct CardVersion {
     expires: DateTime<Utc>,
 }
 
+type Replies = HashMap<String, Value>;
+
 struct State {
     store: Store,
     card_version: Option<CardVersion>,
+    observed: HashMap<String, (u64, Value)>,
     #[cfg(test)]
     snapshot_reads: usize,
     ballots: Ballots,
     sessions: Sessions,
     remote: HashMap<String, Vec<Value>>,
     announced: HashMap<String, HashSet<String>>,
-    last_reply: HashMap<(String, String), Value>,
+    last_reply: HashMap<String, Arc<Mutex<Replies>>>,
     settings: Value,
     paused: bool,
     errors: HashMap<String, String>,
@@ -72,23 +75,27 @@ impl Shared {
     /// A blocked writer must not make a check look like an empty board or an
     /// available claim. Only short observations have this wait limit.
     fn request_lock(&self, method: &str) -> Result<MutexGuard<'_, State>> {
-        if !matches!(method, "whoami" | "board_list" | "task_verify") {
+        if !matches!(method, "whoami" | "board_list" | "inbox" | "task_verify") {
             return Ok(self.lock());
         }
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let mut backoff = Duration::from_millis(1);
-        loop {
-            match self.0.try_lock() {
-                Ok(state) => return Ok(state),
-                Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
-                Err(TryLockError::WouldBlock) => {}
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                bail!("Board state is busy. Ownership is unknown. Retry before proceeding.");
-            };
-            thread::sleep(backoff.min(remaining));
-            backoff = (backoff * 2).min(Duration::from_millis(16));
+        bounded_lock(&self.0)
+    }
+}
+
+fn bounded_lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        match mutex.try_lock() {
+            Ok(state) => return Ok(state),
+            Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
         }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            bail!("Board state is busy. Ownership is unknown. Retry before proceeding.");
+        };
+        thread::sleep(backoff.min(remaining));
+        backoff = (backoff * 2).min(Duration::from_millis(16));
     }
 }
 
@@ -134,7 +141,7 @@ fn index_sessions<'a>(sessions: impl Iterator<Item = &'a Value>) -> SessionIndex
 // Keep each peer's presence scoped to its sender, even for inconsistent remote rows.
 struct HolderSessions<'a> {
     local: &'a Value,
-    sessions: &'a Sessions,
+    sessions: &'a [Value],
     remote: &'a HashMap<String, Vec<Value>>,
     nodes: HashMap<&'a str, Option<SessionIndex<'a>>>,
 }
@@ -142,7 +149,7 @@ struct HolderSessions<'a> {
 impl<'a> HolderSessions<'a> {
     fn new(
         local: &'a Value,
-        sessions: &'a Sessions,
+        sessions: &'a [Value],
         remote: &'a HashMap<String, Vec<Value>>,
         peers: &'a [Peer],
     ) -> Self {
@@ -257,7 +264,18 @@ impl State {
                 && let Some(id) = h["run_id"].as_str()
             {
                 self.store.end_run(id)?;
+                self.observed.remove(id);
             }
+            return Ok(());
+        }
+        // A delayed replay can change a claim without a new hook. Only reuse
+        // an observation while both the board and this actor are unchanged.
+        let run = h["run_id"].as_str();
+        let revision = self.store.card_revision();
+        if let Some((seen, actor)) = run.and_then(|id| self.observed.get(id))
+            && *seen == revision
+            && actor == h
+        {
             return Ok(());
         }
         for c in self.store.rebind_candidates(h)? {
@@ -297,6 +315,15 @@ impl State {
             {
                 self.write(&c, h, json!({"op":"rebind","holder":h}))?;
             }
+        }
+        if let Some(id) = run
+            && revision == self.store.card_revision()
+        {
+            // Bound memory even if processes disappear without a SessionEnd.
+            if self.observed.len() >= 128 {
+                self.observed.clear();
+            }
+            self.observed.insert(id.to_owned(), (revision, h.clone()));
         }
         Ok(())
     }
@@ -376,11 +403,38 @@ impl App {
         actor: &Value,
         trace: &StatusTrace,
     ) -> Result<Value> {
+        self.snapshot_with(method, p, actor, trace, || {})
+    }
+
+    fn snapshot_with(
+        &self,
+        method: &str,
+        p: &Value,
+        actor: &Value,
+        trace: &StatusTrace,
+        after_pin: impl FnOnce(),
+    ) -> Result<Value> {
         trace.mark(StatusStage::ReadingPeers);
         let net = self.net();
         let peers = net.peers();
         let mut warnings = net.warnings();
         trace.mark(StatusStage::WaitingForSnapshot);
+        // Wait for another inbox of the same run outside the board lock.
+        // Ending a run detaches its map, including any late marks.
+        let replies = if method == "inbox" {
+            let run = actor["run_id"].as_str().unwrap_or_default();
+            Some(
+                self.shared
+                    .request_lock(method)?
+                    .last_reply
+                    .entry(run.to_owned())
+                    .or_default()
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        let mut unread = replies.as_deref().map(bounded_lock).transpose()?;
         let mut s = self.shared.request_lock(method)?;
         trace.mark(StatusStage::SnapshotLocked);
         warnings.extend(s.errors.values().cloned());
@@ -398,18 +452,28 @@ impl App {
             let run = actor["run_id"].as_str().context("Missing run")?;
             if p["event"] == "SessionEnd" {
                 s.announced.remove(run);
-                s.last_reply.retain(|(r, _), _| r != run);
+                s.last_reply.remove(run);
             }
             return Ok(json!({"ok":true,"requests":[]}));
         }
-        let mut result = s.snapshot(method, p, actor, &peers, Utc::now())?;
+        if method == "hook" {
+            return s.hook(p, actor, Utc::now());
+        }
+        let mut board = s.prepare_board(method, p, actor, &peers, Utc::now())?;
         if method == "snapshot" {
-            result["settings"] = s.settings.clone();
+            board.result["settings"] = s.settings.clone();
+            board.result["peers"] = json!(peers);
+            board.result["paused"] = json!(s.paused);
+            board.result["warnings"] = json!(warnings);
+        }
+        drop(s);
+        after_pin();
+        let (mut result, version) = board.read(unread.as_deref_mut())?;
+        if let Some(version) = version {
+            self.shared.lock().remember(version);
+        }
+        if method == "snapshot" {
             result["github"] = self.github.status();
-            result["peers"] = json!(peers);
-            result["paused"] = json!(s.paused);
-            result["warnings"] = json!(warnings);
-            drop(s);
             let folders = result["settings"]
                 .as_object_mut()
                 .unwrap()
@@ -421,15 +485,196 @@ impl App {
     }
 }
 
+/// Pagination follows the store's ID order. Count visible matches across all
+/// pages, including recent completions omitted from the default listing.
+struct BoardPage<'a> {
+    after: &'a str,
+    limit: usize,
+    include_done: bool,
+    counts: Value,
+    more: bool,
+}
+
+impl<'a> BoardPage<'a> {
+    fn new(args: &'a Value) -> Result<Self> {
+        let limit = match args.get("limit") {
+            Some(n) => n
+                .as_u64()
+                .filter(|n| (1..=100).contains(n))
+                .context("Expected a limit from 1 to 100")?,
+            None => 50,
+        };
+        let after = match args.get("after") {
+            Some(id) => id
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .context("Expected a card ID")?,
+            None => "",
+        };
+        Ok(Self {
+            after,
+            limit: limit as usize,
+            include_done: args["column"] == "done",
+            counts: json!({"todo":0,"doing":0,"review":0,"done":0}),
+            more: false,
+        })
+    }
+
+    fn includes(&mut self, card: &Value, returned: usize) -> bool {
+        if let Some(column) = card["status"].as_str()
+            && let Some(n) = self.counts.get_mut(column)
+        {
+            *n = json!(n.as_u64().unwrap() + 1);
+        }
+        if (!self.include_done && card["status"] == "done")
+            || card["id"].as_str().unwrap_or_default() <= self.after
+        {
+            return false;
+        }
+        if returned == self.limit {
+            self.more = true;
+            return false;
+        }
+        true
+    }
+}
+
+// Only project cards after visible() has removed pending handoff attachments.
+fn list_card(mut card: Value) -> Value {
+    let count = |v: &Value| v.as_array().map_or(0, Vec::len);
+    card["thread_count"] = json!(count(&card["thread"]));
+    card["attachment_count"] = json!(count(&card["attachments"]));
+    card["conflict"] = json!(card["conflict"] == true);
+    if let Some(holder) = card["holder"].as_object_mut() {
+        holder.retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "node" | "node_id" | "provider" | "session" | "state" | "branch" | "display_name"
+            )
+        });
+    }
+    card.as_object_mut().unwrap().retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "id" | "kind"
+                | "status"
+                | "title"
+                | "repo"
+                | "number"
+                | "url"
+                | "labels"
+                | "pr"
+                | "pr_repo"
+                | "generation"
+                | "updated_at"
+                | "mine"
+                | "approved"
+                | "conflict"
+                | "pr_conflict"
+                | "to"
+                | "holder"
+                | "thread_count"
+                | "attachment_count"
+        )
+    });
+    card
+}
+
+// Capture the live data at the same instant as the WAL read. A desktop
+// cache hit needs neither a connection nor a copy of remote presence.
+struct BoardRead<'a> {
+    result: Value,
+    data: Option<(peglane_core::BoardSnapshot, BoardData<'a>)>,
+}
+
+struct BoardData<'a> {
+    method: &'a str,
+    p: &'a Value,
+    actor: &'a Value,
+    peers: &'a [Peer],
+    now: DateTime<Utc>,
+    node_id: Value,
+    sessions: Vec<Value>,
+    remote: HashMap<String, Vec<Value>>,
+    next_version: Option<CardVersion>,
+    page: Option<BoardPage<'a>>,
+}
+
+fn retained(
+    c: &Value,
+    feeds: &HashSet<String>,
+    now: DateTime<Utc>,
+    next_version: Option<&mut CardVersion>,
+) -> bool {
+    if c["kind"] == "sync"
+        || c["status"] == "todo"
+            && c["created_feed"]
+                .as_str()
+                .is_some_and(|login| c["created_hidden"] == true || !feeds.contains(login))
+    {
+        return false;
+    }
+    if c["status"] == "done"
+        && let Some(expires) = c["updated_at"]
+            .as_str()
+            .and_then(|t| t.parse::<DateTime<Utc>>().ok())
+            .and_then(|t| t.checked_add_signed(DONE_RETENTION))
+    {
+        if now > expires {
+            return false;
+        }
+        if let Some(version) = next_version {
+            version.expires = version.expires.min(expires);
+        }
+    }
+
+    true
+}
+
 impl State {
-    fn snapshot(
+    fn hook(&mut self, p: &Value, actor: &Value, now: DateTime<Utc>) -> Result<Value> {
+        let run = actor["run_id"].as_str().context("Missing run")?;
+        let stored = self.store.hook_candidates()?;
+        let feeds = sync::created_feeds(&stored, self.settings["node_id"].as_str().unwrap());
+        let cards: Vec<_> = stored
+            .into_iter()
+            .filter(|c| retained(c, &feeds, now, None))
+            .filter_map(|c| visible(c, actor))
+            .collect();
+        let seen = self.announced.entry(run.into()).or_default();
+        if p["event"] == "SessionStart" {
+            seen.clear();
+        }
+        let ids: Vec<_> = cards
+            .iter()
+            .filter(|c| {
+                c["kind"] == "request"
+                    && c["status"] == "todo"
+                    && c["approved"] == true
+                    && addressed(&c["to"], actor)
+            })
+            .filter_map(|c| c["id"].as_str())
+            .filter(|id| seen.insert((*id).to_owned()))
+            .collect();
+        let conflict = cards.iter().any(|c| peglane_core::in_conflict(c, actor));
+        Ok(json!({"ok":true,"requests":ids,"conflict":conflict}))
+    }
+
+    fn remember(&mut self, version: CardVersion) {
+        // Presence and expiry are revalidated on every cache hit.
+        if version.revision == self.store.card_revision() {
+            self.card_version = Some(version);
+        }
+    }
+
+    fn prepare_board<'a>(
         &mut self,
-        method: &str,
-        p: &Value,
-        actor: &Value,
-        peers: &[Peer],
+        method: &'a str,
+        p: &'a Value,
+        actor: &'a Value,
+        peers: &'a [Peer],
         now: DateTime<Utc>,
-    ) -> Result<Value> {
+    ) -> Result<BoardRead<'a>> {
         let desktop = method == "snapshot";
         let mut result = json!({"ok":true,"external_input":true});
         let mut next_version = None;
@@ -458,7 +703,7 @@ impl State {
                 if let Some(v) = previous {
                     result["cards_version"] = json!(v.id);
                     if p["cards_version"] == v.id {
-                        return Ok(result);
+                        return Ok(BoardRead { result, data: None });
                     }
                 } else {
                     let id = uuid::Uuid::new_v4().to_string();
@@ -475,41 +720,67 @@ impl State {
                 }
             }
         }
-        let mut cards = vec![];
-        let stored = if method == "hook" {
-            self.store.hook_candidates()?
-        } else if let Some(repo) = p["repo"].as_str().filter(|repo| !repo.is_empty()) {
-            self.store.repo_cards(repo, true)?
-        } else {
-            #[cfg(test)]
-            {
-                self.snapshot_reads += 1;
-            }
-            self.store.cards()?
+
+        let page = (method == "board_list")
+            .then(|| BoardPage::new(p))
+            .transpose()?;
+        #[cfg(test)]
+        if desktop {
+            self.snapshot_reads += 1;
+        }
+        Ok(BoardRead {
+            result,
+            data: Some((
+                self.store.board_snapshot()?,
+                BoardData {
+                    method,
+                    p,
+                    actor,
+                    peers,
+                    now,
+                    node_id: self.settings["node_id"].clone(),
+                    sessions: self.sessions.list(),
+                    remote: self.remote.clone(),
+                    next_version,
+                    page,
+                },
+            )),
+        })
+    }
+}
+
+impl BoardData<'_> {
+    fn candidates(&self, reader: peglane_core::BoardSnapshot) -> Result<Vec<Value>> {
+        reader.cards(self.actor, self.p, self.method == "inbox")
+    }
+}
+
+impl BoardRead<'_> {
+    fn read(self, mut unread: Option<&mut Replies>) -> Result<(Value, Option<CardVersion>)> {
+        let mut result = self.result;
+        let Some((reader, data)) = self.data else {
+            return Ok((result, None));
         };
-        let feeds = sync::created_feeds(&stored, self.settings["node_id"].as_str().unwrap());
+        let stored = data.candidates(reader)?;
+        let BoardData {
+            method,
+            p,
+            actor,
+            peers,
+            now,
+            node_id,
+            sessions,
+            remote,
+            mut next_version,
+            mut page,
+        } = data;
+        let desktop = method == "snapshot";
+        let feeds = sync::created_feeds(&stored, node_id.as_str().unwrap());
         let mut holders = None;
+        let mut cards = vec![];
         for mut c in stored {
-            if c["kind"] == "sync"
-                || c["status"] == "todo"
-                    && c["created_feed"]
-                        .as_str()
-                        .is_some_and(|login| c["created_hidden"] == true || !feeds.contains(login))
-            {
+            if !retained(&c, &feeds, now, next_version.as_mut()) {
                 continue;
-            }
-            if c["status"] == "done"
-                && let Some(expires) = c["updated_at"]
-                    .as_str()
-                    .and_then(|t| t.parse::<DateTime<Utc>>().ok())
-                    .and_then(|t| t.checked_add_signed(DONE_RETENTION))
-            {
-                if now > expires {
-                    continue;
-                }
-                if let Some(version) = &mut next_version {
-                    version.expires = version.expires.min(expires);
-                }
             }
             if !desktop {
                 let Some(filtered) = visible(c, actor) else {
@@ -534,7 +805,12 @@ impl State {
             {
                 continue;
             }
-            if method == "inbox" {
+            if let Some(page) = &mut page
+                && !page.includes(&c, cards.len())
+            {
+                continue;
+            }
+            if let Some(replies) = unread.as_deref_mut() {
                 if mine && c["pr_conflict"] == true {
                     c["coordinate_pr"] = json!(peglane_core::coordination::linked_pr(&c));
                 }
@@ -544,7 +820,7 @@ impl State {
                     && mine_to;
                 let handoff =
                     c["handoff"]["approved"] == true && addressed(&c["handoff"]["to"], actor);
-                let mut unread = false;
+                let mut unread_reply = false;
                 if mine || same(actor, &c["creator"]) {
                     let legacy_name = display(actor);
                     if let Some(entry) = c["thread"].as_array().and_then(|t| {
@@ -556,63 +832,35 @@ impl State {
                                 }
                         })
                     }) {
-                        let key = (
-                            actor["run_id"].as_str().unwrap_or_default().to_string(),
-                            c["id"].to_string(),
-                        );
-                        unread = self.last_reply.get(&key) != Some(entry);
-                        if unread {
-                            self.last_reply.insert(key, entry.clone());
+                        let key = c["id"].to_string();
+                        unread_reply = replies.get(&key) != Some(entry);
+                        if unread_reply {
+                            replies.insert(key, entry.clone());
                         }
                     }
                 }
-                if !(incoming || handoff || unread || peglane_core::in_conflict(&c, actor)) {
+                if !(incoming || handoff || unread_reply || peglane_core::in_conflict(&c, actor)) {
                     continue;
                 }
             }
-            if method != "hook" {
-                if c["holder"].is_object() {
-                    holders
-                        .get_or_insert_with(|| {
-                            HolderSessions::new(
-                                &self.settings["node_id"],
-                                &self.sessions,
-                                &self.remote,
-                                peers,
-                            )
-                        })
-                        .decorate(&mut c["holder"]);
-                }
-                c["mine"] = json!(mine);
-                c.as_object_mut().unwrap().remove("previous");
+            if c["holder"].is_object() {
+                holders
+                    .get_or_insert_with(|| HolderSessions::new(&node_id, &sessions, &remote, peers))
+                    .decorate(&mut c["holder"]);
             }
-            cards.push(c);
+            c["mine"] = json!(mine);
+            c.as_object_mut().unwrap().remove("previous");
+            cards.push(if page.is_some() { list_card(c) } else { c });
         }
-        if method == "hook" {
-            let run = actor["run_id"].as_str().context("Missing run")?;
-            let seen = self.announced.entry(run.into()).or_default();
-            if p["event"] == "SessionStart" {
-                seen.clear();
+        if let Some(page) = page {
+            result["counts"] = page.counts;
+            if page.more {
+                result["next_after"] = cards.last().unwrap()["id"].clone();
             }
-            let ids: Vec<_> = cards
-                .iter()
-                .filter(|c| {
-                    c["kind"] == "request"
-                        && c["status"] == "todo"
-                        && c["approved"] == true
-                        && addressed(&c["to"], actor)
-                })
-                .filter_map(|c| c["id"].as_str())
-                .filter(|id| seen.insert((*id).to_owned()))
-                .collect();
-            let conflict = cards.iter().any(|c| peglane_core::in_conflict(c, actor));
-            return Ok(json!({"ok":true,"requests":ids,"conflict":conflict}));
         }
         result["cards"] = Value::Array(cards);
-        if next_version.is_some() {
-            self.card_version = next_version;
-        }
-        Ok(result)
+
+        Ok((result, next_version))
     }
 }
 
@@ -850,6 +1098,7 @@ pub fn run() -> Result<()> {
     let shared = Arc::new(Shared(Mutex::new(State {
         store,
         card_version: None,
+        observed: HashMap::new(),
         #[cfg(test)]
         snapshot_reads: 0,
         sessions,
