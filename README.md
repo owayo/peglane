@@ -269,6 +269,8 @@ When you reclaim a released issue, Peglane checks a previously linked PR if GitH
 
 Stop if verification fails. A claim survives an agent exit. Resume the conversation, or use `peglane claim "owner/repo#12" --resume` in the same folder on the same computer for an interrupted claim.
 
+The `Stop` hook records the session state without waiting for Git. The displayed branch and repository can lag briefly. A late result cannot replace newer information or reopen an ended session.
+
 When a hook reports `SessionEnd`, Peglane remembers that the run ended on this computer. Restarting the daemon keeps its claims available to resume even if the parent process is still open.
 
 When you release a claim from the card details or drag it to **To do**, check the holder. If sync changes the claim while you are confirming, review the new holder and confirm again.

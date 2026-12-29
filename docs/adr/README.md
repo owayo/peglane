@@ -32,5 +32,6 @@
 | 0028 | [Return visible board summaries in ID order](0028-agent-board-pages.md) | Accepted |
 | 0029 | [Pin a board read before releasing live state](0029-pinned-board-reads.md) | Accepted |
 | 0030 | [Run MCP reads concurrently after registration](0030-concurrent-mcp-reads.md) | Accepted |
+| 0031 | [Refresh the worktree asynchronously on Stop](0031-stop-worktree-refresh.md) | Accepted |
 
 [Development guide](../development.md)
