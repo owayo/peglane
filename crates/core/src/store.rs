@@ -49,6 +49,10 @@ fn destination_match(path: &str) -> String {
     )
 }
 
+fn destination_args(actor: &Value) -> [Option<&str>; 4] {
+    ["node", "node_id", "os", "provider"].map(|k| actor[k].as_str())
+}
+
 const HELD_IDS: &str = "SELECT id FROM cards
     WHERE json_extract(value, '$.holder.node_id') IS ?
       AND json_extract(value, '$.holder.session') = ?
@@ -62,7 +66,7 @@ fn list_query<'a>(
     inbox: bool,
 ) -> Option<(String, Vec<Option<&'a str>>)> {
     let identity = ["node_id", "session", "provider"].map(|k| actor[k].as_str());
-    let destination = ["node", "node_id", "os", "provider"].map(|k| actor[k].as_str());
+    let destination = destination_args(actor);
     let mut queries = Vec::new();
     let mut args = Vec::new();
     if filters["mine"] == true {
@@ -90,7 +94,7 @@ fn list_query<'a>(
                          AND json_extract(other.value, '$.session') = ?
                          AND json_extract(other.value, '$.provider') IS ?
                    )
-             UNION ALL SELECT id FROM cards INDEXED BY pending_requests
+             UNION ALL SELECT id FROM cards INDEXED BY pending_destinations
                  WHERE json_extract(value, '$.kind') = 'request'
                    AND json_extract(value, '$.status') = 'todo'
                    AND json_extract(value, '$.approved') = 1 AND {}
@@ -156,22 +160,27 @@ const PR_CARDS: &str = "
 
 // Resolve links at read time: a change to a different card can create or
 // remove a conflict. Feed selectors are needed by the normal visibility check.
-const HOOK_CARDS: &str = "
+fn hook_cards() -> String {
+    format!(
+        "
     SELECT value FROM current_cards WHERE id IN (
-        SELECT id FROM cards INDEXED BY pending_requests
+        SELECT id FROM cards INDEXED BY pending_destinations
          WHERE json_extract(value, '$.kind') = 'request'
            AND json_extract(value, '$.status') = 'todo'
-           AND json_extract(value, '$.approved') = 1
+           AND json_extract(value, '$.approved') = 1 AND {}
         UNION ALL
         SELECT id FROM cards WHERE json_extract(value, '$.conflict') = 1
         UNION ALL
-        SELECT a.id FROM linked_cards a WHERE a.pr IS NOT NULL AND EXISTS (
-            SELECT 1 FROM linked_cards b WHERE b.pr = a.pr AND b.actor <> a.actor
-        )
+        SELECT a.id FROM linked_cards a
+        WHERE a.id IN (SELECT id FROM cards INDEXED BY held_pr WHERE {HELD_PR} IS NOT NULL)
+          AND EXISTS (SELECT 1 FROM linked_cards b WHERE b.pr = a.pr AND b.actor <> a.actor)
         UNION ALL
         SELECT id FROM cards WHERE json_extract(value, '$.kind') = 'sync'
             AND json_extract(value, '$.created_feed') IS NOT NULL
-    ) ORDER BY id";
+    ) ORDER BY id",
+        destination_match("$.to")
+    )
+}
 
 // Keep each holder lookup on a two-column index. UNION deduplicates
 // matches across run, session, creator and losing claims.
@@ -415,10 +424,6 @@ impl Store {
              CREATE INDEX IF NOT EXISTS card_repo ON cards (
                 json_extract(value, '$.repo') COLLATE NOCASE, id
              ) WHERE json_extract(value, '$.repo') IS NOT NULL;
-             CREATE INDEX IF NOT EXISTS pending_requests ON cards (id)
-                WHERE json_extract(value, '$.kind') = 'request'
-                  AND json_extract(value, '$.status') = 'todo'
-                  AND json_extract(value, '$.approved') = 1;
              CREATE INDEX IF NOT EXISTS cards_with_attachments ON cards (id)
                 WHERE json_array_length(value, '$.attachments') > 0;
              CREATE INDEX IF NOT EXISTS feed_selectors ON cards (id)
@@ -432,6 +437,10 @@ impl Store {
         let destination = destination_keys("$.to").join(", ");
         db.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS card_destination ON cards ({destination}, id);
+             CREATE INDEX IF NOT EXISTS pending_destinations ON cards ({destination}, id)
+                WHERE json_extract(value, '$.kind') = 'request'
+                  AND json_extract(value, '$.status') = 'todo'
+                  AND json_extract(value, '$.approved') = 1;
              CREATE INDEX IF NOT EXISTS held_pr ON cards ({HELD_PR}) WHERE {HELD_PR} IS NOT NULL;
              CREATE INDEX IF NOT EXISTS pr_alias ON cards ({ALIAS}, id) WHERE {ALIAS} IS NOT NULL;"
         ))?;
@@ -603,8 +612,8 @@ impl Store {
         query_cards(&self.db, ALL_CARDS, [])
     }
 
-    pub fn hook_candidates(&self) -> Result<Vec<Value>> {
-        query_cards(&self.db, HOOK_CARDS, [])
+    pub fn hook_candidates(&self, actor: &Value) -> Result<Vec<Value>> {
+        query_cards(&self.db, &hook_cards(), destination_args(actor))
     }
 
     /// Look up aliases even before a claim. For a vote, also include the
@@ -906,17 +915,20 @@ mod tests {
     #[test]
     fn hook_candidates_skip_unrelated_issues_and_resolve_pr_conflicts() -> Result<()> {
         let store = memory("one")?;
-        let sql = format!("EXPLAIN QUERY PLAN {HOOK_CARDS}");
+        let actor = json!({"node":"Desk","node_id":"one","os":"windows","provider":"codex"});
+        let sql = format!("EXPLAIN QUERY PLAN {}", hook_cards());
         let mut stmt = store.db.prepare(&sql)?;
         let plan = stmt
-            .query_map([], |row| row.get::<_, String>(3))?
+            .query_map(destination_args(&actor), |row| row.get::<_, String>(3))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for index in [
-            "pending_requests",
-            "rebind_conflict",
-            "held_pr",
-            "feed_selectors",
-        ] {
+        assert!(
+            plan.iter()
+                .any(|line| line.starts_with("SEARCH cards")
+                    && line.contains("pending_destinations")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|line| line == "SCAN cards"), "{plan:?}");
+        for index in ["rebind_conflict", "held_pr", "feed_selectors"] {
             assert!(plan.iter().any(|line| line.contains(index)), "{plan:?}");
         }
         let insert = |id: &str, mut value: Value| -> Result<()> {
@@ -938,7 +950,17 @@ mod tests {
             "R2",
             json!({"kind":"request","status":"doing","approved":true}),
         )?;
-        assert!(store.hook_candidates()?.is_empty());
+        for (id, to) in [
+            ("other-pc", json!({"node":"two"})),
+            ("other-os", json!({"os":"macos"})),
+            ("other-ai", json!({"provider":"claude"})),
+        ] {
+            insert(
+                id,
+                json!({"kind":"request","status":"todo","approved":true,"to":to}),
+            )?;
+        }
+        assert!(store.hook_candidates(&actor)?.is_empty());
         insert(
             "R3",
             json!({"kind":"request","status":"todo","approved":true}),
@@ -948,15 +970,22 @@ mod tests {
             json!({"kind":"issue","repo":"org/repo","pr":502,
             "holder":{"session":"a"}}),
         )?;
-        assert_eq!(store.hook_candidates()?.len(), 1);
+        assert_eq!(store.hook_candidates(&actor)?.len(), 1);
         insert(
             "gh:org/repo#502",
             json!({"kind":"pr","holder":{"session":"b"}}),
         )?;
-        let cards = store.hook_candidates()?;
+        let cards = store.hook_candidates(&actor)?;
         assert_eq!(cards.len(), 3);
         assert_eq!(cards[0]["id"], "R3");
         assert!(cards[1..].iter().all(|c| c["pr_conflict"] == true));
+        for name in ["Desk", "one", "any", ""] {
+            insert(
+                &format!("target-{name}"),
+                json!({"kind":"request","status":"todo","approved":true,"to":{"node":name,"os":"windows","provider":"codex"}}),
+            )?;
+        }
+        assert_eq!(store.hook_candidates(&actor)?.len(), 7);
         Ok(())
     }
 
@@ -1046,7 +1075,7 @@ mod tests {
                 &[
                     "rebind_session",
                     "creator_session",
-                    "pending_requests",
+                    "pending_destinations",
                     "approved_handoffs",
                     "rebind_conflict",
                 ],

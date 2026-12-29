@@ -635,7 +635,7 @@ fn retained(
 impl State {
     fn hook(&mut self, p: &Value, actor: &Value, now: DateTime<Utc>) -> Result<Value> {
         let run = actor["run_id"].as_str().context("Missing run")?;
-        let stored = self.store.hook_candidates()?;
+        let stored = self.store.hook_candidates(actor)?;
         let feeds = sync::created_feeds(&stored, self.settings["node_id"].as_str().unwrap());
         let cards: Vec<_> = stored
             .into_iter()
