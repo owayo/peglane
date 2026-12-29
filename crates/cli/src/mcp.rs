@@ -1,7 +1,9 @@
 //! A narrow stdio bridge. Only the tools advertised here are callable from MCP.
 
 use std::{
+    collections::HashMap,
     io::{self, BufRead, Read, Write},
+    sync::{Mutex, mpsc},
     thread,
 };
 
@@ -156,6 +158,13 @@ fn field(name: &str) -> Value {
     }
 }
 
+fn read_only(name: &str) -> bool {
+    matches!(
+        name,
+        "whoami" | "board_list" | "task_get" | "task_verify" | "inbox"
+    )
+}
+
 impl Tool {
     fn schema(&self) -> Value {
         let mut properties = self
@@ -177,7 +186,10 @@ impl Tool {
     }
 
     fn definition(&self) -> Value {
-        json!({"name":self.name,"description":self.description,"inputSchema":self.schema()})
+        json!({
+            "name":self.name,"description":self.description,"inputSchema":self.schema(),
+            "annotations":{"readOnlyHint":read_only(self.name)}
+        })
     }
 }
 
@@ -311,21 +323,64 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0", "id":id,"error":{"code":code,"message":message}})
 }
 
-fn handle(
-    request: Value,
-    client: &mut Value,
-    call: impl FnOnce(&str, Value) -> Result<Value>,
-) -> Option<Value> {
+// The input thread must not wait for a free worker: a ping or cancellation
+// can be the very next line. Reject overflow before dispatching any IPC.
+const READERS: usize = 4;
+const QUEUE_LIMIT: usize = 8;
+
+enum CallState {
+    Cancellable,
+    Writing,
+    Cancelled,
+}
+
+type PendingCalls = Mutex<HashMap<Value, CallState>>;
+
+struct Queues<'a> {
+    reads: mpsc::SyncSender<Value>,
+    writes: mpsc::SyncSender<Value>,
+    pending: &'a PendingCalls,
+}
+
+impl Queues<'_> {
+    fn submit(&self, request: Value) -> Option<Value> {
+        let id = request["id"].clone();
+        let read = request["params"]["name"].as_str().is_some_and(read_only);
+        let queue = if read { &self.reads } else { &self.writes };
+        let mut pending = self.pending.lock().unwrap();
+        if pending.contains_key(&id) {
+            return Some(error(&id, -32600, "Duplicate request ID"));
+        }
+        if queue.try_send(request).is_err() {
+            return Some(error(&id, -32000, "Tool queue full. Retry later."));
+        }
+        // Workers take this same lock before dispatch, so they always see the ID.
+        pending.insert(id, CallState::Cancellable);
+        None
+    }
+}
+
+fn handle(request: Value, client: &mut Value, queues: &Queues<'_>) -> Option<Value> {
     if request["jsonrpc"] != "2.0" || !request["method"].is_string() {
         return Some(error(&Value::Null, -32600, "Invalid request"));
     }
     // Notifications have no response and must not trigger a state-changing tool.
+    if request.get("id").is_none() && request["method"] == "notifications/cancelled" {
+        // Skip queued work or discard a read's eventual reply. IPC cannot
+        // interrupt a running write, so always report its outcome.
+        let id = &request["params"]["requestId"];
+        if let Some(state @ CallState::Cancellable) = queues.pending.lock().unwrap().get_mut(id) {
+            *state = CallState::Cancelled;
+        }
+        return None;
+    }
     let id = request.get("id")?;
     if !id.is_string() && !id.is_number() {
         return Some(error(&Value::Null, -32600, "Invalid request ID"));
     }
     let params = &request["params"];
     let reply = match request["method"].as_str()? {
+        "initialize" if !client.is_null() => return Some(error(id, -32600, "Already initialized")),
         "initialize" => {
             let version = params["protocolVersion"]
                 .as_str()
@@ -343,23 +398,99 @@ fn handle(
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools":TOOLS.iter().map(Tool::definition).collect::<Vec<_>>()}),
-        "tools/call" => match call_tool(params, client, call) {
-            Ok(result) => result,
-            Err(err) => return Some(error(id, -32602, &err.to_string())),
-        },
+        "tools/call" if client.is_null() => return Some(error(id, -32002, "Not initialized")),
+        "tools/call" => return queues.submit(request),
         _ => return Some(error(id, -32601, "Method not found")),
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":reply}))
 }
 
+fn run_tools(
+    reads: mpsc::Receiver<Value>,
+    writes: mpsc::Receiver<Value>,
+    pending: &PendingCalls,
+    client: Value,
+    call: &(impl Fn(&str, Value) -> Result<Value> + Sync),
+    send: &(impl Fn(&Value) -> bool + Sync),
+) {
+    // No worker can enter IPC until the first registration has finished.
+    if call("whoami", json!({"clientInfo":client})).is_err() {
+        eprintln!("Peglane could not register this session");
+    }
+
+    let execute = |request: Value, read: bool| {
+        let id = &request["id"];
+        {
+            let mut pending = pending.lock().unwrap();
+            if matches!(pending.get(id), Some(CallState::Cancelled)) {
+                pending.remove(id);
+                return true;
+            }
+            if !read {
+                pending.insert(id.clone(), CallState::Writing);
+            }
+        }
+        let response = match call_tool(&request["params"], &client, call) {
+            Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+            Err(err) => error(id, -32602, &err.to_string()),
+        };
+        if matches!(
+            pending.lock().unwrap().remove(id),
+            Some(CallState::Cancelled)
+        ) {
+            return true;
+        }
+        send(&response)
+    };
+    let reads = Mutex::new(reads);
+    thread::scope(|scope| {
+        for _ in 0..READERS {
+            scope.spawn(|| {
+                loop {
+                    // Release the receiver before starting a potentially slow call.
+                    let next = reads.lock().unwrap().recv();
+                    let Ok(request) = next else { break };
+                    if !execute(request, true) {
+                        break;
+                    }
+                }
+            });
+        }
+        // Only this worker takes writes, in arrival order.
+        for request in writes {
+            if !execute(request, false) {
+                break;
+            }
+        }
+    });
+}
+
 fn serve_stdio(
     mut input: impl BufRead,
-    mut output: impl Write,
+    output: impl Write + Send,
     call: impl Fn(&str, Value) -> Result<Value> + Sync,
 ) -> Result<()> {
-    // Join on EOF or an early I/O error even if no tool is ever called.
-    thread::scope(|scope| {
-        let mut registration: Option<thread::ScopedJoinHandle<'_, ()>> = None;
+    // Serialize a complete line and preserve the first I/O error across workers.
+    let output = Mutex::new(Ok(output));
+    let send = |response: &Value| {
+        let mut writer = output.lock().unwrap();
+        if let Ok(out) = &mut *writer
+            && let Err(err) = writeln!(out, "{response}").and_then(|()| out.flush())
+        {
+            *writer = Err(err);
+        }
+        writer.is_ok()
+    };
+    let pending = PendingCalls::default();
+    thread::scope(|scope| -> Result<()> {
+        let (reads, read_rx) = mpsc::sync_channel(QUEUE_LIMIT);
+        let (writes, write_rx) = mpsc::sync_channel(QUEUE_LIMIT);
+        let queues = Queues {
+            reads,
+            writes,
+            pending: &pending,
+        };
+        let mut receivers = Some((read_rx, write_rx));
         let mut client = Value::Null;
         let mut line = Vec::new();
         loop {
@@ -368,71 +499,65 @@ fn serve_stdio(
                 .by_ref()
                 .take(8 * 1024 * 1024)
                 .read_until(b'\n', &mut line)?;
-            if n == 0 {
+            if n == 0 || output.lock().unwrap().is_err() {
                 break;
             }
             ensure!(n < 8 * 1024 * 1024, "MCP request too large");
-            let connecting = client.is_null();
             let response = match serde_json::from_slice(&line) {
-                Ok(request) => handle(request, &mut client, |method, args| {
-                    // Local replies never reach IPC. Keep actual calls ordered so
-                    // a late registration cannot overwrite a newer session.
-                    if let Some(worker) = registration.take() {
-                        worker
-                            .join()
-                            .map_err(|_| anyhow::anyhow!("Registration failed"))?;
-                    }
-                    call(method, args)
-                }),
+                Ok(request) => handle(request, &mut client, &queues),
                 Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
             };
-            if let Some(response) = response {
-                writeln!(output, "{response}")?;
-                output.flush()?;
-                // Only initialize sets clientInfo. Register once after its reply.
-                if connecting && client.is_object() {
-                    let args = json!({"clientInfo":client});
-                    let register = &call;
-                    registration = Some(scope.spawn(move || {
-                        if register("whoami", args).is_err() {
-                            eprintln!("Peglane could not register this session");
-                        }
-                    }));
-                }
+            if let Some(response) = response
+                && !send(&response)
+            {
+                break;
+            }
+            // Start after flushing initialize. Dropping queues on EOF or an
+            // input error lets all accepted calls drain before the scope ends.
+            if client.is_object()
+                && let Some((reads, writes)) = receivers.take()
+            {
+                let (pending, call, send) = (&pending, &call, &send);
+                let client = client.clone();
+                scope.spawn(move || run_tools(reads, writes, pending, client, call, send));
             }
         }
         Ok(())
-    })
+    })?;
+    output.into_inner().unwrap()?;
+    Ok(())
 }
 
 pub(crate) fn run() -> Result<()> {
-    serve_stdio(io::stdin().lock(), io::stdout().lock(), crate::call)
+    serve_stdio(
+        io::stdin().lock(),
+        io::BufWriter::new(io::stdout()),
+        crate::call,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc,
-    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct Replies(Vec<u8>, mpsc::Sender<Value>);
+    impl Write for Replies {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            assert_eq!(self.0.last(), Some(&b'\n'));
+            assert!(!self.0[..self.0.len() - 1].contains(&b'\n'));
+            self.1.send(serde_json::from_slice(&self.0)?).unwrap();
+            self.0.clear();
+            Ok(())
+        }
+    }
 
     #[test]
     fn slow_registration_allows_local_replies_before_the_first_tool_call() -> Result<()> {
-        struct Replies(Vec<u8>, mpsc::Sender<Value>);
-        impl Write for Replies {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                self.1.send(serde_json::from_slice(&self.0)?).unwrap();
-                self.0.clear();
-                Ok(())
-            }
-        }
         let input = br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
@@ -468,9 +593,137 @@ mod tests {
     }
 
     #[test]
+    fn stalled_tools_allow_local_replies_and_reads_but_writes_stay_ordered() -> Result<()> {
+        struct Input(mpsc::Receiver<&'static [u8]>);
+        impl Read for Input {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let Ok(batch) = self.0.recv() else {
+                    return Ok(0);
+                };
+                buf[..batch.len()].copy_from_slice(batch);
+                Ok(batch.len())
+            }
+        }
+        let (client, input) = mpsc::channel();
+        let input = io::BufReader::new(Input(input));
+        let (responses, replies) = mpsc::channel();
+        let (started, waiting) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let timeout = std::time::Duration::from_secs(5);
+        let bridge = thread::spawn(move || {
+            let resume = Mutex::new(resume);
+            let updated = AtomicBool::new(false);
+            serve_stdio(input, Replies(vec![], responses), |method, _| {
+                match method {
+                    "board_list" | "task_get" | "task_update" => {
+                        started.send(method.to_owned())?;
+                        resume.lock().unwrap().recv()?;
+                        if method == "task_update" {
+                            updated.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    "task_release" => assert!(updated.load(Ordering::SeqCst)),
+                    "whoami" | "task_verify" => {}
+                    _ => panic!("unexpected call: {method}"),
+                }
+                Ok(json!({"ok":true, "value":method.repeat(8192)}))
+            })
+        });
+        client.send(br#"{"jsonrpc":"2.0","id":0,"method":"initialize"}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_list"}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_update","arguments":{"card":"R1","note":"ready"}}}
+{"jsonrpc":"2.0","id":"stop","method":"tools/call","params":{"name":"task_get","arguments":{"card":"R1"}}}
+"#)?;
+        assert_eq!(replies.recv_timeout(timeout)?["id"], 0);
+        let mut started = [
+            waiting.recv_timeout(timeout)?,
+            waiting.recv_timeout(timeout)?,
+            waiting.recv_timeout(timeout)?,
+        ];
+        started.sort();
+        assert_eq!(started, ["board_list", "task_get", "task_update"]);
+        // Cancel an in-flight read and a write. Only the read loses its reply.
+        client.send(br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"stop"}}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_release","arguments":{"card":"R1"}}}
+{"jsonrpc":"2.0","id":4,"method":"ping"}
+{"jsonrpc":"2.0","id":5,"method":"tools/list"}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"task_verify","arguments":{"card":"R1"}}}
+"#)?;
+        drop(client);
+        let receive = || -> Result<[u64; 3]> {
+            let mut ids = [0; 3];
+            for id in &mut ids {
+                let response = replies.recv_timeout(timeout)?;
+                assert!(response["result"].is_object());
+                *id = response["id"].as_u64().unwrap();
+            }
+            ids.sort();
+            Ok(ids)
+        };
+        assert_eq!(receive()?, [4, 5, 6]);
+        for _ in 0..3 {
+            release.send(())?;
+        }
+        assert_eq!(receive()?, [1, 2, 3]);
+        bridge.join().unwrap()?;
+        assert!(replies.recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn saturated_queue_rejects_overflow_and_allows_cancellation_before_dispatch() -> Result<()> {
+        let mut input = String::from("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\"}\n");
+        for id in 1..=QUEUE_LIMIT + 1 {
+            let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name":"task_get","arguments":{"card":format!("R{id}")}
+            }});
+            input.push_str(&format!("{req}\n"));
+        }
+        input.push_str(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}
+{"jsonrpc":"2.0","id":"write","method":"tools/call","params":{"name":"task_release","arguments":{"card":"R1"}}}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"write"}}
+{"jsonrpc":"2.0","id":"ping","method":"ping"}
+"#,
+        );
+        let (responses, replies) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let bridge = thread::spawn(move || {
+            let resume = Mutex::new(resume);
+            serve_stdio(
+                input.as_bytes(),
+                Replies(vec![], responses),
+                |method, args| {
+                    if method == "whoami" {
+                        resume.lock().unwrap().recv()?;
+                    } else {
+                        assert_eq!(method, "task_get");
+                        assert_ne!(args["card"], "R1");
+                    }
+                    Ok(json!({"ok":true}))
+                },
+            )
+        });
+        let timeout = std::time::Duration::from_secs(5);
+        assert_eq!(replies.recv_timeout(timeout)?["id"], 0);
+        let overflow = replies.recv_timeout(timeout)?;
+        assert_eq!(overflow["id"], QUEUE_LIMIT + 1);
+        assert_eq!(overflow["error"]["code"], -32000);
+        assert_eq!(replies.recv_timeout(timeout)?["id"], "ping");
+        release.send(())?;
+        bridge.join().unwrap()?;
+        assert_eq!(replies.iter().count(), QUEUE_LIMIT - 1);
+        Ok(())
+    }
+
+    #[test]
     fn stdio_negotiates_version_and_ignores_notifications() {
-        let input = br#"{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"codex"}}}
+        let input = br#"{"jsonrpc":"2.0","id":"early","method":"tools/call","params":{"name":"whoami"}}
+{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"codex"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","method":"tools/call","params":{"name":"task_release","arguments":{"card":"R1"}}}
+{"jsonrpc":"2.0","id":"again","method":"initialize","params":{"clientInfo":{"name":"other"}}}
 {"jsonrpc":"2.0","id":1,"method":"tools/list"}
 not json
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"approve"}}
@@ -490,11 +743,15 @@ not json
             .lines()
             .map(|s| serde_json::from_str(&s.unwrap()).unwrap())
             .collect();
-        assert_eq!(responses.len(), 4);
-        assert_eq!(responses[0]["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(responses[0]["result"]["capabilities"], json!({"tools":{}}));
-        assert_eq!(responses[0]["result"]["serverInfo"]["name"], "peglane");
-        let tools = responses[1]["result"]["tools"].as_array().unwrap();
+        let [early, init, again, list, parse_error, invalid] = responses.as_slice() else {
+            panic!("unexpected replies: {responses:?}");
+        };
+        assert_eq!(early["error"]["code"], -32002);
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(init["result"]["capabilities"], json!({"tools":{}}));
+        assert_eq!(init["result"]["serverInfo"]["name"], "peglane");
+        assert_eq!(again["error"]["code"], -32600);
+        let tools = list["result"]["tools"].as_array().unwrap();
         let catalog: Vec<_> = tools
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
@@ -522,8 +779,17 @@ not json
                 .iter()
                 .all(|tool| tool["inputSchema"]["additionalProperties"] == false)
         );
-        assert_eq!(responses[2]["error"]["code"], -32700);
-        assert_eq!(responses[3]["error"]["code"], -32602);
+        let reads: Vec<_> = tools
+            .iter()
+            .filter(|tool| tool["annotations"]["readOnlyHint"] == true)
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            reads,
+            ["whoami", "board_list", "task_get", "task_verify", "inbox"]
+        );
+        assert_eq!(parse_error["error"]["code"], -32700);
+        assert_eq!(invalid["error"]["code"], -32602);
     }
 
     #[test]

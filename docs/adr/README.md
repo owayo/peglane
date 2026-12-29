@@ -19,7 +19,7 @@
 | 0015 | [Resolve the display language on each desktop](0015-desktop-language.md) | Accepted |
 | 0016 | [Use GitHub closure times for the board summary](0016-issue-closure-times.md) | Accepted, extended by [0026](0026-missing-closure-times.md) |
 | 0017 | [Let PR holders negotiate a voluntary release](0017-pr-coordination.md) | Accepted |
-| 0018 | [Bind a Codex MCP process to a local run](0018-codex-mcp-binding.md) | Accepted |
+| 0018 | [Bind a Codex MCP process to a local run](0018-codex-mcp-binding.md) | Accepted, extended by [0030](0030-concurrent-mcp-reads.md) |
 | 0019 | [Render board cards by visible row](0019-board-rows.md) | Accepted, shared rows superseded by [0021](0021-board-columns.md) |
 | 0020 | [Wait for network events and local updates](0020-wait-for-network-events.md) | Accepted |
 | 0021 | [Stack cards independently in each board column](0021-board-columns.md) | Accepted |
@@ -31,5 +31,6 @@
 | 0027 | [Query the Windows caller and its ancestors directly](0027-windows-process-lookups.md) | Accepted |
 | 0028 | [Return visible board summaries in ID order](0028-agent-board-pages.md) | Accepted |
 | 0029 | [Pin a board read before releasing live state](0029-pinned-board-reads.md) | Accepted |
+| 0030 | [Run MCP reads concurrently after registration](0030-concurrent-mcp-reads.md) | Accepted |
 
 [Development guide](../development.md)
