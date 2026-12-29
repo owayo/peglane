@@ -37,7 +37,8 @@ fn sandbox_node(node: &str) -> Result<(App, TempDir)> {
             github: github::Account::open(home.path()),
             home: home.path().to_owned(),
             shared,
-            network,
+            network: Arc::new(network),
+            stop_reads: Arc::default(),
             refresh_lock: Mutex::new(()),
         },
         home,
@@ -375,14 +376,30 @@ fn failed_or_stale_occupancy_checks_cannot_displace_a_session() -> Result<()> {
     Ok(())
 }
 
+fn wait_for_stop_reads(app: &App, remaining: usize) {
+    let reads = &app.stop_reads;
+    let (queue, _) = reads
+        .finished
+        .wait_timeout_while(
+            reads.queue.lock().unwrap(),
+            Duration::from_secs(10),
+            |queue| queue.workers > remaining,
+        )
+        .unwrap();
+    assert_eq!(queue.workers, remaining);
+    assert!(queue.pending.is_empty());
+}
+
 fn while_git_waits(app: &App, hook: Value, check: impl FnOnce() -> Result<()>) -> Result<()> {
     use std::sync::mpsc;
     let pid = std::process::id();
     let (started, waiting) = mpsc::channel();
     let (release, resume) = mpsc::channel();
+    let stop = hook["event"] == "Stop";
+    let (respond, response) = mpsc::channel();
     thread::scope(|scope| -> Result<()> {
-        let slow = scope.spawn(move || {
-            app.dispatch_with_probes(
+        scope.spawn(move || {
+            let reply = app.dispatch_with_probes(
                 pid,
                 "hook",
                 hook,
@@ -398,12 +415,22 @@ fn while_git_waits(app: &App, hook: Value, check: impl FnOnce() -> Result<()>) -
                         branch: "old".into(),
                     }
                 },
-            )
+            );
+            let _ = respond.send(reply);
         });
-        waiting.recv_timeout(Duration::from_secs(10))?;
+        let timeout = Duration::from_secs(10);
+        waiting.recv_timeout(timeout)?;
+        // Stop must reply while the simulated Git command is still blocked.
+        let early = stop.then(|| response.recv_timeout(timeout));
         check()?;
         release.send(())?;
-        assert_eq!(slow.join().unwrap()?["ok"], true);
+        if let Some(reply) = early {
+            let reply = reply.context("Stop did not reply while Git was blocked")??;
+            assert_eq!(reply, json!({"ok":true,"requests":[]}));
+        } else {
+            assert_eq!(response.recv_timeout(timeout)??["ok"], true);
+        }
+        wait_for_stop_reads(app, 0);
         Ok(())
     })
 }
@@ -428,6 +455,7 @@ fn delayed_stop_allows_board_reads_and_preserves_the_newer_branch() -> Result<()
                 branch: "new".into(),
             },
         )?;
+        wait_for_stop_reads(&app, 1);
         app.dispatch_with_probes(
             pid,
             "hook",
@@ -447,9 +475,52 @@ fn delayed_stop_allows_board_reads_and_preserves_the_newer_branch() -> Result<()
 }
 
 #[test]
+fn stop_reads_only_the_latest_queued_worktree_per_run() -> Result<()> {
+    use std::sync::mpsc;
+    let (app, dir) = sandbox()?;
+    let stop = json!({"session_id":"chat","event":"Stop","cwd":dir.path()});
+    let mut releases = Vec::new();
+    let (read, observed) = mpsc::channel();
+    for branch in ["first", "second", "obsolete", "latest"] {
+        let (release, resume) = mpsc::channel();
+        let blocked = releases.len() < 2;
+        if blocked {
+            releases.push(release);
+        }
+        let read = read.clone();
+        app.dispatch_with_probes(
+            std::process::id(),
+            "hook",
+            stop.clone(),
+            &StatusTrace::default(),
+            &mut sessions::inspect,
+            move |_| {
+                read.send(branch).unwrap();
+                if blocked {
+                    resume.recv_timeout(Duration::from_secs(30)).unwrap();
+                }
+                sessions::Worktree {
+                    repo: None,
+                    branch: branch.into(),
+                }
+            },
+        )?;
+    }
+    for release in releases {
+        release.send(())?;
+    }
+    wait_for_stop_reads(&app, 0);
+    let mut branches: Vec<_> = observed.try_iter().collect();
+    branches.sort_unstable();
+    assert_eq!(branches, ["first", "latest", "second"]);
+    assert_eq!(app.shared.lock().sessions.list()[0]["branch"], "latest");
+    Ok(())
+}
+
+#[test]
 fn hook_sync_tracks_session_changes_and_skips_unchanged_worktrees() -> Result<()> {
     let (app, dir) = sandbox()?;
-    let run = |event: &str, branch: &str| -> Result<_> {
+    let run = |event: &str, branch: &'static str| -> Result<_> {
         let hook = json!({"session_id":"chat", "event":event, "cwd":dir.path()});
         app.dispatch_with_probes(
             std::process::id(),
@@ -457,11 +528,12 @@ fn hook_sync_tracks_session_changes_and_skips_unchanged_worktrees() -> Result<()
             hook,
             &StatusTrace::default(),
             &mut sessions::inspect,
-            |_| sessions::Worktree {
+            move |_| sessions::Worktree {
                 repo: Some("sample/repo".into()),
                 branch: branch.into(),
             },
         )?;
+        wait_for_stop_reads(&app, 0);
         Ok(app.shared.lock().sync_revision())
     };
     let initial = app.shared.lock().sync_revision();
@@ -479,33 +551,39 @@ fn hook_sync_tracks_session_changes_and_skips_unchanged_worktrees() -> Result<()
 
 #[test]
 fn delayed_worktree_cannot_restore_an_ended_session() -> Result<()> {
-    let (app, dir) = sandbox()?;
-    let start = json!({"session_id":"chat","event":"SessionStart","cwd":dir.path()});
-    while_git_waits(&app, start, || {
-        let end = json!({"session_id":"chat","event":"SessionEnd"});
-        app.dispatch(std::process::id(), "hook", end)?;
-        Ok(())
-    })?;
-    assert!(app.shared.lock().sessions.list().is_empty());
+    for event in ["SessionStart", "Stop"] {
+        let (app, dir) = sandbox()?;
+        let hook = json!({"session_id":"chat","event":event,"cwd":dir.path()});
+        while_git_waits(&app, hook, || {
+            let end = json!({"session_id":"chat","event":"SessionEnd"});
+            app.dispatch(std::process::id(), "hook", end)?;
+            Ok(())
+        })?;
+        assert!(app.shared.lock().sessions.list().is_empty());
+    }
     Ok(())
 }
 
 #[test]
 fn delayed_worktree_cannot_overwrite_a_failed_lookup_in_a_new_folder() -> Result<()> {
-    let (app, dir) = sandbox()?;
-    let start = json!({"session_id":"chat","event":"SessionStart","cwd":dir.path()});
-    let missing = dir.path().join("missing");
-    while_git_waits(&app, start, || {
-        let stop = json!({"session_id":"chat","event":"Stop","cwd":missing});
-        app.dispatch(std::process::id(), "hook", stop)?;
-        Ok(())
-    })?;
-    let live = app.shared.lock().sessions.list();
-    assert_eq!(live.len(), 1);
-    assert_eq!(live[0]["cwd"], json!(missing));
-    assert_eq!(live[0]["state"], "waiting");
-    assert_eq!(live[0]["branch"], "");
-    assert!(live[0]["repo"].is_null());
+    for event in ["SessionStart", "Stop"] {
+        let (app, dir) = sandbox()?;
+        let hook = json!({"session_id":"chat","event":event,"cwd":dir.path()});
+        let missing = dir.path().join("missing");
+        while_git_waits(&app, hook, || {
+            let stop = json!({"session_id":"chat","event":"Stop","cwd":missing});
+            app.dispatch(std::process::id(), "hook", stop)?;
+            // Finish the failed lookup before releasing the old successful read.
+            wait_for_stop_reads(&app, usize::from(event == "Stop"));
+            Ok(())
+        })?;
+        let live = app.shared.lock().sessions.list();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0]["cwd"], json!(missing));
+        assert_eq!(live[0]["state"], "waiting");
+        assert_eq!(live[0]["branch"], "");
+        assert!(live[0]["repo"].is_null());
+    }
     Ok(())
 }
 

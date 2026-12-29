@@ -21,7 +21,7 @@ use peglane_core::{
 use peglane_net::{Handler, Network, Peer};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::Write,
     path::PathBuf,
@@ -104,7 +104,8 @@ struct App {
     home: PathBuf,
     github: github::Account,
     shared: Arc<Shared>,
-    network: RwLock<Arc<Network>>,
+    network: Arc<RwLock<Arc<Network>>>,
+    stop_reads: Arc<StopReads>,
     refresh_lock: Mutex<()>,
 }
 
@@ -864,7 +865,79 @@ impl BoardRead<'_> {
     }
 }
 
+#[derive(Default)]
+struct StopQueue {
+    workers: usize,
+    pending: VecDeque<(String, Box<dyn FnOnce() + Send>)>,
+}
+
+#[derive(Default)]
+struct StopReads {
+    queue: Mutex<StopQueue>,
+    #[cfg(test)]
+    finished: std::sync::Condvar,
+}
+
+impl StopReads {
+    // Submit in session reservation order. At most two Git commands can run
+    // concurrently, and only the newest queued read for each run can still apply.
+    fn submit(self: &Arc<Self>, run: String, mut read: Box<dyn FnOnce() + Send>) {
+        let mut queue = self.queue.lock().unwrap();
+        if queue.workers == 2 {
+            queue.pending.retain(|(id, _)| id != &run);
+            queue.pending.push_back((run, read));
+            return;
+        }
+        let reads = self.clone();
+        let worker = thread::Builder::new().spawn(move || {
+            loop {
+                read();
+                let mut queue = reads.queue.lock().unwrap();
+                let Some((_, next)) = queue.pending.pop_front() else {
+                    queue.workers -= 1;
+                    #[cfg(test)]
+                    reads.finished.notify_all();
+                    break;
+                };
+                read = next;
+            }
+        });
+        // A failed worker launch must not fail the hook.
+        if worker.is_ok() {
+            queue.workers += 1;
+        }
+    }
+}
+
 impl App {
+    fn queue_stop_read(
+        &self,
+        actor: &Value,
+        request: uuid::Uuid,
+        read: impl FnOnce() -> sessions::Worktree + Send + 'static,
+    ) -> Result<()> {
+        let run = actor["run_id"].as_str().context("Missing run")?.to_owned();
+        let actor = actor.clone();
+        let shared = self.shared.clone();
+        let network = self.network.clone();
+        self.stop_reads.submit(
+            run,
+            Box::new(move || {
+                let worktree = read();
+                let changed = {
+                    let mut state = shared.lock();
+                    let before = state.sessions.revision();
+                    state.sessions.finish_worktree(&actor, request, worktree);
+                    state.sessions.revision() != before
+                };
+                if changed {
+                    network.read().unwrap().notify();
+                }
+            }),
+        );
+        Ok(())
+    }
+
     #[cfg(test)]
     fn dispatch(&self, pid: u32, method: &str, p: Value) -> Result<Value> {
         self.dispatch_traced(pid, method, p, &StatusTrace::default())
@@ -894,7 +967,7 @@ impl App {
         p: Value,
         trace: &StatusTrace,
         probe: &mut sessions::ProcessProbe<'_>,
-        read: impl FnOnce(&std::path::Path) -> sessions::Worktree,
+        read: impl FnOnce(&std::path::Path) -> sessions::Worktree + Send + 'static,
     ) -> Result<Value> {
         ensure!(p.is_object(), "Expected named parameters");
         trace.mark(StatusStage::CheckingCaller);
@@ -1025,17 +1098,22 @@ impl App {
                 );
                 if let Some(request) = request {
                     let cwd = actor["cwd"].as_str().context("Missing working directory")?;
-                    drop(s);
-                    let worktree = read(std::path::Path::new(cwd));
-                    s = self.shared.request_lock(method)?;
-                    let Some(current) = s.sessions.finish_worktree(&actor, request, worktree)
-                    else {
-                        if method == "hook" {
-                            return Ok(json!({"ok":true,"requests":[]}));
-                        }
-                        bail!("Session changed while reading the working directory");
-                    };
-                    actor = current;
+                    if hook && p["event"] == "Stop" {
+                        let cwd = PathBuf::from(cwd);
+                        self.queue_stop_read(&actor, request, move || read(&cwd))?;
+                    } else {
+                        drop(s);
+                        let worktree = read(std::path::Path::new(cwd));
+                        s = self.shared.request_lock(method)?;
+                        let Some(current) = s.sessions.finish_worktree(&actor, request, worktree)
+                        else {
+                            if method == "hook" {
+                                return Ok(json!({"ok":true,"requests":[]}));
+                            }
+                            bail!("Session changed while reading the working directory");
+                        };
+                        actor = current;
+                    }
                 }
                 trace.mark(StatusStage::ObservingRun);
                 s.observe_run(&actor)?;
@@ -1116,7 +1194,8 @@ pub fn run() -> Result<()> {
         github: github::Account::open(&dir),
         home: dir.clone(),
         shared,
-        network: RwLock::new(network),
+        network: Arc::new(RwLock::new(network)),
+        stop_reads: Arc::default(),
         refresh_lock: Mutex::new(()),
     });
     let mut log = File::options()
