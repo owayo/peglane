@@ -2,6 +2,8 @@
 
 **Accepted · 2026-12-27**
 
+[ADR 0029](0029-pinned-board-reads.md) describes how readers pin the revision while capturing live presence.
+
 ## Context
 
 [ADR 0010](0010-version-desktop-snapshots.md) uses the event cursors to tell whether the desktop can reuse its cards. A successful repository refresh advances a cursor even when the only change is the last sync time. Polling then reloads every card. Attachment prefetch also repeats this work after changes to unrelated cards.

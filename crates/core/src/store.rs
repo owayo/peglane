@@ -5,12 +5,12 @@ mod replay;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -289,7 +289,70 @@ struct Revisions {
     attachments: u64,
 }
 
+// Match github_id and same across active cards. Keep this derived
+// conflict out of the single-card replay so a release or relink clears
+// it immediately without erasing any conflict on the card itself.
+const ALIAS: &str = "CASE WHEN json_type(value, '$.pr') = 'integer' THEN
+    'gh:' || lower(CASE WHEN json_type(value, '$.pr_repo') = 'text'
+        THEN json_extract(value, '$.pr_repo') ELSE json_extract(value, '$.repo') END)
+    || '#' || (value -> '$.pr') END";
+const HELD_PR: &str = "CASE WHEN json_type(value, '$.holder') = 'object' THEN
+    CASE json_extract(value, '$.kind')
+      WHEN 'pr' THEN id
+      WHEN 'issue' THEN 'gh:' || lower(coalesce(json_extract(value, '$.pr_repo'),
+          json_extract(value, '$.repo'))) || '#' || json_extract(value, '$.pr')
+    END END";
+
+const ALL_CARDS: &str = "SELECT value FROM current_cards ORDER BY id";
+
+fn create_card_views(db: &Connection) -> Result<()> {
+    db.execute_batch(&format!("CREATE TEMP VIEW pr_aliases AS SELECT id, {ALIAS} AS alias FROM cards;
+             CREATE TEMP VIEW linked_cards AS
+                SELECT id, value, {HELD_PR} AS pr,
+                       json_extract(value, '$.holder.node_id', '$.holder.provider', '$.holder.session') AS actor
+                FROM cards;
+             CREATE TEMP VIEW current_cards AS
+                SELECT a.id, CASE WHEN a.pr IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM linked_cards b WHERE b.pr = a.pr AND b.actor <> a.actor
+                ) THEN json_set(a.value, '$.conflict', json('true'), '$.pr_conflict', json('true'))
+                ELSE a.value END AS value FROM linked_cards a;"
+        ))?;
+    Ok(())
+}
+
+fn query_cards(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare_cached(sql)?;
+    let rows = stmt.query_map(params, |row| row.get::<_, String>(0))?;
+    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+}
+
+/// Restrict full card reads before deriving conflicts. Visibility, unread
+/// replies and the final filter checks still belong to the caller.
+fn list_candidates(
+    db: &Connection,
+    actor: &Value,
+    filters: &Value,
+    inbox: bool,
+) -> Result<Vec<Value>> {
+    let Some((sql, args)) = list_query(actor, filters, inbox) else {
+        return query_cards(db, ALL_CARDS, []);
+    };
+    query_cards(db, &sql, rusqlite::params_from_iter(args))
+}
+
+/// One pinned WAL read. Consuming it releases the read transaction before
+/// filtering, formatting or sending the response.
+pub struct BoardSnapshot(Connection);
+
+impl BoardSnapshot {
+    pub fn cards(self, actor: &Value, filters: &Value, inbox: bool) -> Result<Vec<Value>> {
+        create_card_views(&self.0)?;
+        list_candidates(&self.0, actor, filters, inbox)
+    }
+}
+
 pub struct Store {
+    path: PathBuf,
     db: Connection,
     clock: Stamp,
     revisions: Revisions,
@@ -366,35 +429,13 @@ impl Store {
                 PRIMARY KEY (node, run_id)
              ) WITHOUT ROWID;",
         )?;
-        // Match github_id and same across active cards. Keep this derived
-        // conflict out of the single-card replay so a release or relink clears
-        // it immediately without erasing any conflict on the card itself.
-        const ALIAS: &str = "CASE WHEN json_type(value, '$.pr') = 'integer' THEN
-            'gh:' || lower(CASE WHEN json_type(value, '$.pr_repo') = 'text'
-                THEN json_extract(value, '$.pr_repo') ELSE json_extract(value, '$.repo') END)
-            || '#' || (value -> '$.pr') END";
-        const HELD_PR: &str = "CASE WHEN json_type(value, '$.holder') = 'object' THEN
-            CASE json_extract(value, '$.kind')
-              WHEN 'pr' THEN id
-              WHEN 'issue' THEN 'gh:' || lower(coalesce(json_extract(value, '$.pr_repo'),
-                  json_extract(value, '$.repo'))) || '#' || json_extract(value, '$.pr')
-            END END";
         let destination = destination_keys("$.to").join(", ");
         db.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS card_destination ON cards ({destination}, id);
              CREATE INDEX IF NOT EXISTS held_pr ON cards ({HELD_PR}) WHERE {HELD_PR} IS NOT NULL;
-             CREATE INDEX IF NOT EXISTS pr_alias ON cards ({ALIAS}, id) WHERE {ALIAS} IS NOT NULL;
-             CREATE TEMP VIEW pr_aliases AS SELECT id, {ALIAS} AS alias FROM cards;
-             CREATE TEMP VIEW linked_cards AS
-                SELECT id, value, {HELD_PR} AS pr,
-                       json_extract(value, '$.holder.node_id', '$.holder.provider', '$.holder.session') AS actor
-                FROM cards;
-             CREATE TEMP VIEW current_cards AS
-                SELECT a.id, CASE WHEN a.pr IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM linked_cards b WHERE b.pr = a.pr AND b.actor <> a.actor
-                ) THEN json_set(a.value, '$.conflict', json('true'), '$.pr_conflict', json('true'))
-                ELSE a.value END AS value FROM linked_cards a;"
+             CREATE INDEX IF NOT EXISTS pr_alias ON cards ({ALIAS}, id) WHERE {ALIAS} IS NOT NULL;"
         ))?;
+        create_card_views(&db)?;
         // Keep ticking beyond the last event even after a clock rollback or a
         // restart following a sync with a machine whose clock is ahead.
         let (millis, counter) = db
@@ -402,6 +443,7 @@ impl Store {
             .optional()?
             .unwrap_or_default();
         Ok(Self {
+            path: path.to_path_buf(),
             db,
             revisions: Revisions::default(),
             clock: Stamp {
@@ -410,6 +452,15 @@ impl Store {
                 node: node_id.to_owned(),
             },
         })
+    }
+
+    /// Pin the database while the caller captures live session state. BEGIN
+    /// alone is deferred until the first read of the main database.
+    pub fn board_snapshot(&self) -> Result<BoardSnapshot> {
+        let db = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.execute_batch("BEGIN DEFERRED")?;
+        db.query_row("SELECT EXISTS(SELECT 1 FROM cards)", [], |_| Ok(()))?;
+        Ok(BoardSnapshot(db))
     }
 
     /// A session end is local to this node. Keep one marker per run outside
@@ -433,7 +484,7 @@ impl Store {
     /// Read only local holders without an end marker. The session manager
     /// still validates each holder before restoring the run.
     pub fn restorable_holders(&self) -> Result<Vec<Value>> {
-        self.query_cards(RESTORE_HOLDERS, [&self.clock.node])
+        query_cards(&self.db, RESTORE_HOLDERS, [&self.clock.node])
     }
 
     pub fn stamp(&mut self) -> Stamp {
@@ -495,7 +546,8 @@ impl Store {
     /// Prefetch only uses stored routing and approval fields. Derived PR
     /// conflicts in current_cards do not affect file eligibility.
     pub fn attachment_candidates(&self) -> Result<Vec<Value>> {
-        self.query_cards(
+        query_cards(
+            &self.db,
             "SELECT value FROM cards INDEXED BY cards_with_attachments
              WHERE json_array_length(value, '$.attachments') > 0 ORDER BY id",
             [],
@@ -547,51 +599,32 @@ impl Store {
         Ok(cards)
     }
 
-    fn query_cards(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Value>> {
-        let mut stmt = self.db.prepare_cached(sql)?;
-        let rows = stmt.query_map(params, |row| row.get::<_, String>(0))?;
-        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
-    }
-
     pub fn cards(&self) -> Result<Vec<Value>> {
-        self.query_cards("SELECT value FROM current_cards ORDER BY id", [])
-    }
-
-    /// Restrict full card reads before deriving conflicts. Visibility, unread
-    /// replies and the final filter checks still belong to the caller.
-    pub fn list_candidates(
-        &self,
-        actor: &Value,
-        filters: &Value,
-        inbox: bool,
-    ) -> Result<Vec<Value>> {
-        let Some((sql, args)) = list_query(actor, filters, inbox) else {
-            return self.cards();
-        };
-        self.query_cards(&sql, rusqlite::params_from_iter(args))
+        query_cards(&self.db, ALL_CARDS, [])
     }
 
     pub fn hook_candidates(&self) -> Result<Vec<Value>> {
-        self.query_cards(HOOK_CARDS, [])
+        query_cards(&self.db, HOOK_CARDS, [])
     }
 
     /// Look up aliases even before a claim. For a vote, also include the
     /// standalone PR and discard cards without a holder before decoding.
     pub fn pr_candidates(&self, pr: &str, claimed_only: bool) -> Result<Vec<Value>> {
-        self.query_cards(PR_CARDS, params![pr, claimed_only])
+        query_cards(&self.db, PR_CARDS, params![pr, claimed_only])
     }
 
     pub fn repo_cards(&self, repo: &str, include_feeds: bool) -> Result<Vec<Value>> {
-        self.query_cards(REPO_CARDS, params![repo, include_feeds])
+        query_cards(&self.db, REPO_CARDS, params![repo, include_feeds])
     }
 
     pub fn issue_refresh_candidates(&self) -> Result<Vec<Value>> {
-        self.query_cards(REFRESH_ISSUES, [])
+        query_cards(&self.db, REFRESH_ISSUES, [])
     }
 
     /// Newest first. Avoid loading threads and attachments for a background poll.
     pub fn missing_closure_times(&self, since: DateTime<Utc>) -> Result<Vec<Value>> {
-        self.query_cards(
+        query_cards(
+            &self.db,
             "SELECT json_object('id', id, 'repo', json_extract(value, '$.repo'),
                     'number', json_extract(value, '$.number'),
                     'generation', json_extract(value, '$.generation'),
@@ -1056,8 +1089,7 @@ mod tests {
             )?;
         }
         let ids = |filters: Value, inbox: bool| -> Result<Vec<String>> {
-            Ok(store
-                .list_candidates(&actor, &filters, inbox)?
+            Ok(list_candidates(&store.db, &actor, &filters, inbox)?
                 .iter()
                 .map(|c| c["id"].as_str().unwrap().to_owned())
                 .collect())
@@ -1141,14 +1173,14 @@ mod tests {
             ids(json!({"column":"todo","to_me":true}), false)?,
             ["c", "d", "sync:created:one"]
         );
-        let incoming = store.list_candidates(&actor, &json!({}), true)?;
+        let incoming = list_candidates(&store.db, &actor, &json!({}), true)?;
         assert_eq!(incoming[0]["pr_conflict"], true);
         assert_eq!(
             ids(json!({}), true)?,
             ["a", "c", "f", "i", "j", "k", "l", "sync:created:one"]
         );
         assert_eq!(
-            store.list_candidates(&actor, &json!({}), false)?,
+            list_candidates(&store.db, &actor, &json!({}), false)?,
             store.cards()?
         );
         Ok(())
@@ -1176,12 +1208,12 @@ mod tests {
         local.apply(json!([batch[1]]))?;
         let filters = [json!({"mine":true}), json!({"to_me":true})];
         for f in &filters {
-            assert_eq!(local.list_candidates(&actor, f, false)?.len(), 1);
+            assert_eq!(list_candidates(&local.db, &actor, f, false)?.len(), 1);
         }
         local.apply(batch.clone())?;
         local.apply(batch)?;
         for f in &filters {
-            assert!(local.list_candidates(&actor, f, false)?.is_empty());
+            assert!(list_candidates(&local.db, &actor, f, false)?.is_empty());
         }
         Ok(())
     }

@@ -14,7 +14,7 @@
 | 0010 | [Reuse the desktop’s copy of unchanged cards](0010-version-desktop-snapshots.md) | Accepted, cursor check superseded by [0013](0013-board-revisions.md) |
 | 0011 | [Wait for Windows pipe operations to complete](0011-wait-for-windows-pipe-io.md) | Accepted |
 | 0012 | [Package the desktop and CLI together for Microsoft Store](0012-microsoft-store.md) | Accepted |
-| 0013 | [Track changes to board data separately from replication](0013-board-revisions.md) | Accepted |
+| 0013 | [Track changes to board data separately from replication](0013-board-revisions.md) | Accepted, extended by [0029](0029-pinned-board-reads.md) |
 | 0014 | [Stream oversized local replies on one connection](0014-stream-local-replies.md) | Accepted, extended by [0028](0028-agent-board-pages.md) |
 | 0015 | [Resolve the display language on each desktop](0015-desktop-language.md) | Accepted |
 | 0016 | [Use GitHub closure times for the board summary](0016-issue-closure-times.md) | Accepted, extended by [0026](0026-missing-closure-times.md) |
@@ -30,5 +30,6 @@
 | 0026 | [Recover missing GitHub closure times on completed issues](0026-missing-closure-times.md) | Accepted |
 | 0027 | [Query the Windows caller and its ancestors directly](0027-windows-process-lookups.md) | Accepted |
 | 0028 | [Return visible board summaries in ID order](0028-agent-board-pages.md) | Accepted |
+| 0029 | [Pin a board read before releasing live state](0029-pinned-board-reads.md) | Accepted |
 
 [Development guide](../development.md)
