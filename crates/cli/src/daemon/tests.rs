@@ -1328,7 +1328,7 @@ fn closure_time_poll_repairs_peer_cards_in_batches_and_skips_unknown_results() -
         }))?;
     }
     app.shared.lock().store.apply(peer.delta(&json!({}))?)?;
-    let mut deferred = HashMap::new();
+    let mut deferred = sync::ClosureRetries::default();
     app.backfill_closure_times(Some(&mut deferred), |repo, numbers| {
         assert_eq!(repo, "org/repo");
         assert_eq!(numbers, (2..=limit + 1).collect::<Vec<_>>());
@@ -1361,6 +1361,49 @@ fn closure_time_poll_repairs_peer_cards_in_batches_and_skips_unknown_results() -
         assert_eq!(card["closed_at"].is_string(), (8..=limit).contains(&n));
     }
     assert_eq!(peer.get("gh:org/repo#7")?.unwrap()["status"], "todo");
+    Ok(())
+}
+
+#[test]
+fn closure_poll_rechecks_changed_boards_and_due_retries() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let mut retries = sync::ClosureRetries::default();
+    let add = |repo: &str| {
+        let fields = json!({"kind":"issue","repo":repo,"number":1,"status":"done"});
+        app.shared.lock().store.append(
+            &format!("gh:{repo}#1"),
+            json!({"op":"github","at":now(),"fields":fields}),
+        )
+    };
+    add("org/one")?;
+    app.backfill_closure_times(Some(&mut retries), |_, _| bail!("offline"))?;
+    app.backfill_closure_times(Some(&mut retries), |_, _| panic!("early retry"))?;
+    let idle = retries.idle.unwrap();
+    app.backfill_closure_times(Some(&mut retries), |_, _| panic!("early retry"))?;
+    assert_eq!(retries.idle, Some(idle));
+    add("org/two")?;
+    let mut calls = Vec::new();
+    let mut lookup = |repo: &str, _: &[u64]| {
+        calls.push(repo.to_owned());
+        Ok(Vec::new())
+    };
+    app.backfill_closure_times(Some(&mut retries), &mut lookup)?;
+    app.backfill_closure_times(Some(&mut retries), &mut lookup)?;
+    assert_eq!(calls, ["org/two"]);
+    let due = Instant::now();
+    retries.idle.as_mut().unwrap().2 = Some(due);
+    retries.waiting.insert("gh:org/one#1".into(), due);
+    app.backfill_closure_times(Some(&mut retries), |repo, _| {
+        calls.push(repo.to_owned());
+        Ok(Vec::new())
+    })?;
+    assert_eq!(calls, ["org/two", "org/one"]);
+    calls.clear();
+    app.backfill_closure_times(None, |repo, _| {
+        calls.push(repo.to_owned());
+        Ok(Vec::new())
+    })?;
+    assert_eq!(calls, ["org/one", "org/two"]);
     Ok(())
 }
 

@@ -354,6 +354,24 @@ fn list_candidates(
 pub struct BoardSnapshot(Connection);
 
 impl BoardSnapshot {
+    /// Newest first. Avoid loading threads and attachments for a background poll.
+    pub fn missing_closure_times(self, since: DateTime<Utc>) -> Result<Vec<Value>> {
+        query_cards(
+            &self.0,
+            "SELECT json_object('id', id, 'repo', json_extract(value, '$.repo'),
+                    'number', json_extract(value, '$.number'),
+                    'generation', json_extract(value, '$.generation'),
+                    'updated_at', json_extract(value, '$.updated_at'))
+             FROM cards INDEXED BY missing_closure_times
+             WHERE json_extract(value, '$.kind') = 'issue'
+               AND json_extract(value, '$.status') = 'done'
+               AND json_extract(value, '$.closed_at') IS NULL
+               AND julianday(json_extract(value, '$.updated_at')) >= julianday(?1)
+             ORDER BY julianday(json_extract(value, '$.updated_at')) DESC, id",
+            [since.to_rfc3339()],
+        )
+    }
+
     pub fn cards(self, actor: &Value, filters: &Value, inbox: bool) -> Result<Vec<Value>> {
         create_card_views(&self.0)?;
         list_candidates(&self.0, actor, filters, inbox)
@@ -628,24 +646,6 @@ impl Store {
 
     pub fn issue_refresh_candidates(&self) -> Result<Vec<Value>> {
         query_cards(&self.db, REFRESH_ISSUES, [])
-    }
-
-    /// Newest first. Avoid loading threads and attachments for a background poll.
-    pub fn missing_closure_times(&self, since: DateTime<Utc>) -> Result<Vec<Value>> {
-        query_cards(
-            &self.db,
-            "SELECT json_object('id', id, 'repo', json_extract(value, '$.repo'),
-                    'number', json_extract(value, '$.number'),
-                    'generation', json_extract(value, '$.generation'),
-                    'updated_at', json_extract(value, '$.updated_at'))
-             FROM cards INDEXED BY missing_closure_times
-             WHERE json_extract(value, '$.kind') = 'issue'
-               AND json_extract(value, '$.status') = 'done'
-               AND json_extract(value, '$.closed_at') IS NULL
-               AND julianday(json_extract(value, '$.updated_at')) >= julianday(?1)
-             ORDER BY julianday(json_extract(value, '$.updated_at')) DESC, id",
-            [since.to_rfc3339()],
-        )
     }
 
     fn cursors(&self) -> Result<BTreeMap<String, i64>> {

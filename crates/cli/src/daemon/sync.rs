@@ -6,6 +6,14 @@ use std::time::Instant;
 
 mod closure_times;
 
+#[derive(Default)]
+pub(super) struct ClosureRetries {
+    pub(super) waiting: HashMap<String, Instant>,
+    // An empty search remains empty until the board changes, a retry
+    // becomes due, or the clock moves back across the retention cutoff.
+    pub(super) idle: Option<(u64, DateTime<Utc>, Option<Instant>)>,
+}
+
 impl Handler for Shared {
     fn summary(&self) -> Value {
         self.lock().store.summary().unwrap_or_else(|_| json!({}))
@@ -552,7 +560,7 @@ impl App {
         let app = self.clone();
         thread::spawn(move || {
             let mut retries = RepoRetries::default();
-            let mut deferred = HashMap::new();
+            let mut deferred = ClosureRetries::default();
             loop {
                 let _ = app.refresh_repos(&mut retries);
                 if app.github.is_connected() {
@@ -561,7 +569,7 @@ impl App {
                             .with_client(|client| client.by_number(repo, numbers))
                     });
                 } else {
-                    deferred.clear();
+                    deferred = ClosureRetries::default();
                 }
                 thread::sleep(Duration::from_secs(10));
             }
