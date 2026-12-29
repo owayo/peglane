@@ -1,6 +1,7 @@
 //! 実行中のプロセス情報はこの PC にだけ保管し、再開時はセッション ID だけ引き継ぐ。
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -11,21 +12,73 @@ use uuid::Uuid;
 
 use crate::launch;
 
+#[cfg(windows)]
+mod windows;
+
 const PROCESS_INTERVAL: Duration = Duration::from_secs(30);
 const START_TIMEOUT: i64 = 60;
 
-pub type ProcessProbe<'a> = dyn FnMut(&[Pid], ProcessRefreshKind) -> Option<System> + 'a;
-
-pub fn inspect(pids: &[Pid], kind: ProcessRefreshKind) -> Option<System> {
-    // PID の再利用を見分けるため、毎回新しいスナップショットを使う。
-    let mut system = System::new().ok()?;
-    system.refresh_processes_specifics(ProcessesToUpdate::Some(pids), true, kind);
-    Some(system)
+/// Keep only the information used during this request. In particular, no
+/// command line or process handle is retained by the session manager.
+#[derive(Default)]
+struct ProcessInfo {
+    started: u64,
+    // Windows FILETIME distinguishes processes born in the same Unix second.
+    created: Option<u64>,
+    parent: Option<Pid>,
+    exe: Option<PathBuf>,
+    provider: Option<&'static str>,
+    exited: bool,
 }
 
-// On Windows, each sysinfo refresh enumerates the process table even with
-// a PID filter. Keep a bounded list of PIDs to request together next time.
-// Never cache process details, desktop access or the resolved conversation.
+#[derive(Default)]
+pub struct ProcessSnapshot(BTreeMap<Pid, ProcessInfo>);
+
+pub type ProcessProbe<'a> = dyn FnMut(&[Pid], ProcessRefreshKind) -> Option<ProcessSnapshot> + 'a;
+
+pub fn inspect(pids: &[Pid], kind: ProcessRefreshKind) -> Option<ProcessSnapshot> {
+    let mut rows = BTreeMap::new();
+    #[cfg(windows)]
+    let pids = {
+        let mut missing = Vec::new();
+        for &pid in pids {
+            if let Some(info) = windows::query(pid, kind) {
+                rows.insert(pid, info);
+            } else {
+                missing.push(pid);
+            }
+        }
+        if missing.is_empty() {
+            return Some(ProcessSnapshot(rows));
+        }
+        missing
+    };
+    #[cfg(windows)]
+    let pids = pids.as_slice();
+    // On Windows only inaccessible processes or unsupported queries need
+    // enumeration. Batch these without replacing successful direct lookups.
+    let mut system = System::new().ok()?;
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(pids), true, kind);
+    for &pid in pids {
+        if let Some(p) = system.process(pid) {
+            rows.insert(
+                pid,
+                ProcessInfo {
+                    started: p.start_time(),
+                    created: None,
+                    parent: p.parent(),
+                    exe: p.exe().map(Path::to_owned),
+                    provider: process_provider(p.name(), p.cmd().get(1).map(|arg| arg.as_os_str())),
+                    exited: matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie),
+                },
+            );
+        }
+    }
+    Some(ProcessSnapshot(rows))
+}
+
+// Batch the likely ancestors so sysinfo needs only one refresh on macOS
+// and on Windows fallback. Never cache desktop access or a resolved caller.
 #[derive(Default)]
 pub struct McpAncestry(Mutex<VecDeque<Vec<Pid>>>);
 
@@ -40,7 +93,7 @@ pub struct CheckedPeer<'a> {
 struct Batch<'a> {
     ancestry: &'a McpAncestry,
     requested: Vec<Pid>,
-    snapshot: Option<System>,
+    snapshot: Option<ProcessSnapshot>,
 }
 
 impl McpAncestry {
@@ -94,8 +147,12 @@ impl McpAncestry {
 }
 
 /// デスクトップ専用の操作では、パイプやソケットから得た PID で実行ファイルを照合する。
-fn is_desktop(pid: Pid, system: Option<&System>) -> bool {
-    let Some(exe) = system.and_then(|s| s.process(pid)).and_then(|p| p.exe()) else {
+fn is_desktop(pid: Pid, system: Option<&ProcessSnapshot>) -> bool {
+    let Some(exe) = system
+        .and_then(|s| s.0.get(&pid))
+        .filter(|p| !p.exited)
+        .and_then(|p| p.exe.as_deref())
+    else {
         return false;
     };
     let Ok(server) = std::env::current_exe() else {
@@ -117,13 +174,19 @@ fn provider(name: &str) -> Option<&'static str> {
     }
 }
 
-fn process_provider(process: &sysinfo::Process) -> Option<&'static str> {
-    let name = process.name().to_string_lossy().to_ascii_lowercase();
-    if !matches!(name.as_str(), "node" | "node.exe" | "bun" | "bun.exe") {
-        return provider(&name);
+fn is_runtime(name: &OsStr) -> bool {
+    matches!(
+        name.to_string_lossy().to_ascii_lowercase().as_str(),
+        "node" | "node.exe" | "bun" | "bun.exe"
+    )
+}
+
+fn process_provider(name: &OsStr, script: Option<&OsStr>) -> Option<&'static str> {
+    if !is_runtime(name) {
+        return provider(&name.to_string_lossy());
     }
     // Inspect the script argument only, never prompts, flags or the environment.
-    let script = process.cmd().get(1)?.to_string_lossy().replace('\\', "/");
+    let script = script?.to_string_lossy().replace('\\', "/");
     if script.ends_with("/@anthropic-ai/claude-code/cli.js") {
         Some("claude-code")
     } else if script.ends_with("/@openai/codex/bin/codex.js") {
@@ -139,12 +202,14 @@ fn process_provider(process: &sysinfo::Process) -> Option<&'static str> {
 struct McpPeer {
     pid: u32,
     started: u64,
+    created: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
 pub struct Caller {
     pid: u32,
     started: u64,
+    created: Option<u64>,
     provider: &'static str,
     bridge: Option<McpPeer>,
 }
@@ -159,15 +224,18 @@ impl CheckedPeer<'_> {
         let mut caller = Caller {
             pid: self.pid,
             started: 0,
+            created: None,
             provider: hint.and_then(provider).unwrap_or("human"),
             bridge: self.batch.as_ref().map(|_| McpPeer {
                 pid: self.pid,
                 started: 0,
+                created: None,
             }),
         };
         let mut pid = Pid::from_u32(self.pid);
         let mut path = Vec::new();
         let mut child_started = u64::MAX;
+        let mut child_created = None;
         let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
         for depth in 0..32 {
             // Walk only the current parent links, even if a PID has been reused.
@@ -183,32 +251,43 @@ impl CheckedPeer<'_> {
             if self.batch.is_some() {
                 path.push(pid);
             }
-            let Some(process) = snapshot.and_then(|s| s.process(pid)) else {
+            let Some(process) = snapshot.and_then(|s| s.0.get(&pid)) else {
                 break;
             };
-            if process.start_time() > child_started || process.start_time() == 0 {
+            if process.exited
+                || process.started == 0
+                || process.started > child_started
+                || process
+                    .created
+                    .zip(child_created)
+                    .is_some_and(|(parent, child)| parent > child)
+            {
                 break;
             }
-            child_started = process.start_time();
+            child_started = process.started;
+            child_created = process.created;
             if depth == 0
                 && let Some(bridge) = &mut caller.bridge
             {
                 bridge.started = child_started;
+                bridge.created = child_created;
             }
             // 端末のコマンドは呼び出すたびに PID が変わるため、親シェルで同じ実行を識別する。
             if depth < 2 {
                 caller.pid = pid.as_u32();
                 caller.started = child_started;
+                caller.created = child_created;
             }
             if depth != 0
-                && let Some(provider) = process_provider(process)
+                && let Some(provider) = process.provider
             {
                 caller.pid = pid.as_u32();
                 caller.started = child_started;
+                caller.created = child_created;
                 caller.provider = provider;
                 break;
             }
-            let Some(parent) = process.parent() else {
+            let Some(parent) = process.parent else {
                 break;
             };
             if parent == pid || parent.as_u32() <= 1 {
@@ -228,6 +307,9 @@ impl Caller {
         self.started != 0
             && holder["pid"] == self.pid
             && holder["started"] == self.started
+            && holder["started_ticks"]
+                .as_u64()
+                .is_none_or(|t| self.created == Some(t))
             && holder["provider"] == self.provider
     }
 
@@ -277,8 +359,9 @@ impl ProcessCheck {
             return Self::default();
         };
         self.live.retain(|_, holder| exited(&system, holder));
-        self.mcp_runs
-            .retain(|peer, _| exited_pid(&system, Pid::from_u32(peer.pid), peer.started));
+        self.mcp_runs.retain(|peer, _| {
+            exited_pid(&system, Pid::from_u32(peer.pid), peer.started, peer.created)
+        });
         self
     }
 }
@@ -524,6 +607,11 @@ impl Sessions {
         holder["node"] = settings["name"].clone();
         holder["pid"] = json!(caller.pid);
         holder["started"] = json!(caller.started);
+        // Keep Unix seconds for older holders. Never downgrade a precise match
+        // to seconds when a later Windows query cannot read creation time.
+        if let Some(ticks) = caller.created {
+            holder["started_ticks"] = json!(ticks);
+        }
         if let Some(id) = session {
             holder["session"] = json!(id);
         }
@@ -680,17 +768,25 @@ pub fn process_exited(holder: &Value, probe: &mut ProcessProbe<'_>) -> bool {
     exited(&system, holder)
 }
 
-fn exited(system: &System, holder: &Value) -> bool {
+fn exited(system: &ProcessSnapshot, holder: &Value) -> bool {
     let Some(pid) = pid(holder) else { return false };
-    exited_pid(system, pid, holder["started"].as_u64().unwrap_or_default())
+    exited_pid(
+        system,
+        pid,
+        holder["started"].as_u64().unwrap_or_default(),
+        holder["started_ticks"].as_u64(),
+    )
 }
 
-fn exited_pid(system: &System, pid: Pid, started: u64) -> bool {
-    match system.process(pid) {
+fn exited_pid(system: &ProcessSnapshot, pid: Pid, started: u64, created: Option<u64>) -> bool {
+    match system.0.get(&pid) {
         None => true,
         Some(p) => {
-            matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie)
-                || p.start_time() != 0 && started != 0 && started != p.start_time()
+            p.exited
+                || p.started != 0 && started != 0 && started != p.started
+                || p.created
+                    .zip(created)
+                    .is_some_and(|(current, prior)| current != prior)
         }
     }
 }
@@ -708,11 +804,76 @@ mod tests {
     const AGENT: Caller = Caller {
         pid: 17,
         started: 100,
+        created: None,
         provider: "codex",
         bridge: None,
     };
 
     const MCP: Caller = bridge(21, 101);
+
+    #[test]
+    fn only_live_ancestors_older_than_the_child_can_identify_a_session() {
+        let hints = McpAncestry::default();
+        let peer = Pid::from_u32(21);
+        let parent = Pid::from_u32(17);
+        let args = json!({"clientInfo":{"name":"codex"}});
+        let identify = |created, ancestor| {
+            hints.remember(vec![peer, parent]);
+            let checked = hints.check_peer(21, "whoami", &args, &mut |_, _| {
+                let mut rows = BTreeMap::from([(
+                    peer,
+                    ProcessInfo {
+                        started: 100,
+                        created: Some(created),
+                        parent: Some(parent),
+                        ..Default::default()
+                    },
+                )]);
+                if let Some((born, exited)) = ancestor {
+                    rows.insert(
+                        parent,
+                        ProcessInfo {
+                            started: 100,
+                            created: Some(born),
+                            exited,
+                            provider: Some("codex"),
+                            ..Default::default()
+                        },
+                    );
+                }
+                Some(ProcessSnapshot(rows))
+            });
+            assert!(!checked.desktop);
+            checked.identify(&args, false, &mut |_, _| unreachable!())
+        };
+        let first = identify(20, Some((10, false)));
+        assert_eq!(first.pid, 17);
+        // Same PID and Unix second, distinct Windows creation times.
+        let recycled = identify(21, Some((10, false)));
+        let mut sessions = Sessions::default();
+        let original = sessions.bind(first, &Value::Null, &args, "whoami");
+        assert_eq!(original["started"], 100);
+        assert!(first.matches(&original));
+        assert!(!identify(22, Some((11, false))).matches(&original));
+        assert!(
+            !Caller {
+                created: None,
+                ..first
+            }
+            .matches(&original)
+        );
+        assert!(
+            sessions.bind(recycled, &Value::Null, &args, "whoami")["session_error"].is_string()
+        );
+        for ancestor in [Some((30, false)), Some((10, true)), None] {
+            let other = identify(20, ancestor);
+            assert_eq!(other.pid, 21);
+            assert!(
+                sessions.bind(other, &Value::Null, &args, "whoami")["session_error"].is_string()
+            );
+        }
+        assert_eq!(sessions.list(), [original]);
+    }
 
     #[test]
     fn stale_pid_hints_cannot_identify_a_missing_peer_or_grant_desktop_access() {
@@ -728,7 +889,7 @@ mod tests {
         let missing = hints.check_peer(pid, "whoami", &args, &mut |pids, _| {
             assert!(hints.0.try_lock().is_ok());
             assert_eq!(pids[0].as_u32(), pid);
-            Some(System::new().unwrap())
+            Some(ProcessSnapshot::default())
         });
         assert!(!missing.desktop);
         let caller = missing.identify(&args, false, &mut |_, _| panic!("missing peer"));
@@ -768,7 +929,11 @@ mod tests {
 
     const fn bridge(pid: u32, started: u64) -> Caller {
         Caller {
-            bridge: Some(McpPeer { pid, started }),
+            bridge: Some(McpPeer {
+                pid,
+                started,
+                created: None,
+            }),
             ..AGENT
         }
     }
@@ -1058,6 +1223,7 @@ mod tests {
         let peer = McpPeer {
             pid: std::process::id(),
             started: 1,
+            created: None,
         };
         sessions.mcp_runs.insert(peer, Some("old".into()));
         let check = sessions.process_check();
@@ -1103,7 +1269,7 @@ mod tests {
         let system = inspect(&[pid], ProcessRefreshKind::nothing()).unwrap();
         let owner = Caller {
             pid: pid.as_u32(),
-            started: system.process(pid).unwrap().start_time(),
+            started: system.0[&pid].started,
             ..AGENT
         };
         let mut sessions = Sessions::default();

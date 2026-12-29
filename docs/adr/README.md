@@ -28,5 +28,6 @@
 | 0024 | [Start the Windows daemon without a console at sign-in](0024-windows-logon-launcher.md) | Accepted |
 | 0025 | [Let Windows manage the sign-in preference for each edition](0025-windows-startup-setting.md) | Accepted |
 | 0026 | [Recover missing GitHub closure times on completed issues](0026-missing-closure-times.md) | Accepted |
+| 0027 | [Query the Windows caller and its ancestors directly](0027-windows-process-lookups.md) | Accepted |
 
 [Development guide](../development.md)
