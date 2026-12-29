@@ -51,6 +51,7 @@ struct CardVersion {
 struct State {
     store: Store,
     card_version: Option<CardVersion>,
+    observed: HashMap<String, (u64, Value)>,
     #[cfg(test)]
     snapshot_reads: usize,
     ballots: Ballots,
@@ -257,7 +258,18 @@ impl State {
                 && let Some(id) = h["run_id"].as_str()
             {
                 self.store.end_run(id)?;
+                self.observed.remove(id);
             }
+            return Ok(());
+        }
+        // A delayed replay can change a claim without a new hook. Only reuse
+        // an observation while both the board and this actor are unchanged.
+        let run = h["run_id"].as_str();
+        let revision = self.store.card_revision();
+        if let Some((seen, actor)) = run.and_then(|id| self.observed.get(id))
+            && *seen == revision
+            && actor == h
+        {
             return Ok(());
         }
         for c in self.store.rebind_candidates(h)? {
@@ -297,6 +309,15 @@ impl State {
             {
                 self.write(&c, h, json!({"op":"rebind","holder":h}))?;
             }
+        }
+        if let Some(id) = run
+            && revision == self.store.card_revision()
+        {
+            // Bound memory even if processes disappear without a SessionEnd.
+            if self.observed.len() >= 128 {
+                self.observed.clear();
+            }
+            self.observed.insert(id.to_owned(), (revision, h.clone()));
         }
         Ok(())
     }
@@ -576,6 +597,8 @@ impl State {
         let mut cards = vec![];
         let stored = if method == "hook" {
             self.store.hook_candidates()?
+        } else if method == "inbox" || method == "board_list" {
+            self.store.list_candidates(actor, p, method == "inbox")?
         } else if let Some(repo) = p["repo"].as_str().filter(|repo| !repo.is_empty()) {
             self.store.repo_cards(repo, true)?
         } else {
@@ -959,6 +982,7 @@ pub fn run() -> Result<()> {
     let shared = Arc::new(Shared(Mutex::new(State {
         store,
         card_version: None,
+        observed: HashMap::new(),
         #[cfg(test)]
         snapshot_reads: 0,
         sessions,

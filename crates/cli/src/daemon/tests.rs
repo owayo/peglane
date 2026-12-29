@@ -19,6 +19,7 @@ fn sandbox_node(node: &str) -> Result<(App, TempDir)> {
     let shared = Arc::new(Shared(Mutex::new(State {
         store,
         card_version: None,
+        observed: HashMap::new(),
         snapshot_reads: 0,
         settings,
         sessions: Sessions::default(),
@@ -1011,6 +1012,27 @@ fn first_hook_rebinds_the_local_holder_by_run() -> Result<()> {
     assert!(s.store.rebind_candidates(&actor("other"))?.is_empty());
     s.observe_run(&holder)?;
     assert!(peglane_core::verify(&s.card(&params)?, &holder, Some(1)));
+    Ok(())
+}
+
+#[test]
+fn filtered_lists_and_empty_inbox_skip_the_full_board() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let me = actor("owner");
+    let other = actor("other");
+    let params = json!({"card":"org/repo#1","github_state":authored(1)});
+    app.claim(&params, &me, false)?;
+    let inbox = app.snapshot("inbox", &json!({}), &other)?;
+    assert_eq!(inbox["cards"], json!([]));
+    for filter in [
+        json!({"mine":true}),
+        json!({"column":"doing"}),
+        json!({"to_me":true}),
+    ] {
+        let list = app.snapshot("board_list", &filter, &me)?;
+        assert_eq!(list["cards"][0]["id"], "gh:org/repo#1");
+    }
+    assert_eq!(app.shared.lock().snapshot_reads, 0);
     Ok(())
 }
 

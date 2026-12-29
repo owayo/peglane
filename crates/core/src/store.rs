@@ -31,6 +31,111 @@ const REPO_CARDS: &str = "
             AND json_extract(value, '$.created_feed') IS NOT NULL
     ) ORDER BY id";
 
+// Match addressed(): missing and non-string fields impose no restriction.
+// Use exactly the same expressions in the destination index and its lookups.
+fn destination_keys(path: &str) -> [String; 3] {
+    ["node", "os", "provider"].map(|key| {
+        format!(
+            "CASE WHEN json_type(value, '{path}.{key}') = 'text'
+                 THEN json_extract(value, '{path}.{key}') ELSE '' END"
+        )
+    })
+}
+
+fn destination_match(path: &str) -> String {
+    let [node, os, provider] = destination_keys(path);
+    format!(
+        "{node} IN ('', 'any', ?, ?) AND {os} IN ('', 'any', ?) AND {provider} IN ('', 'any', ?)"
+    )
+}
+
+const HELD_IDS: &str = "SELECT id FROM cards
+    WHERE json_extract(value, '$.holder.node_id') IS ?
+      AND json_extract(value, '$.holder.session') = ?
+      AND json_extract(value, '$.holder.provider') IS ?";
+
+// Intersect indexed ID sets, then restore the selectors needed by created_feeds.
+// Only static predicates are joined here. All caller input is bound separately.
+fn list_query<'a>(
+    actor: &'a Value,
+    filters: &'a Value,
+    inbox: bool,
+) -> Option<(String, Vec<Option<&'a str>>)> {
+    let identity = ["node_id", "session", "provider"].map(|k| actor[k].as_str());
+    let destination = ["node", "node_id", "os", "provider"].map(|k| actor[k].as_str());
+    let mut queries = Vec::new();
+    let mut args = Vec::new();
+    if filters["mine"] == true {
+        queries.push(HELD_IDS.to_owned());
+        args.extend(identity);
+    } else if inbox {
+        // A holder may see a conflict even without a reply. Links to other
+        // PR holders are resolved by current_cards, outside the ID filter.
+        queries.push(format!(
+            "{HELD_IDS}
+                   AND (json_array_length(value, '$.thread') > 0
+                        OR json_extract(value, '$.conflict') = 1
+                        OR json_extract(value, '$.kind') = 'pr'
+                        OR json_extract(value, '$.pr') IS NOT NULL)
+             UNION ALL SELECT id FROM cards
+                 WHERE json_extract(value, '$.creator.node_id') IS ?
+                   AND json_extract(value, '$.creator.session') = ?
+                   AND json_extract(value, '$.creator.provider') IS ?
+                   AND json_array_length(value, '$.thread') > 0
+             UNION ALL SELECT id FROM cards WHERE json_extract(value, '$.conflict') = 1
+                   AND EXISTS (
+                       SELECT 1 FROM json_each(cards.value, '$.other_claimants') AS other
+                       WHERE other.type = 'object'
+                         AND json_extract(other.value, '$.node_id') IS ?
+                         AND json_extract(other.value, '$.session') = ?
+                         AND json_extract(other.value, '$.provider') IS ?
+                   )
+             UNION ALL SELECT id FROM cards INDEXED BY pending_requests
+                 WHERE json_extract(value, '$.kind') = 'request'
+                   AND json_extract(value, '$.status') = 'todo'
+                   AND json_extract(value, '$.approved') = 1 AND {}
+             UNION ALL SELECT id FROM cards INDEXED BY approved_handoffs
+                 WHERE json_extract(value, '$.handoff.approved') = 1 AND {}",
+            destination_match("$.to"),
+            destination_match("$.handoff.to")
+        ));
+        args.extend(identity); // holder
+        args.extend(identity); // creator
+        args.extend(identity); // losing claimant
+        args.extend(destination); // request
+        args.extend(destination); // handoff
+    }
+    if let Some(repo) = filters["repo"].as_str().filter(|s| !s.is_empty()) {
+        queries.push(
+            "SELECT id FROM cards WHERE json_extract(value, '$.repo') COLLATE NOCASE = ?".into(),
+        );
+        args.push(Some(repo));
+    }
+    if let Some(status) = filters["column"].as_str() {
+        queries.push("SELECT id FROM cards WHERE json_extract(value, '$.status') = ?".into());
+        args.push(Some(status));
+    }
+    if filters["to_me"] == true {
+        queries.push(format!(
+            "SELECT id FROM cards WHERE {}",
+            destination_match("$.to")
+        ));
+        args.extend(destination);
+    }
+    if queries.is_empty() {
+        return None;
+    }
+    let ids = queries.join(" INTERSECT ");
+    let sql = format!(
+        "SELECT value FROM current_cards WHERE id IN (
+            {ids}
+            UNION ALL SELECT id FROM cards WHERE json_extract(value, '$.kind') = 'sync'
+                AND json_extract(value, '$.created_feed') IS NOT NULL
+        ) ORDER BY id"
+    );
+    Some((sql, args))
+}
+
 // Manual refresh can close outstanding issues and reopen completed issues
 // from a Created feed. Keep the predicate in sync with refresh_issue_ids.
 const REFRESH_ISSUES: &str = "
@@ -53,7 +158,7 @@ const PR_CARDS: &str = "
 // remove a conflict. Feed selectors are needed by the normal visibility check.
 const HOOK_CARDS: &str = "
     SELECT value FROM current_cards WHERE id IN (
-        SELECT id FROM cards
+        SELECT id FROM cards INDEXED BY pending_requests
          WHERE json_extract(value, '$.kind') = 'request'
            AND json_extract(value, '$.status') = 'todo'
            AND json_extract(value, '$.approved') = 1
@@ -219,6 +324,12 @@ impl Store {
              CREATE INDEX IF NOT EXISTS rebind_session ON cards (
                 json_extract(value, '$.holder.node_id'), json_extract(value, '$.holder.session'), id
              ) WHERE json_extract(value, '$.holder.session') IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS creator_session ON cards (
+                json_extract(value, '$.creator.node_id'), json_extract(value, '$.creator.session'), id
+             ) WHERE json_extract(value, '$.creator.session') IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS card_status ON cards (json_extract(value, '$.status'), id);
+             CREATE INDEX IF NOT EXISTS approved_handoffs ON cards (id)
+                WHERE json_extract(value, '$.handoff.approved') = 1;
              CREATE INDEX IF NOT EXISTS starting_run ON cards (
                 json_extract(value, '$.holder.run_id'), id
              ) WHERE json_extract(value, '$.holder.state') = 'starting';
@@ -268,8 +379,10 @@ impl Store {
               WHEN 'issue' THEN 'gh:' || lower(coalesce(json_extract(value, '$.pr_repo'),
                   json_extract(value, '$.repo'))) || '#' || json_extract(value, '$.pr')
             END END";
+        let destination = destination_keys("$.to").join(", ");
         db.execute_batch(&format!(
-            "CREATE INDEX IF NOT EXISTS held_pr ON cards ({HELD_PR}) WHERE {HELD_PR} IS NOT NULL;
+            "CREATE INDEX IF NOT EXISTS card_destination ON cards ({destination}, id);
+             CREATE INDEX IF NOT EXISTS held_pr ON cards ({HELD_PR}) WHERE {HELD_PR} IS NOT NULL;
              CREATE INDEX IF NOT EXISTS pr_alias ON cards ({ALIAS}, id) WHERE {ALIAS} IS NOT NULL;
              CREATE TEMP VIEW pr_aliases AS SELECT id, {ALIAS} AS alias FROM cards;
              CREATE TEMP VIEW linked_cards AS
@@ -442,6 +555,20 @@ impl Store {
 
     pub fn cards(&self) -> Result<Vec<Value>> {
         self.query_cards("SELECT value FROM current_cards ORDER BY id", [])
+    }
+
+    /// Restrict full card reads before deriving conflicts. Visibility, unread
+    /// replies and the final filter checks still belong to the caller.
+    pub fn list_candidates(
+        &self,
+        actor: &Value,
+        filters: &Value,
+        inbox: bool,
+    ) -> Result<Vec<Value>> {
+        let Some((sql, args)) = list_query(actor, filters, inbox) else {
+            return self.cards();
+        };
+        self.query_cards(&sql, rusqlite::params_from_iter(args))
     }
 
     pub fn hook_candidates(&self) -> Result<Vec<Value>> {
@@ -868,6 +995,194 @@ mod tests {
         assert_eq!(cards[0]["pr_conflict"], true);
         assert_eq!(store.repo_cards("org/repo", true)?.len(), 2);
         assert!(store.repo_cards("org/empty", false)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn list_queries_use_indexes_before_reading_cards() -> Result<()> {
+        let store = memory("one")?;
+        let actor = json!({"node_id":"one","session":"chat","provider":"codex"});
+        for (filters, inbox, indexes) in [
+            (json!({"mine":true}), false, &["rebind_session"][..]),
+            (json!({"column":"todo"}), false, &["card_status"]),
+            (json!({"to_me":true}), false, &["card_destination"]),
+            (json!({"repo":"org/work"}), false, &["card_repo"]),
+            (
+                json!({}),
+                true,
+                &[
+                    "rebind_session",
+                    "creator_session",
+                    "pending_requests",
+                    "approved_handoffs",
+                    "rebind_conflict",
+                ],
+            ),
+        ] {
+            let (sql, args) = list_query(&actor, &filters, inbox).unwrap();
+            let plan = store
+                .db
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(rusqlite::params_from_iter(args), |row| {
+                    row.get::<_, String>(3)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for index in indexes.iter().chain(["feed_selectors"].iter()) {
+                assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
+            }
+            assert!(!plan.iter().any(|step| step == "SCAN cards"), "{plan:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn list_candidates_decode_only_matching_cards_and_selectors() -> Result<()> {
+        let store = memory("one")?;
+        let actor =
+            json!({"node_id":"one","node":"Home","os":"macos","session":"s","provider":"codex"});
+        let insert = |id: &str, mut card: Value| -> Result<()> {
+            card["id"] = json!(id);
+            store.db.execute(
+                "INSERT INTO cards VALUES (?, ?)",
+                params![id, card.to_string()],
+            )?;
+            Ok(())
+        };
+        for n in 1..=300 {
+            insert(
+                &format!("gh:org/archive#{n}"),
+                json!({"kind":"issue","status":"done",
+                "repo":"org/archive","to":{"node":"Work"},"holder":{"node_id":"one","session":"other"}}),
+            )?;
+        }
+        let ids = |filters: Value, inbox: bool| -> Result<Vec<String>> {
+            Ok(store
+                .list_candidates(&actor, &filters, inbox)?
+                .iter()
+                .map(|c| c["id"].as_str().unwrap().to_owned())
+                .collect())
+        };
+        insert(
+            "unrelated",
+            json!({"to":{"node":"Work"},"conflict":true,"other_claimants":[{"session":"another"}]}),
+        )?;
+        insert(
+            "no-reply",
+            json!({"to":{"node":"Work"},"creator":actor,"thread":[]}),
+        )?;
+        assert!(ids(json!({}), true)?.is_empty());
+        for filter in [
+            json!({"mine":true}),
+            json!({"to_me":true}),
+            json!({"column":"todo"}),
+            json!({"repo":"org/work"}),
+        ] {
+            assert!(ids(filter, false)?.is_empty());
+        }
+        insert(
+            "sync:created:one",
+            json!({"kind":"sync","created_feed":"user"}),
+        )?;
+        insert(
+            "a",
+            json!({"kind":"issue","status":"review","repo":"Org/Work","pr_repo":"org/shared","pr":1,
+            "to":{"node":"one","provider":"any","os":""},"holder":actor}),
+        )?;
+        insert(
+            "b",
+            json!({"kind":"pr","holder":{"node_id":"one","session":"s","provider":"other"}}),
+        )?;
+        insert(
+            "gh:org/shared#1",
+            json!({"kind":"pr","holder":{"session":"another"}}),
+        )?;
+        insert(
+            "c",
+            json!({"kind":"request","approved":true,"status":"todo","to":{"node":"Home"}}),
+        )?;
+        insert(
+            "d",
+            json!({"kind":"request","approved":false,"status":"todo","to":{}}),
+        )?;
+        insert(
+            "e",
+            json!({"kind":"request","approved":true,"status":"todo","to":{"os":"other"}}),
+        )?;
+        insert(
+            "f",
+            json!({"handoff":{"approved":true,"to":{"node":"any","os":"macos","provider":"codex"}}}),
+        )?;
+        insert(
+            "g",
+            json!({"handoff":{"approved":false,"to":{"node":"Home"}}}),
+        )?;
+        insert(
+            "h",
+            json!({"handoff":{"approved":true,"to":{"provider":"other"}}}),
+        )?;
+        insert(
+            "i",
+            json!({"creator":actor,"thread":[{"op":"comment","note":"reply"}]}),
+        )?;
+        insert("j", json!({"conflict":true,"other_claimants":[actor]}))?;
+        insert(
+            "k",
+            json!({"holder":actor,"thread":[{"op":"comment","note":"reply"}]}),
+        )?;
+        insert("l", json!({"holder":actor,"conflict":true}))?;
+        let filters = json!({"repo":"org/WORK","column":"review","to_me":true,"mine":true});
+        assert_eq!(ids(filters.clone(), false)?, ["a", "sync:created:one"]);
+        assert_eq!(ids(filters, true)?, ["a", "sync:created:one"]);
+        assert_eq!(
+            ids(json!({"mine":true}), false)?,
+            ["a", "k", "l", "sync:created:one"]
+        );
+        assert_eq!(
+            ids(json!({"column":"todo","to_me":true}), false)?,
+            ["c", "d", "sync:created:one"]
+        );
+        let incoming = store.list_candidates(&actor, &json!({}), true)?;
+        assert_eq!(incoming[0]["pr_conflict"], true);
+        assert_eq!(
+            ids(json!({}), true)?,
+            ["a", "c", "f", "i", "j", "k", "l", "sync:created:one"]
+        );
+        assert_eq!(
+            store.list_candidates(&actor, &json!({}), false)?,
+            store.cards()?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn list_candidates_follow_replicated_destination_and_holder_changes() -> Result<()> {
+        let mut source = memory("source")?;
+        let mut local = memory("one")?;
+        let id = "gh:org/repo#1";
+        let actor = json!({"node_id":"one","session":"chat","provider":"codex"});
+        let stamp = source.stamp();
+        source.append(
+            id,
+            json!({"op":"claim","base":0,"stamp":stamp,"holder":actor,
+            "fields":{"kind":"issue","to":{"node":"one"}}}),
+        )?;
+        local.apply(source.delta(&local.summary()?)?)?;
+        source.append(id, json!({"op":"patch","fields":{"to":{"node":"two"}}}))?;
+        source.append(
+            id,
+            json!({"op":"rebind","owner":stamp,"holder":{"node_id":"two","session":"chat","provider":"codex"}}),
+        )?;
+        let batch = source.delta(&local.summary()?)?;
+        local.apply(json!([batch[1]]))?;
+        let filters = [json!({"mine":true}), json!({"to_me":true})];
+        for f in &filters {
+            assert_eq!(local.list_candidates(&actor, f, false)?.len(), 1);
+        }
+        local.apply(batch.clone())?;
+        local.apply(batch)?;
+        for f in &filters {
+            assert!(local.list_candidates(&actor, f, false)?.is_empty());
+        }
         Ok(())
     }
 
