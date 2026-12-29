@@ -1373,6 +1373,50 @@ mod tests {
     }
 
     #[test]
+    fn batch_checks_tail_order_for_each_card_independently() -> Result<()> {
+        let mut store = memory("local")?;
+        store.append_many([
+            ("R1".into(), create("A")),
+            ("R2".into(), create("B")),
+            (SYNC.into(), synced(1)),
+        ])?;
+        REPLAYED.set(0);
+        store.append_many([
+            ("R1".into(), patch("C")),
+            ("R2".into(), patch("D")),
+            (SYNC.into(), synced(2)),
+        ])?;
+        assert_eq!(REPLAYED.get(), 3);
+
+        // A delayed edit on R1 must not invalidate R2's ordered tail.
+        let packet = json!([
+            {"stamp":{"node":"peer","millis":1,"counter":0},"seq":1,"card":"R1","action":patch("Late")},
+            {"stamp":{"node":"peer","millis":4102444800000_i64,"counter":0},"seq":2,"card":"R2","action":patch("New")}
+        ]);
+        REPLAYED.set(0);
+        store.apply(packet.clone())?;
+        assert_eq!(REPLAYED.get(), 4);
+        REPLAYED.set(0);
+        store.apply(packet)?;
+        assert_eq!(REPLAYED.get(), 0);
+        for id in ["R1", "R2", SYNC] {
+            assert_eq!(store.get(id)?, replay_history(&store.db, id)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_sync_markers_only_replay_the_new_suffix() -> Result<()> {
+        let mut store = memory("one")?;
+        store.append_many((1..=8640).map(|n| (SYNC.to_owned(), synced(n))))?;
+        REPLAYED.set(0);
+        store.append_many([(SYNC.into(), synced(8641)), (SYNC.into(), synced(8642))])?;
+        assert_eq!(REPLAYED.get(), 2);
+        assert_eq!(store.get(SYNC)?, replay_history(&store.db, SYNC)?);
+        Ok(())
+    }
+
+    #[test]
     fn ordered_comments_replay_one_event_even_with_long_threads() -> Result<()> {
         let mut store = memory("one")?;
         let comment = |i| json!({"op":"comment","note":format!("Message {i}")});
@@ -1548,6 +1592,13 @@ mod tests {
             7,
         )?;
         check(&mut store, json!([event("a", 5, 60, 8)]), 1, 8)?;
+        // Adjacent sequence numbers alone do not guarantee clock order.
+        check(
+            &mut store,
+            json!([event("a", 6, 80, 10), event("a", 7, 70, 9)]),
+            10,
+            10,
+        )?;
         Ok(())
     }
 
@@ -1661,7 +1712,9 @@ mod tests {
         let mut dest = Store::open(&path, "mac")?;
         REPLAYED.set(0);
         dest.apply(json!([all[1]]))?;
-        assert_eq!(REPLAYED.get(), 3);
+        // R1 extends its cached state and R2 is created by the buffered event.
+        assert_eq!(REPLAYED.get(), 2);
+        assert_eq!(dest.cards()?, source.cards()?);
         assert_eq!(dest.summary()?, json!({"win":3}));
         assert_eq!(dest.get("R1")?.unwrap()["title"], "Hi");
         assert_eq!(dest.get("R2")?.unwrap()["title"], "Build on Mac");
