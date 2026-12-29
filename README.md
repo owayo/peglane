@@ -136,7 +136,7 @@ Use `make run` to install and open the app, or `make uninstall` to remove it whi
 
 In **Settings → This PC → Language**, choose **Auto**, **日本語** or **English**, then select **Save settings**. Updates preserve the language you already saved. New installations and older settings without a language use **Auto**.
 
-At startup, **Auto** uses the first Japanese or English entry in the operating system’s preferred languages. If neither appears, Peglane uses English. To check again after changing your OS preferences, select **Auto** again. This setting applies to the desktop, tray and notifications on this PC. It leaves card text and agent sessions unchanged.
+At startup, **Auto** uses the first Japanese or English entry in the operating system’s preferred languages. If neither appears, Peglane uses English. To check again after changing your OS preferences, select **Auto** again. This setting applies to the desktop, tray and notifications on this PC. It leaves card text and agent sessions unchanged. Changing only the language keeps sync running and sessions on other PCs visible.
 
 If a computer stays offline, Peglane waits 8 seconds before retrying a failed sync and doubles the delay up to 64 seconds. Rediscovery clears the delay. Claim votes still include offline computers. When a computer reconnects, Peglane can fetch up to eight extra batches of history per peer every four seconds. Regular updates take priority.
 

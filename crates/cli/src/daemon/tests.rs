@@ -46,6 +46,31 @@ fn sandbox_node(node: &str) -> Result<(App, TempDir)> {
 }
 
 #[test]
+fn local_settings_keep_peers_and_the_running_network() -> Result<()> {
+    let (app, dir) = sandbox()?;
+    let original = app.net();
+    let remote = vec![json!({"node_id":"two","session":"live"})];
+    app.shared
+        .lock()
+        .remote
+        .insert("two".into(), remote.clone());
+    app.shared.lock().paused = true;
+    original.set_paused(true);
+    app.configure(&json!({"language":"ja","notify_waiting":true}))?;
+    assert!(Arc::ptr_eq(&original, &app.net()));
+    assert_eq!(app.shared.lock().remote["two"], remote);
+    assert_eq!(app.shared.lock().settings["language"], "ja");
+    assert_eq!(config::read(dir.path())?["notify_waiting"], true);
+    assert!(app.shared.lock().paused);
+
+    app.configure(&json!({"name":"New name"}))?;
+    assert!(!Arc::ptr_eq(&original, &app.net()));
+    assert!(app.shared.lock().remote.is_empty());
+    assert!(app.shared.lock().paused);
+    Ok(())
+}
+
+#[test]
 fn conflict_notifications_follow_a_conversation_bound_after_sync() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let id = "gh:org/repo#2";

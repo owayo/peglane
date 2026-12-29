@@ -40,7 +40,7 @@ pub fn new_key() -> Result<String> {
     Ok(blake3::Hash::from_bytes(key).to_hex().to_string())
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub node_id: String,
     pub name: String,

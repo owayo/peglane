@@ -355,6 +355,11 @@ impl App {
         let old = self.shared.lock().settings.clone();
         let next = config::update(&old, patch)?;
         let cfg = config::network(&self.home, &next)?;
+        if cfg == config::network(&self.home, &old)? {
+            config::save(&self.home, &next)?;
+            self.shared.lock().settings = next;
+            return Ok(json!({"ok":true}));
+        }
         let was_paused = self.shared.lock().paused;
         net.shutdown();
         let replacement = Network::start(cfg, self.shared.clone()).and_then(|replacement| {
