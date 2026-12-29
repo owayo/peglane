@@ -171,6 +171,7 @@ pub struct CardFilters {
 
 pub struct CardResults<'a> {
     pub cards: Vec<&'a Value>,
+    pub hidden_issues: usize,
     pub total: usize,
     pub options: BTreeMap<&'static str, BTreeMap<String, usize>>,
     pub pc_labels: BTreeMap<String, String>,
@@ -278,11 +279,22 @@ impl CardIndex {
         self.inbox_counts[usize::from(show_done)]
     }
 
+    #[cfg(test)]
     pub fn results<'a>(
         &mut self,
         data: &'a Value,
         filters: &CardFilters,
         inbox_only: bool,
+    ) -> CardResults<'a> {
+        self.results_with_refresh(data, filters, inbox_only, None)
+    }
+
+    pub fn results_with_refresh<'a>(
+        &mut self,
+        data: &'a Value,
+        filters: &CardFilters,
+        inbox_only: bool,
+        report: Option<&IssueRefresh>,
     ) -> CardResults<'a> {
         if self.scope.as_ref().is_none_or(|scope| {
             scope.show_done != filters.show_done || scope.inbox_only != inbox_only
@@ -327,7 +339,11 @@ impl CardIndex {
             }
             &scope.matches
         };
+        let hidden_issues = report
+            .filter(|_| !inbox_only && filters.active())
+            .map_or(0, |report| report.hidden(cards, &self.positions, visible));
         CardResults {
+            hidden_issues,
             cards: visible.iter().map(|&i| &cards[i]).collect(),
             total: scope.entries.len(),
             options: scope.options.clone(),
@@ -459,17 +475,18 @@ impl IssueRefresh {
         })
     }
 
-    pub fn hidden(&self, snapshot: &Value, visible: &[&Value]) -> usize {
-        // The refresh response can arrive one tick before the updated snapshot.
-        // Missing or newly claimed issues are not hidden by filters.
-        let shown: BTreeSet<_> = visible.iter().map(|c| s(c, "id")).collect();
-        list(snapshot, "cards")
+    fn hidden(
+        &self,
+        cards: &[Value],
+        positions: &HashMap<Box<str>, usize>,
+        visible: &[usize],
+    ) -> usize {
+        // Both dropdowns and search preserve snapshot order. Ignore missing
+        // and newly claimed issues if the refresh reply arrives first.
+        self.ids
             .iter()
-            .filter(|c| {
-                c["status"] == "todo"
-                    && self.ids.contains(s(c, "id"))
-                    && !shown.contains(s(c, "id"))
-            })
+            .filter_map(|id| positions.get(id.as_str()))
+            .filter(|&&i| cards[i]["status"] == "todo" && visible.binary_search(&i).is_err())
             .count()
     }
 }
@@ -1006,16 +1023,24 @@ mod tests {
         .unwrap();
         assert_eq!((updated.closed, updated.unchecked), (2, 1));
         let mut filters = CardFilters::default();
-        assert_eq!(
-            report.hidden(&snapshot, &filters.results(&snapshot, false).cards),
-            0
-        );
+        let mut index = CardIndex::default();
+        index.update(&snapshot);
+        let mut hidden = |filters: &CardFilters, report: &IssueRefresh| {
+            index
+                .results_with_refresh(&snapshot, filters, false, Some(report))
+                .hidden_issues
+        };
+        assert_eq!(hidden(&filters, &report), 0);
         filters.query = "org/a".into();
-        assert_eq!(
-            report.hidden(&snapshot, &filters.results(&snapshot, false).cards),
-            1
-        );
-        assert_eq!(report.hidden(&snapshot, &[]), 2);
+        assert_eq!(hidden(&filters, &report), 1);
+        filters.query = "missing".into();
+        assert_eq!(hidden(&filters, &report), 2);
+        assert_eq!(hidden(&filters, &updated), 0);
+        filters.query.clear();
+        filters.values.insert("repo", "org/b".into());
+        assert_eq!(hidden(&filters, &report), 1);
+        filters.values.clear();
+        assert_eq!(hidden(&filters, &report), 0);
     }
 
     #[test]

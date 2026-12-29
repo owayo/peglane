@@ -727,9 +727,12 @@ impl Render for Screen {
         let sidebar;
         if self.page.has_cards() {
             self.ensure_search(window, cx);
-            let results =
-                self.card_index
-                    .results(&self.data, &self.filters, self.page == Page::Inbox);
+            let results = self.card_index.results_with_refresh(
+                &self.data,
+                &self.filters,
+                self.page == Page::Inbox,
+                self.refreshed.as_ref(),
+            );
             sidebar = self.sidebar(Some(&results), cx);
             workspace = workspace
                 .child(self.header(Some(&results), cx))

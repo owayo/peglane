@@ -135,7 +135,7 @@ impl Screen {
             if self.page == Page::Board
                 && let Some(report) = &self.refreshed
             {
-                header = header.child(self.issue_summary(report, &results.cards, cx));
+                header = header.child(self.issue_summary(report, results.hidden_issues, cx));
             }
         }
         header
@@ -236,12 +236,7 @@ impl Screen {
         toolbar
     }
 
-    fn issue_summary(&self, report: &IssueRefresh, visible: &[&Value], cx: &Context<Self>) -> Div {
-        let hidden = if self.filters.active() {
-            report.hidden(&self.data, visible)
-        } else {
-            0
-        };
+    fn issue_summary(&self, report: &IssueRefresh, hidden: usize, cx: &Context<Self>) -> Div {
         let message = if report.ids.is_empty() {
             t!("refresh_empty", login = &report.login).into_owned()
         } else {
