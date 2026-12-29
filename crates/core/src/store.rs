@@ -49,6 +49,10 @@ fn destination_match(path: &str) -> String {
     )
 }
 
+fn destination_args(actor: &Value) -> [Option<&str>; 4] {
+    ["node", "node_id", "os", "provider"].map(|k| actor[k].as_str())
+}
+
 const HELD_IDS: &str = "SELECT id FROM cards
     WHERE json_extract(value, '$.holder.node_id') IS ?
       AND json_extract(value, '$.holder.session') = ?
@@ -62,7 +66,7 @@ fn list_query<'a>(
     inbox: bool,
 ) -> Option<(String, Vec<Option<&'a str>>)> {
     let identity = ["node_id", "session", "provider"].map(|k| actor[k].as_str());
-    let destination = ["node", "node_id", "os", "provider"].map(|k| actor[k].as_str());
+    let destination = destination_args(actor);
     let mut queries = Vec::new();
     let mut args = Vec::new();
     if filters["mine"] == true {
@@ -90,7 +94,7 @@ fn list_query<'a>(
                          AND json_extract(other.value, '$.session') = ?
                          AND json_extract(other.value, '$.provider') IS ?
                    )
-             UNION ALL SELECT id FROM cards INDEXED BY pending_requests
+             UNION ALL SELECT id FROM cards INDEXED BY pending_destinations
                  WHERE json_extract(value, '$.kind') = 'request'
                    AND json_extract(value, '$.status') = 'todo'
                    AND json_extract(value, '$.approved') = 1 AND {}
@@ -156,22 +160,27 @@ const PR_CARDS: &str = "
 
 // Resolve links at read time: a change to a different card can create or
 // remove a conflict. Feed selectors are needed by the normal visibility check.
-const HOOK_CARDS: &str = "
+fn hook_cards() -> String {
+    format!(
+        "
     SELECT value FROM current_cards WHERE id IN (
-        SELECT id FROM cards INDEXED BY pending_requests
+        SELECT id FROM cards INDEXED BY pending_destinations
          WHERE json_extract(value, '$.kind') = 'request'
            AND json_extract(value, '$.status') = 'todo'
-           AND json_extract(value, '$.approved') = 1
+           AND json_extract(value, '$.approved') = 1 AND {}
         UNION ALL
         SELECT id FROM cards WHERE json_extract(value, '$.conflict') = 1
         UNION ALL
-        SELECT a.id FROM linked_cards a WHERE a.pr IS NOT NULL AND EXISTS (
-            SELECT 1 FROM linked_cards b WHERE b.pr = a.pr AND b.actor <> a.actor
-        )
+        SELECT a.id FROM linked_cards a
+        WHERE a.id IN (SELECT id FROM cards INDEXED BY held_pr WHERE {HELD_PR} IS NOT NULL)
+          AND EXISTS (SELECT 1 FROM linked_cards b WHERE b.pr = a.pr AND b.actor <> a.actor)
         UNION ALL
         SELECT id FROM cards WHERE json_extract(value, '$.kind') = 'sync'
             AND json_extract(value, '$.created_feed') IS NOT NULL
-    ) ORDER BY id";
+    ) ORDER BY id",
+        destination_match("$.to")
+    )
+}
 
 // Keep each holder lookup on a two-column index. UNION deduplicates
 // matches across run, session, creator and losing claims.
@@ -345,6 +354,34 @@ fn list_candidates(
 pub struct BoardSnapshot(Connection);
 
 impl BoardSnapshot {
+    pub fn monitored_cards(self, repo: &str) -> Result<Vec<Value>> {
+        create_card_views(&self.0)?;
+        query_cards(&self.0, REPO_CARDS, params![repo, false])
+    }
+
+    pub fn issue_refresh_candidates(self) -> Result<Vec<Value>> {
+        create_card_views(&self.0)?;
+        query_cards(&self.0, REFRESH_ISSUES, [])
+    }
+
+    /// Newest first. Avoid loading threads and attachments for a background poll.
+    pub fn missing_closure_times(self, since: DateTime<Utc>) -> Result<Vec<Value>> {
+        query_cards(
+            &self.0,
+            "SELECT json_object('id', id, 'repo', json_extract(value, '$.repo'),
+                    'number', json_extract(value, '$.number'),
+                    'generation', json_extract(value, '$.generation'),
+                    'updated_at', json_extract(value, '$.updated_at'))
+             FROM cards INDEXED BY missing_closure_times
+             WHERE json_extract(value, '$.kind') = 'issue'
+               AND json_extract(value, '$.status') = 'done'
+               AND json_extract(value, '$.closed_at') IS NULL
+               AND julianday(json_extract(value, '$.updated_at')) >= julianday(?1)
+             ORDER BY julianday(json_extract(value, '$.updated_at')) DESC, id",
+            [since.to_rfc3339()],
+        )
+    }
+
     pub fn cards(self, actor: &Value, filters: &Value, inbox: bool) -> Result<Vec<Value>> {
         create_card_views(&self.0)?;
         list_candidates(&self.0, actor, filters, inbox)
@@ -415,10 +452,6 @@ impl Store {
              CREATE INDEX IF NOT EXISTS card_repo ON cards (
                 json_extract(value, '$.repo') COLLATE NOCASE, id
              ) WHERE json_extract(value, '$.repo') IS NOT NULL;
-             CREATE INDEX IF NOT EXISTS pending_requests ON cards (id)
-                WHERE json_extract(value, '$.kind') = 'request'
-                  AND json_extract(value, '$.status') = 'todo'
-                  AND json_extract(value, '$.approved') = 1;
              CREATE INDEX IF NOT EXISTS cards_with_attachments ON cards (id)
                 WHERE json_array_length(value, '$.attachments') > 0;
              CREATE INDEX IF NOT EXISTS feed_selectors ON cards (id)
@@ -432,6 +465,10 @@ impl Store {
         let destination = destination_keys("$.to").join(", ");
         db.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS card_destination ON cards ({destination}, id);
+             CREATE INDEX IF NOT EXISTS pending_destinations ON cards ({destination}, id)
+                WHERE json_extract(value, '$.kind') = 'request'
+                  AND json_extract(value, '$.status') = 'todo'
+                  AND json_extract(value, '$.approved') = 1;
              CREATE INDEX IF NOT EXISTS held_pr ON cards ({HELD_PR}) WHERE {HELD_PR} IS NOT NULL;
              CREATE INDEX IF NOT EXISTS pr_alias ON cards ({ALIAS}, id) WHERE {ALIAS} IS NOT NULL;"
         ))?;
@@ -603,8 +640,8 @@ impl Store {
         query_cards(&self.db, ALL_CARDS, [])
     }
 
-    pub fn hook_candidates(&self) -> Result<Vec<Value>> {
-        query_cards(&self.db, HOOK_CARDS, [])
+    pub fn hook_candidates(&self, actor: &Value) -> Result<Vec<Value>> {
+        query_cards(&self.db, &hook_cards(), destination_args(actor))
     }
 
     /// Look up aliases even before a claim. For a vote, also include the
@@ -619,24 +656,6 @@ impl Store {
 
     pub fn issue_refresh_candidates(&self) -> Result<Vec<Value>> {
         query_cards(&self.db, REFRESH_ISSUES, [])
-    }
-
-    /// Newest first. Avoid loading threads and attachments for a background poll.
-    pub fn missing_closure_times(&self, since: DateTime<Utc>) -> Result<Vec<Value>> {
-        query_cards(
-            &self.db,
-            "SELECT json_object('id', id, 'repo', json_extract(value, '$.repo'),
-                    'number', json_extract(value, '$.number'),
-                    'generation', json_extract(value, '$.generation'),
-                    'updated_at', json_extract(value, '$.updated_at'))
-             FROM cards INDEXED BY missing_closure_times
-             WHERE json_extract(value, '$.kind') = 'issue'
-               AND json_extract(value, '$.status') = 'done'
-               AND json_extract(value, '$.closed_at') IS NULL
-               AND julianday(json_extract(value, '$.updated_at')) >= julianday(?1)
-             ORDER BY julianday(json_extract(value, '$.updated_at')) DESC, id",
-            [since.to_rfc3339()],
-        )
     }
 
     fn cursors(&self) -> Result<BTreeMap<String, i64>> {
@@ -906,17 +925,20 @@ mod tests {
     #[test]
     fn hook_candidates_skip_unrelated_issues_and_resolve_pr_conflicts() -> Result<()> {
         let store = memory("one")?;
-        let sql = format!("EXPLAIN QUERY PLAN {HOOK_CARDS}");
+        let actor = json!({"node":"Desk","node_id":"one","os":"windows","provider":"codex"});
+        let sql = format!("EXPLAIN QUERY PLAN {}", hook_cards());
         let mut stmt = store.db.prepare(&sql)?;
         let plan = stmt
-            .query_map([], |row| row.get::<_, String>(3))?
+            .query_map(destination_args(&actor), |row| row.get::<_, String>(3))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for index in [
-            "pending_requests",
-            "rebind_conflict",
-            "held_pr",
-            "feed_selectors",
-        ] {
+        assert!(
+            plan.iter()
+                .any(|line| line.starts_with("SEARCH cards")
+                    && line.contains("pending_destinations")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|line| line == "SCAN cards"), "{plan:?}");
+        for index in ["rebind_conflict", "held_pr", "feed_selectors"] {
             assert!(plan.iter().any(|line| line.contains(index)), "{plan:?}");
         }
         let insert = |id: &str, mut value: Value| -> Result<()> {
@@ -938,7 +960,17 @@ mod tests {
             "R2",
             json!({"kind":"request","status":"doing","approved":true}),
         )?;
-        assert!(store.hook_candidates()?.is_empty());
+        for (id, to) in [
+            ("other-pc", json!({"node":"two"})),
+            ("other-os", json!({"os":"macos"})),
+            ("other-ai", json!({"provider":"claude"})),
+        ] {
+            insert(
+                id,
+                json!({"kind":"request","status":"todo","approved":true,"to":to}),
+            )?;
+        }
+        assert!(store.hook_candidates(&actor)?.is_empty());
         insert(
             "R3",
             json!({"kind":"request","status":"todo","approved":true}),
@@ -948,15 +980,22 @@ mod tests {
             json!({"kind":"issue","repo":"org/repo","pr":502,
             "holder":{"session":"a"}}),
         )?;
-        assert_eq!(store.hook_candidates()?.len(), 1);
+        assert_eq!(store.hook_candidates(&actor)?.len(), 1);
         insert(
             "gh:org/repo#502",
             json!({"kind":"pr","holder":{"session":"b"}}),
         )?;
-        let cards = store.hook_candidates()?;
+        let cards = store.hook_candidates(&actor)?;
         assert_eq!(cards.len(), 3);
         assert_eq!(cards[0]["id"], "R3");
         assert!(cards[1..].iter().all(|c| c["pr_conflict"] == true));
+        for name in ["Desk", "one", "any", ""] {
+            insert(
+                &format!("target-{name}"),
+                json!({"kind":"request","status":"todo","approved":true,"to":{"node":name,"os":"windows","provider":"codex"}}),
+            )?;
+        }
+        assert_eq!(store.hook_candidates(&actor)?.len(), 7);
         Ok(())
     }
 
@@ -1046,7 +1085,7 @@ mod tests {
                 &[
                     "rebind_session",
                     "creator_session",
-                    "pending_requests",
+                    "pending_destinations",
                     "approved_handoffs",
                     "rebind_conflict",
                 ],
@@ -1373,6 +1412,50 @@ mod tests {
     }
 
     #[test]
+    fn batch_checks_tail_order_for_each_card_independently() -> Result<()> {
+        let mut store = memory("local")?;
+        store.append_many([
+            ("R1".into(), create("A")),
+            ("R2".into(), create("B")),
+            (SYNC.into(), synced(1)),
+        ])?;
+        REPLAYED.set(0);
+        store.append_many([
+            ("R1".into(), patch("C")),
+            ("R2".into(), patch("D")),
+            (SYNC.into(), synced(2)),
+        ])?;
+        assert_eq!(REPLAYED.get(), 3);
+
+        // A delayed edit on R1 must not invalidate R2's ordered tail.
+        let packet = json!([
+            {"stamp":{"node":"peer","millis":1,"counter":0},"seq":1,"card":"R1","action":patch("Late")},
+            {"stamp":{"node":"peer","millis":4102444800000_i64,"counter":0},"seq":2,"card":"R2","action":patch("New")}
+        ]);
+        REPLAYED.set(0);
+        store.apply(packet.clone())?;
+        assert_eq!(REPLAYED.get(), 4);
+        REPLAYED.set(0);
+        store.apply(packet)?;
+        assert_eq!(REPLAYED.get(), 0);
+        for id in ["R1", "R2", SYNC] {
+            assert_eq!(store.get(id)?, replay_history(&store.db, id)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_sync_markers_only_replay_the_new_suffix() -> Result<()> {
+        let mut store = memory("one")?;
+        store.append_many((1..=8640).map(|n| (SYNC.to_owned(), synced(n))))?;
+        REPLAYED.set(0);
+        store.append_many([(SYNC.into(), synced(8641)), (SYNC.into(), synced(8642))])?;
+        assert_eq!(REPLAYED.get(), 2);
+        assert_eq!(store.get(SYNC)?, replay_history(&store.db, SYNC)?);
+        Ok(())
+    }
+
+    #[test]
     fn ordered_comments_replay_one_event_even_with_long_threads() -> Result<()> {
         let mut store = memory("one")?;
         let comment = |i| json!({"op":"comment","note":format!("Message {i}")});
@@ -1548,6 +1631,13 @@ mod tests {
             7,
         )?;
         check(&mut store, json!([event("a", 5, 60, 8)]), 1, 8)?;
+        // Adjacent sequence numbers alone do not guarantee clock order.
+        check(
+            &mut store,
+            json!([event("a", 6, 80, 10), event("a", 7, 70, 9)]),
+            10,
+            10,
+        )?;
         Ok(())
     }
 
@@ -1661,7 +1751,9 @@ mod tests {
         let mut dest = Store::open(&path, "mac")?;
         REPLAYED.set(0);
         dest.apply(json!([all[1]]))?;
-        assert_eq!(REPLAYED.get(), 3);
+        // R1 extends its cached state and R2 is created by the buffered event.
+        assert_eq!(REPLAYED.get(), 2);
+        assert_eq!(dest.cards()?, source.cards()?);
         assert_eq!(dest.summary()?, json!({"win":3}));
         assert_eq!(dest.get("R1")?.unwrap()["title"], "Hi");
         assert_eq!(dest.get("R2")?.unwrap()["title"], "Build on Mac");

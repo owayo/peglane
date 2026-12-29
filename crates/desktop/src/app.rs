@@ -579,7 +579,11 @@ impl Screen {
                             self.settings_tab = forms::SettingsTab::Sync;
                             self.navigate(Page::Settings);
                         }
-                        let alerts = notices(&snapshot);
+                        let rebuilt = self.card_index.update(&snapshot);
+                        if rebuilt {
+                            self.board_state.invalidate(&snapshot, &self.card_index);
+                        }
+                        let alerts = updated_notices(&snapshot, (!rebuilt).then_some(&self.alerts));
                         if self.alerts != alerts {
                             *activity = tray::Activity::new(&alerts);
                         }
@@ -593,8 +597,6 @@ impl Screen {
                         }
                         self.alerts = alerts;
                         self.data = snapshot;
-                        self.card_index.update(&self.data);
-                        self.board_state.invalidate(&self.data, &self.card_index);
                         cards_changed |= full;
                         self.close_hidden_card();
                     }
@@ -727,9 +729,12 @@ impl Render for Screen {
         let sidebar;
         if self.page.has_cards() {
             self.ensure_search(window, cx);
-            let results =
-                self.card_index
-                    .results(&self.data, &self.filters, self.page == Page::Inbox);
+            let results = self.card_index.results_with_refresh(
+                &self.data,
+                &self.filters,
+                self.page == Page::Inbox,
+                self.refreshed.as_ref(),
+            );
             sidebar = self.sidebar(Some(&results), cx);
             workspace = workspace
                 .child(self.header(Some(&results), cx))

@@ -171,6 +171,7 @@ pub struct CardFilters {
 
 pub struct CardResults<'a> {
     pub cards: Vec<&'a Value>,
+    pub hidden_issues: usize,
     pub total: usize,
     pub options: BTreeMap<&'static str, BTreeMap<String, usize>>,
     pub pc_labels: BTreeMap<String, String>,
@@ -231,7 +232,8 @@ struct CardRow {
 impl CardIndex {
     /// Called when installing a snapshot. Legacy daemons lack a version, so
     /// even equal-length arrays must be reindexed on each replacement.
-    pub fn update(&mut self, data: &Value) {
+    /// Returns whether the card rows and their display metadata were rebuilt.
+    pub fn update(&mut self, data: &Value) -> bool {
         let cards = list(data, "cards");
         let settings = &data["settings"];
         let display = data["cards_version"].as_str().map(|version| DisplayKey {
@@ -244,7 +246,7 @@ impl CardIndex {
                 .collect(),
         });
         if display.is_some() && display == self.display && cards.len() == self.rows.len() {
-            return;
+            return false;
         }
         self.display = display;
         self.scope = None;
@@ -265,6 +267,7 @@ impl CardIndex {
             }
             self.rows.push(CardRow { inbox, text: None });
         }
+        true
     }
 
     pub fn get<'a>(&self, data: &'a Value, id: &str) -> Option<&'a Value> {
@@ -278,11 +281,22 @@ impl CardIndex {
         self.inbox_counts[usize::from(show_done)]
     }
 
+    #[cfg(test)]
     pub fn results<'a>(
         &mut self,
         data: &'a Value,
         filters: &CardFilters,
         inbox_only: bool,
+    ) -> CardResults<'a> {
+        self.results_with_refresh(data, filters, inbox_only, None)
+    }
+
+    pub fn results_with_refresh<'a>(
+        &mut self,
+        data: &'a Value,
+        filters: &CardFilters,
+        inbox_only: bool,
+        report: Option<&IssueRefresh>,
     ) -> CardResults<'a> {
         if self.scope.as_ref().is_none_or(|scope| {
             scope.show_done != filters.show_done || scope.inbox_only != inbox_only
@@ -327,8 +341,17 @@ impl CardIndex {
             }
             &scope.matches
         };
+        let hidden_issues = report
+            .filter(|_| !inbox_only && filters.active())
+            .map_or(0, |report| report.hidden(cards, &self.positions, visible));
         CardResults {
-            cards: visible.iter().map(|&i| &cards[i]).collect(),
+            hidden_issues,
+            // Filters only remove rows and preserve their original order.
+            cards: if visible.len() == cards.len() {
+                cards.iter().collect()
+            } else {
+                visible.iter().map(|&i| &cards[i]).collect()
+            },
             total: scope.entries.len(),
             options: scope.options.clone(),
             pc_labels: scope.pc_labels.clone(),
@@ -459,29 +482,45 @@ impl IssueRefresh {
         })
     }
 
-    pub fn hidden(&self, snapshot: &Value, visible: &[&Value]) -> usize {
-        // The refresh response can arrive one tick before the updated snapshot.
-        // Missing or newly claimed issues are not hidden by filters.
-        let shown: BTreeSet<_> = visible.iter().map(|c| s(c, "id")).collect();
-        list(snapshot, "cards")
+    fn hidden(
+        &self,
+        cards: &[Value],
+        positions: &HashMap<Box<str>, usize>,
+        visible: &[usize],
+    ) -> usize {
+        // Both dropdowns and search preserve snapshot order. Ignore missing
+        // and newly claimed issues if the refresh reply arrives first.
+        self.ids
             .iter()
-            .filter(|c| {
-                c["status"] == "todo"
-                    && self.ids.contains(s(c, "id"))
-                    && !shown.contains(s(c, "id"))
-            })
+            .filter_map(|id| positions.get(id.as_str()))
+            .filter(|&&i| cards[i]["status"] == "todo" && visible.binary_search(&i).is_err())
             .count()
     }
 }
 
 pub type Notices = BTreeSet<(&'static str, String)>;
 
-pub fn notices(snapshot: &Value) -> Notices {
+#[cfg(test)]
+fn notices(snapshot: &Value) -> Notices {
+    updated_notices(snapshot, None)
+}
+
+pub fn updated_notices(snapshot: &Value, previous_cards: Option<&Notices>) -> Notices {
     let settings = &snapshot["settings"];
     let mut result = Notices::new();
-    for card in list(snapshot, "cards") {
-        if let Some(kind) = event(card, settings) {
-            result.insert((kind, s(card, "id").to_owned()));
+    if let Some(previous) = previous_cards {
+        // Session notifications depend on notify_waiting even with identical cards.
+        result.extend(
+            previous
+                .iter()
+                .filter(|(kind, _)| *kind != "waiting")
+                .cloned(),
+        );
+    } else {
+        for card in list(snapshot, "cards") {
+            if let Some(kind) = event(card, settings) {
+                result.insert((kind, s(card, "id").to_owned()));
+            }
         }
     }
     if settings["notify_waiting"] == true {
@@ -1006,16 +1045,24 @@ mod tests {
         .unwrap();
         assert_eq!((updated.closed, updated.unchecked), (2, 1));
         let mut filters = CardFilters::default();
-        assert_eq!(
-            report.hidden(&snapshot, &filters.results(&snapshot, false).cards),
-            0
-        );
+        let mut index = CardIndex::default();
+        index.update(&snapshot);
+        let mut hidden = |filters: &CardFilters, report: &IssueRefresh| {
+            index
+                .results_with_refresh(&snapshot, filters, false, Some(report))
+                .hidden_issues
+        };
+        assert_eq!(hidden(&filters, &report), 0);
         filters.query = "org/a".into();
-        assert_eq!(
-            report.hidden(&snapshot, &filters.results(&snapshot, false).cards),
-            1
-        );
-        assert_eq!(report.hidden(&snapshot, &[]), 2);
+        assert_eq!(hidden(&filters, &report), 1);
+        filters.query = "missing".into();
+        assert_eq!(hidden(&filters, &report), 2);
+        assert_eq!(hidden(&filters, &updated), 0);
+        filters.query.clear();
+        filters.values.insert("repo", "org/b".into());
+        assert_eq!(hidden(&filters, &report), 1);
+        filters.values.clear();
+        assert_eq!(hidden(&filters, &report), 0);
     }
 
     #[test]
@@ -1201,6 +1248,34 @@ mod tests {
         assert_eq!(index.inbox_count(true), 0);
         filters.query = "Office 🍎".into();
         assert_eq!(index.results(&data, &filters, false).cards.len(), 1);
+    }
+
+    #[test]
+    fn metadata_only_updates_keep_card_notices_but_refresh_waiting_sessions() {
+        let mut data = json!({"cards_version":"v1","settings":{"node_id":"here","notify_waiting":false},
+            "sessions":[{"node_id":"other","run_id":"chat","state":"waiting"}],
+            "cards":[{"id":"R1","conflict":true}]});
+        let mut index = CardIndex::default();
+        assert!(index.update(&data));
+        let old = updated_notices(&data, None);
+        assert_eq!(old, Notices::from([("conflict", "R1".into())]));
+        data["settings"]["notify_waiting"] = json!(true);
+        assert!(!index.update(&data));
+        let next = updated_notices(&data, Some(&old));
+        assert_eq!(next, notices(&data));
+        assert!(next.contains(&("waiting", "chat".into())));
+        data["settings"]["notify_waiting"] = json!(false);
+        assert!(!index.update(&data));
+        assert_eq!(updated_notices(&data, Some(&next)), old);
+        data["settings"]["language"] = json!("ja");
+        assert!(index.update(&data));
+        data["cards_version"] = json!("v2");
+        data["cards"][0]["conflict"] = json!(false);
+        assert!(index.update(&data));
+        assert!(updated_notices(&data, None).is_empty());
+        data["cards_version"] = Value::Null;
+        assert!(index.update(&data));
+        assert!(index.update(&data));
     }
 
     #[test]

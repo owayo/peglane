@@ -19,17 +19,16 @@ pub(super) fn materialize<'a>(
     revisions: &mut Revisions,
 ) -> Result<()> {
     let dirty = advance_cursors(&tx, nodes)?;
-    let single_card = dirty.len() == 1;
     let mut cards_changed = false;
     let mut attachments_changed = false;
     for (card, added) in dirty {
         let repository_sync = card
             .strip_prefix("sync:")
             .is_some_and(|repo| crate::validate_repo(repo).is_ok());
-        // Only repository timestamps can use the cached row in a multi-card batch.
-        let current = if let Additions::Single(node, seq) = added
-            && (single_card || repository_sync)
-            && let Some(updated) = replay_tail(&tx, &card, (node, seq))?
+        // Each base row depends only on that card's history, even in a batch.
+        let current = if let Some(tail) = added
+            && (tail.first == tail.last || repository_sync)
+            && let Some(updated) = replay_tail(&tx, &card, tail)?
         {
             Some(updated)
         } else {
@@ -52,9 +51,10 @@ pub(super) fn materialize<'a>(
     Ok(())
 }
 
-enum Additions<'a> {
-    Single(&'a str, i64),
-    Multiple,
+struct Tail<'a> {
+    node: &'a str,
+    first: i64,
+    last: i64,
 }
 
 /// Only expose a contiguous prefix. Filling a gap can make events for several
@@ -62,7 +62,7 @@ enum Additions<'a> {
 fn advance_cursors<'a>(
     tx: &Transaction<'_>,
     nodes: impl IntoIterator<Item = &'a str>,
-) -> Result<BTreeMap<String, Additions<'a>>> {
+) -> Result<BTreeMap<String, Option<Tail<'a>>>> {
     let mut dirty = BTreeMap::new();
     for node in nodes {
         let old = cursor(tx, node)?;
@@ -75,12 +75,27 @@ fn advance_cursors<'a>(
                 break;
             }
             seq += 1;
-            // A single newly visible event can extend the cached state.
-            // Multiple additions (including gap fills) require full replay.
+            // Keep only consecutive additions from a single node. A suffix
+            // spanning multiple nodes or interleaved sequences needs full replay.
+            let card = row.get::<_, String>(1)?;
             dirty
-                .entry(row.get::<_, String>(1)?)
-                .and_modify(|added| *added = Additions::Multiple)
-                .or_insert(Additions::Single(node, seq));
+                .entry(card)
+                .and_modify(|tail: &mut Option<Tail<'a>>| {
+                    if let Some(range) = tail
+                        && range.node == node
+                        && range.last + 1 == seq
+                        && seq - range.first < super::MAX_EVENTS as i64
+                    {
+                        range.last = seq;
+                    } else {
+                        *tail = None;
+                    }
+                })
+                .or_insert(Some(Tail {
+                    node,
+                    first: seq,
+                    last: seq,
+                }));
         }
         if seq > old {
             tx.execute(
@@ -113,35 +128,51 @@ pub(super) fn replay_history(db: &Connection, card: &str) -> Result<Option<Value
 
 // The card_history index gives us the last event in replay order. Checking
 // all events is conservative: a later event behind a gap forces full replay.
-fn replay_tail(db: &Connection, card: &str, added: (&str, i64)) -> Result<Option<Value>> {
+fn replay_tail(db: &Connection, card: &str, tail: Tail<'_>) -> Result<Option<Value>> {
     // Read the base row, never current_cards: a derived PR conflict would
     // otherwise survive a later unlink and could change release decisions.
-    let last: Option<(String, i64, String, String)> = db
-        .query_row(
-            "SELECT e.node, e.seq, e.action, c.value FROM events e JOIN cards c ON c.id = e.card
-             WHERE e.card = ?1
-             ORDER BY e.millis DESC, e.counter DESC, e.node DESC, e.seq DESC LIMIT 1",
-            [card],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
+    let cached: Option<String> = db
+        .prepare_cached("SELECT value FROM cards WHERE id = ?1")?
+        .query_row([card], |row| row.get(0))
         .optional()?;
-    let Some((node, seq, action, cached)) = last else {
-        return Ok(None);
-    };
-    if (node.as_str(), seq) != added {
-        return Ok(None);
-    }
-    let Ok(current) = serde_json::from_str::<Value>(&cached) else {
+    let Some(mut current) = cached.and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    else {
         return Ok(None);
     };
     if current["id"] != card {
         return Ok(None);
     }
-    let action: Value = serde_json::from_str(&action)?;
-    if !can_extend(card, &current, &action) {
-        return Ok(None);
+    // Check the exact suffix in reverse HLC order. Only small, plain sync
+    // markers can take the multi-event path. Apply them in forward order.
+    let mut stmt = db.prepare_cached(
+        "SELECT node, seq, action FROM events WHERE card = ?1
+         ORDER BY millis DESC, counter DESC, node DESC, seq DESC LIMIT ?2",
+    )?;
+    let mut rows = stmt.query(params![card, tail.last - tail.first + 1])?;
+    let mut actions = Vec::new();
+    for expected in (tail.first..=tail.last).rev() {
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        if row.get_ref(0)?.as_str()? != tail.node || row.get::<_, i64>(1)? != expected {
+            return Ok(None);
+        }
+        let action = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+        if !can_extend(card, &current, &action) {
+            return Ok(None);
+        }
+        if tail.first == tail.last {
+            return Ok(replay_action(card, Some(current), &action));
+        }
+        actions.push(action);
     }
-    Ok(replay_action(card, Some(current), &action))
+    for action in actions.iter().rev() {
+        let Some(updated) = replay_action(card, Some(current), action) else {
+            return Ok(None);
+        };
+        current = updated;
+    }
+    Ok(Some(current))
 }
 
 fn can_extend(card: &str, current: &Value, action: &Value) -> bool {

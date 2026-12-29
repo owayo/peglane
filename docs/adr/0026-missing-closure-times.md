@@ -2,6 +2,8 @@
 
 **Accepted · 2026-12-29** · Extends [0016](0016-issue-closure-times.md).
 
+[ADR 0033](0033-github-refresh-reads.md) covers repeated searches while retries are deferred.
+
 ## Context
 
 A completion report can confirm that an issue closed without supplying GitHub’s `closedAt`. Once the card reached **Done**, both refresh paths skipped it. Every computer received the completion, but the board summary could remain hours behind.

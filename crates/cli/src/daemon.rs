@@ -355,6 +355,11 @@ impl App {
         let old = self.shared.lock().settings.clone();
         let next = config::update(&old, patch)?;
         let cfg = config::network(&self.home, &next)?;
+        if cfg == config::network(&self.home, &old)? {
+            config::save(&self.home, &next)?;
+            self.shared.lock().settings = next;
+            return Ok(json!({"ok":true}));
+        }
         let was_paused = self.shared.lock().paused;
         net.shutdown();
         let replacement = Network::start(cfg, self.shared.clone()).and_then(|replacement| {
@@ -635,7 +640,7 @@ fn retained(
 impl State {
     fn hook(&mut self, p: &Value, actor: &Value, now: DateTime<Utc>) -> Result<Value> {
         let run = actor["run_id"].as_str().context("Missing run")?;
-        let stored = self.store.hook_candidates()?;
+        let stored = self.store.hook_candidates(actor)?;
         let feeds = sync::created_feeds(&stored, self.settings["node_id"].as_str().unwrap());
         let cards: Vec<_> = stored
             .into_iter()
@@ -921,8 +926,13 @@ impl App {
         let shared = self.shared.clone();
         let network = self.network.clone();
         self.stop_reads.submit(
-            run,
+            run.clone(),
             Box::new(move || {
+                // A queued request can outlive the session or its working directory.
+                // Keep finish_worktree's check for changes while Git is running.
+                if !shared.lock().sessions.worktree_pending(&run, request) {
+                    return;
+                }
                 let worktree = read();
                 let changed = {
                     let mut state = shared.lock();

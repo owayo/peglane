@@ -46,6 +46,31 @@ fn sandbox_node(node: &str) -> Result<(App, TempDir)> {
 }
 
 #[test]
+fn local_settings_keep_peers_and_the_running_network() -> Result<()> {
+    let (app, dir) = sandbox()?;
+    let original = app.net();
+    let remote = vec![json!({"node_id":"two","session":"live"})];
+    app.shared
+        .lock()
+        .remote
+        .insert("two".into(), remote.clone());
+    app.shared.lock().paused = true;
+    original.set_paused(true);
+    app.configure(&json!({"language":"ja","notify_waiting":true}))?;
+    assert!(Arc::ptr_eq(&original, &app.net()));
+    assert_eq!(app.shared.lock().remote["two"], remote);
+    assert_eq!(app.shared.lock().settings["language"], "ja");
+    assert_eq!(config::read(dir.path())?["notify_waiting"], true);
+    assert!(app.shared.lock().paused);
+
+    app.configure(&json!({"name":"New name"}))?;
+    assert!(!Arc::ptr_eq(&original, &app.net()));
+    assert!(app.shared.lock().remote.is_empty());
+    assert!(app.shared.lock().paused);
+    Ok(())
+}
+
+#[test]
 fn conflict_notifications_follow_a_conversation_bound_after_sync() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let id = "gh:org/repo#2";
@@ -476,11 +501,21 @@ fn delayed_stop_allows_board_reads_and_preserves_the_newer_branch() -> Result<()
 
 #[test]
 fn stop_reads_only_the_latest_queued_worktree_per_run() -> Result<()> {
+    check_queued_stop_reads(false)
+}
+
+#[test]
+fn ended_session_skips_queued_stop_reads() -> Result<()> {
+    check_queued_stop_reads(true)
+}
+
+fn check_queued_stop_reads(end_session: bool) -> Result<()> {
     use std::sync::mpsc;
     let (app, dir) = sandbox()?;
     let stop = json!({"session_id":"chat","event":"Stop","cwd":dir.path()});
     let mut releases = Vec::new();
     let (read, observed) = mpsc::channel();
+    let mut branches = Vec::new();
     for branch in ["first", "second", "obsolete", "latest"] {
         let (release, resume) = mpsc::channel();
         let blocked = releases.len() < 2;
@@ -505,15 +540,30 @@ fn stop_reads_only_the_latest_queued_worktree_per_run() -> Result<()> {
                 }
             },
         )?;
+        if blocked {
+            branches.push(observed.recv_timeout(Duration::from_secs(30))?);
+        }
+    }
+    if end_session {
+        app.dispatch(
+            std::process::id(),
+            "hook",
+            json!({"session_id":"chat","event":"SessionEnd"}),
+        )?;
     }
     for release in releases {
         release.send(())?;
     }
     wait_for_stop_reads(&app, 0);
-    let mut branches: Vec<_> = observed.try_iter().collect();
+    branches.extend(observed.try_iter());
     branches.sort_unstable();
-    assert_eq!(branches, ["first", "latest", "second"]);
-    assert_eq!(app.shared.lock().sessions.list()[0]["branch"], "latest");
+    if end_session {
+        assert_eq!(branches, ["first", "second"]);
+        assert!(app.shared.lock().sessions.list().is_empty());
+    } else {
+        assert_eq!(branches, ["first", "latest", "second"]);
+        assert_eq!(app.shared.lock().sessions.list()[0]["branch"], "latest");
+    }
     Ok(())
 }
 
@@ -1303,7 +1353,7 @@ fn closure_time_poll_repairs_peer_cards_in_batches_and_skips_unknown_results() -
         }))?;
     }
     app.shared.lock().store.apply(peer.delta(&json!({}))?)?;
-    let mut deferred = HashMap::new();
+    let mut deferred = sync::ClosureRetries::default();
     app.backfill_closure_times(Some(&mut deferred), |repo, numbers| {
         assert_eq!(repo, "org/repo");
         assert_eq!(numbers, (2..=limit + 1).collect::<Vec<_>>());
@@ -1336,6 +1386,49 @@ fn closure_time_poll_repairs_peer_cards_in_batches_and_skips_unknown_results() -
         assert_eq!(card["closed_at"].is_string(), (8..=limit).contains(&n));
     }
     assert_eq!(peer.get("gh:org/repo#7")?.unwrap()["status"], "todo");
+    Ok(())
+}
+
+#[test]
+fn closure_poll_rechecks_changed_boards_and_due_retries() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let mut retries = sync::ClosureRetries::default();
+    let add = |repo: &str| {
+        let fields = json!({"kind":"issue","repo":repo,"number":1,"status":"done"});
+        app.shared.lock().store.append(
+            &format!("gh:{repo}#1"),
+            json!({"op":"github","at":now(),"fields":fields}),
+        )
+    };
+    add("org/one")?;
+    app.backfill_closure_times(Some(&mut retries), |_, _| bail!("offline"))?;
+    app.backfill_closure_times(Some(&mut retries), |_, _| panic!("early retry"))?;
+    let idle = retries.idle.unwrap();
+    app.backfill_closure_times(Some(&mut retries), |_, _| panic!("early retry"))?;
+    assert_eq!(retries.idle, Some(idle));
+    add("org/two")?;
+    let mut calls = Vec::new();
+    let mut lookup = |repo: &str, _: &[u64]| {
+        calls.push(repo.to_owned());
+        Ok(Vec::new())
+    };
+    app.backfill_closure_times(Some(&mut retries), &mut lookup)?;
+    app.backfill_closure_times(Some(&mut retries), &mut lookup)?;
+    assert_eq!(calls, ["org/two"]);
+    let due = Instant::now();
+    retries.idle.as_mut().unwrap().2 = Some(due);
+    retries.waiting.insert("gh:org/one#1".into(), due);
+    app.backfill_closure_times(Some(&mut retries), |repo, _| {
+        calls.push(repo.to_owned());
+        Ok(Vec::new())
+    })?;
+    assert_eq!(calls, ["org/two", "org/one"]);
+    calls.clear();
+    app.backfill_closure_times(None, |repo, _| {
+        calls.push(repo.to_owned());
+        Ok(Vec::new())
+    })?;
+    assert_eq!(calls, ["org/one", "org/two"]);
     Ok(())
 }
 
@@ -2317,6 +2410,35 @@ fn hook_reads_only_requests_and_conflicts_and_matches_the_board() -> Result<()> 
         check(&mut s, who, 1)?;
     }
     check(&mut s, &actor("unrelated"), 1)?;
+    Ok(())
+}
+
+#[test]
+fn refresh_reads_are_pinned_before_concurrent_writes() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let (monitored, manual) = {
+        let mut state = app.shared.lock();
+        let fields = sync::github_fields("org/repo", 1, &authored(1));
+        state.store.append(
+            "gh:org/repo#1",
+            json!({"op":"github","fields":fields,"at":now()}),
+        )?;
+        (state.store.board_snapshot()?, state.store.board_snapshot()?)
+    };
+    // Both reads still refer to the state before this write.
+    app.shared.request_lock("task_verify")?.store.append(
+        "gh:org/repo#1",
+        json!({"op":"github","fields":{"status":"done"},"at":now()}),
+    )?;
+    assert_eq!(monitored.monitored_cards("org/repo")?[0]["status"], "todo");
+    assert_eq!(manual.issue_refresh_candidates()?[0]["status"], "todo");
+    assert!(
+        app.shared
+            .lock()
+            .store
+            .issue_refresh_candidates()?
+            .is_empty()
+    );
     Ok(())
 }
 

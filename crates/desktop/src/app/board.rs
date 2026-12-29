@@ -766,31 +766,16 @@ impl Screen {
             .p_4()
             .gap_3();
         let mut groups = BTreeMap::<String, Vec<&Value>>::new();
-        let mut busy = BTreeMap::<(&str, &str), usize>::new();
         for agent in list(&self.data, "sessions") {
             groups
                 .entry(holder_label(agent, &self.data))
                 .or_default()
                 .push(agent);
         }
-        let cards = list(&self.data, "cards");
-        let mut sessions = BTreeSet::new();
-        for card in cards {
-            let holder = &card["holder"];
-            let cwd = s(holder, "cwd");
-            if !cwd.is_empty()
-                && sessions.insert((
-                    s(holder, "node_id"),
-                    s(holder, "session"),
-                    s(holder, "provider"),
-                ))
-            {
-                *busy.entry((s(holder, "node_id"), cwd)).or_default() += 1;
-            }
-        }
         if groups.is_empty() {
-            view = view.child(panel().child(t!("no_sessions").into_owned()));
+            return view.child(panel().child(t!("no_sessions").into_owned()));
         }
+        let assignments = AgentCards::new(list(&self.data, "cards"));
         let waiting = |agent: &Value| waiting_elsewhere(agent, &self.data["settings"]);
         let mut groups: Vec<_> = groups.into_iter().collect();
         groups.sort_by_key(|(_, agents)| !agents.iter().any(|agent| waiting(agent)));
@@ -815,17 +800,14 @@ impl Screen {
                         s(agent, "session")
                     )))
                     .child(small(format!("{cwd}  {}", s(agent, "branch"))));
-                if busy
+                if assignments
+                    .busy
                     .get(&(s(agent, "node_id"), cwd))
                     .is_some_and(|&n| n > 1)
                 {
                     item = item.child(tag(t!("same_dir").into_owned(), RED));
                 }
-                for card in cards.iter().filter(|c| {
-                    c["holder"]["node_id"] == agent["node_id"]
-                        && c["holder"]["provider"] == agent["provider"]
-                        && c["holder"]["session"] == agent["session"]
-                }) {
+                for card in assignments.for_agent(agent) {
                     item = item.child(small(format!("{}  {}", label(card), s(card, "title"))));
                 }
                 view = view.child(item);
@@ -835,9 +817,84 @@ impl Screen {
     }
 }
 
+type AgentKey<'a> = (&'a Value, &'a Value, &'a Value);
+
+fn agent_key(agent: &Value) -> AgentKey<'_> {
+    (&agent["node_id"], &agent["provider"], &agent["session"])
+}
+
+#[derive(Default)]
+struct AgentCards<'a> {
+    by_agent: HashMap<AgentKey<'a>, Vec<&'a Value>>,
+    busy: BTreeMap<(&'a str, &'a str), usize>,
+}
+
+impl<'a> AgentCards<'a> {
+    fn new(cards: &'a [Value]) -> Self {
+        let mut assignments = Self::default();
+        let mut sessions = BTreeSet::new();
+        for card in cards {
+            let holder = &card["holder"];
+            if !holder.is_object() {
+                continue;
+            }
+            assignments
+                .by_agent
+                .entry(agent_key(holder))
+                .or_default()
+                .push(card);
+            let cwd = s(holder, "cwd");
+            // Count a session once, at its first nonempty working directory.
+            if !cwd.is_empty()
+                && sessions.insert((
+                    s(holder, "node_id"),
+                    s(holder, "session"),
+                    s(holder, "provider"),
+                ))
+            {
+                *assignments
+                    .busy
+                    .entry((s(holder, "node_id"), cwd))
+                    .or_default() += 1;
+            }
+        }
+        assignments
+    }
+
+    fn for_agent<'b>(&'b self, agent: &'b Value) -> &'b [&'b Value] {
+        self.by_agent
+            .get(&agent_key(agent))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_cards_preserve_order_and_count_each_working_session_once() {
+        let cards = json!([
+            {"id":"A","holder":{"node_id":"one","provider":"codex","session":"1","cwd":""}},
+            {"id":"B","holder":{"node_id":"two","provider":"codex","session":"1","cwd":"work"}},
+            {"id":"C","holder":{"node_id":"one","provider":"claude","session":"1","cwd":"work"}},
+            {"id":"D","holder":{"node_id":"one","provider":"codex","session":"1","cwd":"work"}},
+            {"id":"E","holder":{"node_id":"one","provider":"codex","session":"1","cwd":"work"}},
+            {"id":"F","holder":null}
+        ]);
+        let assignments = AgentCards::new(cards.as_array().unwrap());
+        assert_eq!(
+            assignments.for_agent(&cards[0]["holder"]),
+            [&cards[0], &cards[3], &cards[4]]
+        );
+        assert_eq!(assignments.for_agent(&cards[2]["holder"]), [&cards[2]]);
+        assert_eq!(assignments.for_agent(&cards[1]["holder"]), [&cards[1]]);
+        assert!(assignments.for_agent(&json!({"session":"2"})).is_empty());
+        assert_eq!(
+            assignments.busy,
+            BTreeMap::from([(("one", "work"), 2), (("two", "work"), 1)])
+        );
+    }
 
     #[test]
     fn each_column_uses_its_own_card_heights_and_the_same_gap() {

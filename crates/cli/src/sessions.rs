@@ -476,6 +476,10 @@ impl Sessions {
         Some(request)
     }
 
+    pub fn worktree_pending(&self, run: &str, request: Uuid) -> bool {
+        self.pending_worktrees.get(run) == Some(&request)
+    }
+
     pub fn finish_worktree(
         &mut self,
         actor: &Value,

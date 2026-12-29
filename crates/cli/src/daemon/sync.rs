@@ -6,6 +6,14 @@ use std::time::Instant;
 
 mod closure_times;
 
+#[derive(Default)]
+pub(super) struct ClosureRetries {
+    pub(super) waiting: HashMap<String, Instant>,
+    // An empty search remains empty until the board changes, a retry
+    // becomes due, or the clock moves back across the retention cutoff.
+    pub(super) idle: Option<(u64, DateTime<Utc>, Option<Instant>)>,
+}
+
 impl Handler for Shared {
     fn summary(&self) -> Value {
         self.lock().store.summary().unwrap_or_else(|_| json!({}))
@@ -552,7 +560,7 @@ impl App {
         let app = self.clone();
         thread::spawn(move || {
             let mut retries = RepoRetries::default();
-            let mut deferred = HashMap::new();
+            let mut deferred = ClosureRetries::default();
             loop {
                 let _ = app.refresh_repos(&mut retries);
                 if app.github.is_connected() {
@@ -561,7 +569,7 @@ impl App {
                             .with_client(|client| client.by_number(repo, numbers))
                     });
                 } else {
-                    deferred.clear();
+                    deferred = ClosureRetries::default();
                 }
                 thread::sleep(Duration::from_secs(10));
             }
@@ -603,7 +611,8 @@ impl App {
             .map_err(|_| anyhow::anyhow!("An issue refresh is already running"))?;
         // A search started before a claim was completed cannot prove that
         // the issue reopened. Release the lock before fetching any pages.
-        let before = self.shared.lock().store.issue_refresh_candidates()?;
+        let reader = self.shared.lock().store.board_snapshot()?;
+        let before = reader.issue_refresh_candidates()?;
         let known: HashMap<_, _> = before
             .iter()
             .filter_map(|c| Some((c["id"].as_str()?, c)))
@@ -783,7 +792,7 @@ impl App {
     ) -> Result<()> {
         validate_repo(repo)?;
         let cursor = format!("sync:{repo}");
-        let known = {
+        let reader = {
             let s = self.shared.lock();
             if s.store
                 .get(&cursor)?
@@ -792,12 +801,15 @@ impl App {
             {
                 return Ok(());
             }
-            s.store
-                .repo_cards(repo, false)?
-                .into_iter()
-                .filter_map(|c| Some((c["number"].as_u64()?, c)))
-                .collect::<HashMap<_, _>>()
+            s.store.board_snapshot()?
         };
+        // Decode outside the state lock. Keep completed cards so a reopened
+        // issue can be compared with the same pre-fetch snapshot.
+        let known = reader
+            .monitored_cards(repo)?
+            .into_iter()
+            .filter_map(|c| Some((c["number"].as_u64()?, c)))
+            .collect::<HashMap<_, _>>();
         // The open list contains only issues. Older versions marked closed PRs
         // done without recording a merge, so recheck them by number as well.
         let tracked = known
