@@ -170,6 +170,8 @@ Cards stack with even spacing in each column. All columns scroll together, and e
 
 Times and dates use this computer's local time. The summary counts closed issues across the whole board with a known GitHub closure time, regardless of search, filters or **Show done**. Reopened issues drop out of the count. The summary stays hidden when no issues qualify.
 
+If an agent reports completion without a closure time, a computer connected to GitHub looks up the missing time in the background and shares it with the group. This includes completed issues still on the board from unwatched repositories. Select **Refresh issues** to retry immediately. Filling in a time leaves the card's last update unchanged and does not count as a new completion.
+
 In rows with issues, the hint below each column heading explains how Peglane groups issues. Both **In progress** and **In review** correspond to open GitHub issues. The difference is whether the card has a linked PR.
 
 | Column | GitHub issue | What Peglane tracks |

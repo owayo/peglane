@@ -1100,6 +1100,119 @@ fn closed_issue(n: u64) -> Value {
 }
 
 #[test]
+fn manual_refresh_fills_a_release_time_without_counting_another_completion() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let owner = actor("first");
+    let fetch = || Ok(("me".into(), vec![authored(1)]));
+    app.refresh_created(fetch)?;
+    let p = json!({"card":"org/repo#1", "github_state":authored(1)});
+    let mut release = app.claim(&p, &owner, false)?;
+    app.task(
+        "task_update",
+        &json!({"card":release["card"],"pr":12}),
+        &owner,
+        false,
+    )?;
+    release["completed"] = json!(true);
+    release["github_state"] = json!({"kind":"issue","state":"closed"});
+    assert_eq!(
+        app.task("task_release", &release, &owner, false)?["ok"],
+        true
+    );
+    let mut expected = app.shared.lock().card(&p)?;
+    assert_eq!(expected["status"], "done");
+    assert!(expected["closed_at"].is_null());
+    let snapshot = app.snapshot("snapshot", &json!({}), &Value::Null)?;
+    let result = app.refresh_issues(
+        || Ok(("me".into(), vec![])),
+        |repo, numbers| {
+            assert_eq!((repo, numbers), ("org/repo", &[1][..]));
+            assert!(app.shared.0.try_lock().is_ok());
+            Ok(vec![closed_issue(1)])
+        },
+    )?;
+    assert_eq!(result["closed"], 0);
+    assert_eq!(result["unchecked"], 0);
+    expected["closed_at"] = closed_issue(1)["closed_at"].clone();
+    assert_eq!(app.shared.lock().card(&p)?, expected);
+    let changed = app.snapshot(
+        "snapshot",
+        &json!({"cards_version":snapshot["cards_version"]}),
+        &Value::Null,
+    )?;
+    assert_eq!(changed["cards"][0]["closed_at"], expected["closed_at"]);
+    app.refresh_issues(
+        || Ok(("me".into(), vec![])),
+        |_, _| panic!("already filled"),
+    )?;
+    app.refresh_created(fetch)?;
+    let reopened = app.shared.lock().card(&p)?;
+    assert_eq!(reopened["status"], "todo");
+    assert!(reopened["closed_at"].is_null());
+    Ok(())
+}
+
+#[test]
+fn closure_time_poll_repairs_peer_cards_in_batches_and_skips_unknown_results() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let mut peer = Store::open(std::path::Path::new(":memory:"), "peer")?;
+    let limit = github::LOOKUP_BATCH as u64;
+    let time = Utc::now();
+    for n in 1..=limit + 1 {
+        peer.append(
+            &format!("gh:org/repo#{n}"),
+            json!({
+                "op":"github","at":(time + chrono::Duration::seconds(n as i64)).to_rfc3339(),
+                "fields":{"kind":"issue","repo":"org/repo","number":n,"status":"done"}
+            }),
+        )?;
+    }
+    for (n, kind, at) in [
+        (91, "pr", time),
+        (92, "issue", time - chrono::Duration::days(31)),
+    ] {
+        peer.append(&format!("gh:org/repo#{n}"), json!({
+            "op":"github","at":at.to_rfc3339(),"fields":{"kind":kind,"repo":"org/repo","number":n,"status":"done"}
+        }))?;
+    }
+    app.shared.lock().store.apply(peer.delta(&json!({}))?)?;
+    let mut deferred = HashMap::new();
+    app.backfill_closure_times(Some(&mut deferred), |repo, numbers| {
+        assert_eq!(repo, "org/repo");
+        assert_eq!(numbers, (2..=limit + 1).collect::<Vec<_>>());
+        let mut rows = (1..=limit).map(closed_issue).collect::<Vec<_>>();
+        rows[1]["kind"] = json!("pr");
+        rows[2]["state"] = json!("open");
+        rows[3]["repo"] = json!("other/repo");
+        rows[4]["closed_at"] = json!("invalid");
+        rows[5]["closed_at"] = Value::Null;
+        app.shared.lock().store.append(
+            "gh:org/repo#7",
+            json!({
+                "op":"github","at":now(),"fields":{"status":"todo"}
+            }),
+        )?;
+        Ok(rows)
+    })?;
+    app.backfill_closure_times(Some(&mut deferred), |_, numbers| {
+        assert_eq!(numbers, [1]);
+        bail!("inaccessible")
+    })?;
+    app.backfill_closure_times(Some(&mut deferred), |_, _| panic!("early retry"))?;
+    let delta = app.shared.lock().store.delta(&peer.summary()?)?;
+    peer.apply(delta.clone())?;
+    peer.apply(delta)?;
+    for n in 1..=limit + 1 {
+        let id = format!("gh:org/repo#{n}");
+        let card = peer.get(&id)?.unwrap();
+        assert_eq!(app.shared.lock().store.get(&id)?, Some(card.clone()));
+        assert_eq!(card["closed_at"].is_string(), (8..=limit).contains(&n));
+    }
+    assert_eq!(peer.get("gh:org/repo#7")?.unwrap()["status"], "todo");
+    Ok(())
+}
+
+#[test]
 fn manual_refresh_completes_an_interrupted_claim_and_preserves_reopening() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let fetch = || Ok(("Me".into(), vec![authored(1)]));
