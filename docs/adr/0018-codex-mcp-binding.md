@@ -2,6 +2,8 @@
 
 **Accepted · 2026-12-27**
 
+[ADR 0030](0030-concurrent-mcp-reads.md) describes how calls share this binding after registration.
+
 ## Context
 
 Codex can host multiple conversations in one process. Each MCP tool call opens a new IPC connection. The parent process, working directory and branch do not identify a conversation. Choosing the first matching run can change the caller when another conversation starts or ends.

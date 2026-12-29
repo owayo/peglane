@@ -224,7 +224,9 @@ Each Codex conversation with its own ID appears separately, even when several co
 
 If Codex omits the conversation ID, Peglane keeps the MCP connection tied to its original run. If that run ends or Peglane cannot tell which conversation is calling, it reports the problem before changing a card. Reconnect MCP from the intended conversation. After a daemon restart, the host may need to supply the conversation ID again.
 
-MCP can list tools and answer `ping` while it registers the session. The first tool that needs the daemon waits for registration to finish.
+MCP answers `ping` and `tools/list` while registering the session or waiting for a tool. After registration, up to four reads run concurrently. Changes run one at a time in arrival order. Match replies by request ID. To see the result of a change, wait for its reply before reading.
+
+Each queue holds eight waiting calls. Retry later if the bridge returns `-32000`. Cancelling a queued call skips it. Cancelling a running read drops its reply. A change already in progress still returns its outcome.
 
 To diagnose a slow `peglane status`, start the daemon with `PEGLANE_TRACE_STATUS=1` in its environment. For `whoami` requests, including MCP registration, the daemon writes a local sequence number, elapsed microseconds and stage names to standard error. Follow the same `seq` from `Received` through `ResolvingSession`, `WaitingForState` and `WritingReply` to `ReplyWritten` or `WriteFailed`. Tracing omits request contents and drops entries if its queue fills. Restart the daemon without the variable to turn it off.
 
