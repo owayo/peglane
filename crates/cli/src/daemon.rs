@@ -34,6 +34,8 @@ pub(crate) fn saved_agent_folders() -> Result<Value> {
     Ok(config::read(&home()?)?["agent_folders"].take())
 }
 
+const DONE_RETENTION: chrono::Duration = chrono::Duration::days(30);
+
 // The store revision covers local writes and replicated cards. Presence and the
 // 30-day retention boundary can change visible cards without a write.
 struct CardVersion {
@@ -500,7 +502,7 @@ impl State {
                 && let Some(expires) = c["updated_at"]
                     .as_str()
                     .and_then(|t| t.parse::<DateTime<Utc>>().ok())
-                    .and_then(|t| t.checked_add_signed(chrono::Duration::days(30)))
+                    .and_then(|t| t.checked_add_signed(DONE_RETENTION))
             {
                 if now > expires {
                     continue;

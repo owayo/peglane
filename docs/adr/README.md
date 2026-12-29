@@ -17,7 +17,7 @@
 | 0013 | [Track changes to board data separately from replication](0013-board-revisions.md) | Accepted |
 | 0014 | [Stream oversized local replies on one connection](0014-stream-local-replies.md) | Accepted |
 | 0015 | [Resolve the display language on each desktop](0015-desktop-language.md) | Accepted |
-| 0016 | [Use GitHub closure times for the board summary](0016-issue-closure-times.md) | Accepted |
+| 0016 | [Use GitHub closure times for the board summary](0016-issue-closure-times.md) | Accepted, extended by [0026](0026-missing-closure-times.md) |
 | 0017 | [Let PR holders negotiate a voluntary release](0017-pr-coordination.md) | Accepted |
 | 0018 | [Bind a Codex MCP process to a local run](0018-codex-mcp-binding.md) | Accepted |
 | 0019 | [Render board cards by visible row](0019-board-rows.md) | Accepted, shared rows superseded by [0021](0021-board-columns.md) |
@@ -27,5 +27,6 @@
 | 0023 | [Wait for the installed Windows daemon before finishing setup](0023-windows-daemon-startup.md) | Accepted |
 | 0024 | [Start the Windows daemon without a console at sign-in](0024-windows-logon-launcher.md) | Accepted |
 | 0025 | [Let Windows manage the sign-in preference for each edition](0025-windows-startup-setting.md) | Accepted |
+| 0026 | [Recover missing GitHub closure times on completed issues](0026-missing-closure-times.md) | Accepted |
 
 [Development guide](../development.md)

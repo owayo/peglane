@@ -233,6 +233,11 @@ impl Store {
              WHERE json_extract(value, '$.kind') = 'issue'
                AND (json_extract(value, '$.status') IS NOT 'done'
                     OR json_extract(value, '$.created_feed') IS NOT NULL);
+             CREATE INDEX IF NOT EXISTS missing_closure_times ON cards (
+                 julianday(json_extract(value, '$.updated_at')) DESC, id
+             ) WHERE json_extract(value, '$.kind') = 'issue'
+                 AND json_extract(value, '$.status') = 'done'
+                 AND json_extract(value, '$.closed_at') IS NULL;
              CREATE INDEX IF NOT EXISTS card_repo ON cards (
                 json_extract(value, '$.repo') COLLATE NOCASE, id
              ) WHERE json_extract(value, '$.repo') IS NOT NULL;
@@ -455,6 +460,23 @@ impl Store {
 
     pub fn issue_refresh_candidates(&self) -> Result<Vec<Value>> {
         self.query_cards(REFRESH_ISSUES, [])
+    }
+
+    /// Newest first. Avoid loading threads and attachments for a background poll.
+    pub fn missing_closure_times(&self, since: DateTime<Utc>) -> Result<Vec<Value>> {
+        self.query_cards(
+            "SELECT json_object('id', id, 'repo', json_extract(value, '$.repo'),
+                    'number', json_extract(value, '$.number'),
+                    'generation', json_extract(value, '$.generation'),
+                    'updated_at', json_extract(value, '$.updated_at'))
+             FROM cards INDEXED BY missing_closure_times
+             WHERE json_extract(value, '$.kind') = 'issue'
+               AND json_extract(value, '$.status') = 'done'
+               AND json_extract(value, '$.closed_at') IS NULL
+               AND julianday(json_extract(value, '$.updated_at')) >= julianday(?1)
+             ORDER BY julianday(json_extract(value, '$.updated_at')) DESC, id",
+            [since.to_rfc3339()],
+        )
     }
 
     fn cursors(&self) -> Result<BTreeMap<String, i64>> {
@@ -1199,6 +1221,45 @@ mod tests {
         assert_eq!(REPLAYED.get(), 3);
         assert_eq!(store.get(SYNC)?.unwrap()["title"], "Metadata");
         assert_eq!(store.get(SYNC)?, replay_history(&store.db, SYNC)?);
+        Ok(())
+    }
+
+    #[test]
+    fn late_closure_time_patch_cannot_overwrite_a_newer_close_on_replay() -> Result<()> {
+        let mut source = memory("one")?;
+        let mut peer = memory("two")?;
+        let id = "gh:org/repo#3";
+        let first = "2026-12-25T10:32:53Z";
+        let second = "2026-12-26T10:32:53Z";
+        let patch = json!({"op":"patch","fill_closed_at":true,"base":0,"at":first,
+            "fields":{"closed_at": first}});
+        source.append(
+            id,
+            json!({"op":"github","at":first,"fields":{"kind":"issue","status":"done"}}),
+        )?;
+        source.append(id, patch.clone())?;
+        assert_eq!(source.get(id)?.unwrap()["closed_at"], first);
+        source.append(
+            id,
+            json!({"op":"github","at":second,"fields":{"status":"todo"}}),
+        )?;
+        source.append(id, patch.clone())?;
+        let open = source.get(id)?.unwrap();
+        assert_eq!(open["updated_at"], second);
+        assert!(open["closed_at"].is_null());
+        source.append(
+            id,
+            json!({"op":"github","at":second,"fields":{"status":"done","closed_at":second}}),
+        )?;
+        source.append(id, patch)?;
+        let events = source.delta(&json!({}))?;
+        peer.apply(json!([events[5], events[1], events[0]]))?;
+        peer.apply(json!([events[4], events[3], events[2]]))?;
+        peer.apply(events)?;
+        assert_eq!(peer.get(id)?, source.get(id)?);
+        let card = peer.get(id)?.unwrap();
+        assert_eq!(card["updated_at"], second);
+        assert_eq!(card["closed_at"], second);
         Ok(())
     }
 

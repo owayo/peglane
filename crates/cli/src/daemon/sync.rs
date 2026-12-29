@@ -4,6 +4,8 @@ use peglane_core::validate_repo;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
+mod closure_times;
+
 impl Handler for Shared {
     fn summary(&self) -> Value {
         self.lock().store.summary().unwrap_or_else(|_| json!({}))
@@ -550,8 +552,17 @@ impl App {
         let app = self.clone();
         thread::spawn(move || {
             let mut retries = RepoRetries::default();
+            let mut deferred = HashMap::new();
             loop {
                 let _ = app.refresh_repos(&mut retries);
+                if app.github.is_connected() {
+                    let _ = app.backfill_closure_times(Some(&mut deferred), |repo, numbers| {
+                        app.github
+                            .with_client(|client| client.by_number(repo, numbers))
+                    });
+                } else {
+                    deferred.clear();
+                }
                 thread::sleep(Duration::from_secs(10));
             }
         });
@@ -584,7 +595,7 @@ impl App {
     pub(super) fn refresh_issues(
         &self,
         fetch: impl FnOnce() -> Result<(String, Vec<Value>)>,
-        lookup: impl FnMut(&str, &[u64]) -> Result<Vec<Value>>,
+        mut lookup: impl FnMut(&str, &[u64]) -> Result<Vec<Value>>,
     ) -> Result<Value> {
         let _guard = self
             .refresh_lock
@@ -617,7 +628,7 @@ impl App {
             }
         }
 
-        let (mut closures, mut unchecked) = check_closures(&known, &open, &feed, lookup);
+        let (mut closures, mut unchecked) = check_closures(&known, &open, &feed, &mut lookup);
         let mut s = self.shared.lock();
         let at = now();
         let mut batch = vec![];
@@ -720,11 +731,15 @@ impl App {
                 ));
             }
         }
-        if !batch.is_empty() {
+        let changed = !batch.is_empty();
+        if changed {
             s.store.append_many(batch)?;
-            drop(s);
+        }
+        drop(s);
+        if changed {
             self.net().notify();
         }
+        self.backfill_closure_times(None, lookup)?;
         Ok(json!({"ok":true,"login":login,"created_ids":ids,"closed":closed,"unchecked":unchecked}))
     }
 

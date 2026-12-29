@@ -28,6 +28,21 @@ pub fn reduce(id: &str, previous: Option<Value>, action: &Value) -> Option<Value
             return Some(card);
         }
         _ if !ownership::targets_current_claim(&card, action) => return Some(card),
+        // A late GitHub timestamp belongs to one observed completion. Preserve
+        // updated_at: it also guards reopens and controls board retention.
+        "patch" if action["fill_closed_at"] == true => {
+            if card["kind"] == "issue"
+                && card["status"] == "done"
+                && card["closed_at"].is_null()
+                && action["base"] == card["generation"]
+                && action["at"].is_string()
+                && action["at"] == card["updated_at"]
+                && action["fields"]["closed_at"].is_string()
+            {
+                card["closed_at"] = action["fields"]["closed_at"].clone();
+            }
+            return Some(card);
+        }
         "coordinate" => {
             if coordination::matches_claim(&card, action) {
                 let entries = card

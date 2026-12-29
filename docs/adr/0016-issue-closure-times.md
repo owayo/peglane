@@ -1,6 +1,6 @@
 # 0016. Use GitHub closure times for the board summary
 
-**Accepted · 2026-12-27**
+**Accepted · 2026-12-27** · [0026](0026-missing-closure-times.md) extends this decision to recover missing times.
 
 ## Context
 
