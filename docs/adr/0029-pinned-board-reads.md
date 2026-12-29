@@ -2,6 +2,8 @@
 
 **Accepted · 2026-12-29**
 
+[ADR 0033](0033-github-refresh-reads.md) applies this approach to GitHub refreshes.
+
 ## Context
 
 Checking whether work is claimed must remain possible while another client reads many cards. Filtering and pagination reduce typical costs, but a desktop refresh or counting visible cards can still need the whole board. An answer must combine the same revision of claims, feed selectors and session presence.

@@ -27,11 +27,13 @@
 | 0023 | [Wait for the installed Windows daemon before finishing setup](0023-windows-daemon-startup.md) | Accepted |
 | 0024 | [Start the Windows daemon without a console at sign-in](0024-windows-logon-launcher.md) | Accepted |
 | 0025 | [Let Windows manage the sign-in preference for each edition](0025-windows-startup-setting.md) | Accepted |
-| 0026 | [Recover missing GitHub closure times on completed issues](0026-missing-closure-times.md) | Accepted |
+| 0026 | [Recover missing GitHub closure times on completed issues](0026-missing-closure-times.md) | Accepted, extended by [0033](0033-github-refresh-reads.md) |
 | 0027 | [Query the Windows caller and its ancestors directly](0027-windows-process-lookups.md) | Accepted |
 | 0028 | [Return visible board summaries in ID order](0028-agent-board-pages.md) | Accepted |
-| 0029 | [Pin a board read before releasing live state](0029-pinned-board-reads.md) | Accepted |
+| 0029 | [Pin a board read before releasing live state](0029-pinned-board-reads.md) | Accepted, extended by [0033](0033-github-refresh-reads.md) |
 | 0030 | [Run MCP reads concurrently after registration](0030-concurrent-mcp-reads.md) | Accepted |
 | 0031 | [Refresh the worktree asynchronously on Stop](0031-stop-worktree-refresh.md) | Accepted |
+| 0032 | [Check replay order separately for each card in a batch](0032-batched-card-replay.md) | Accepted |
+| 0033 | [Read GitHub refresh candidates outside the state lock](0033-github-refresh-reads.md) | Accepted |
 
 [Development guide](../development.md)
