@@ -232,7 +232,8 @@ struct CardRow {
 impl CardIndex {
     /// Called when installing a snapshot. Legacy daemons lack a version, so
     /// even equal-length arrays must be reindexed on each replacement.
-    pub fn update(&mut self, data: &Value) {
+    /// Returns whether the card rows and their display metadata were rebuilt.
+    pub fn update(&mut self, data: &Value) -> bool {
         let cards = list(data, "cards");
         let settings = &data["settings"];
         let display = data["cards_version"].as_str().map(|version| DisplayKey {
@@ -245,7 +246,7 @@ impl CardIndex {
                 .collect(),
         });
         if display.is_some() && display == self.display && cards.len() == self.rows.len() {
-            return;
+            return false;
         }
         self.display = display;
         self.scope = None;
@@ -266,6 +267,7 @@ impl CardIndex {
             }
             self.rows.push(CardRow { inbox, text: None });
         }
+        true
     }
 
     pub fn get<'a>(&self, data: &'a Value, id: &str) -> Option<&'a Value> {
@@ -493,12 +495,27 @@ impl IssueRefresh {
 
 pub type Notices = BTreeSet<(&'static str, String)>;
 
-pub fn notices(snapshot: &Value) -> Notices {
+#[cfg(test)]
+fn notices(snapshot: &Value) -> Notices {
+    updated_notices(snapshot, None)
+}
+
+pub fn updated_notices(snapshot: &Value, previous_cards: Option<&Notices>) -> Notices {
     let settings = &snapshot["settings"];
     let mut result = Notices::new();
-    for card in list(snapshot, "cards") {
-        if let Some(kind) = event(card, settings) {
-            result.insert((kind, s(card, "id").to_owned()));
+    if let Some(previous) = previous_cards {
+        // Session notifications depend on notify_waiting even with identical cards.
+        result.extend(
+            previous
+                .iter()
+                .filter(|(kind, _)| *kind != "waiting")
+                .cloned(),
+        );
+    } else {
+        for card in list(snapshot, "cards") {
+            if let Some(kind) = event(card, settings) {
+                result.insert((kind, s(card, "id").to_owned()));
+            }
         }
     }
     if settings["notify_waiting"] == true {
@@ -1226,6 +1243,34 @@ mod tests {
         assert_eq!(index.inbox_count(true), 0);
         filters.query = "Office 🍎".into();
         assert_eq!(index.results(&data, &filters, false).cards.len(), 1);
+    }
+
+    #[test]
+    fn metadata_only_updates_keep_card_notices_but_refresh_waiting_sessions() {
+        let mut data = json!({"cards_version":"v1","settings":{"node_id":"here","notify_waiting":false},
+            "sessions":[{"node_id":"other","run_id":"chat","state":"waiting"}],
+            "cards":[{"id":"R1","conflict":true}]});
+        let mut index = CardIndex::default();
+        assert!(index.update(&data));
+        let old = updated_notices(&data, None);
+        assert_eq!(old, Notices::from([("conflict", "R1".into())]));
+        data["settings"]["notify_waiting"] = json!(true);
+        assert!(!index.update(&data));
+        let next = updated_notices(&data, Some(&old));
+        assert_eq!(next, notices(&data));
+        assert!(next.contains(&("waiting", "chat".into())));
+        data["settings"]["notify_waiting"] = json!(false);
+        assert!(!index.update(&data));
+        assert_eq!(updated_notices(&data, Some(&next)), old);
+        data["settings"]["language"] = json!("ja");
+        assert!(index.update(&data));
+        data["cards_version"] = json!("v2");
+        data["cards"][0]["conflict"] = json!(false);
+        assert!(index.update(&data));
+        assert!(updated_notices(&data, None).is_empty());
+        data["cards_version"] = Value::Null;
+        assert!(index.update(&data));
+        assert!(index.update(&data));
     }
 
     #[test]

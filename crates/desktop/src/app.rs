@@ -579,7 +579,11 @@ impl Screen {
                             self.settings_tab = forms::SettingsTab::Sync;
                             self.navigate(Page::Settings);
                         }
-                        let alerts = notices(&snapshot);
+                        let rebuilt = self.card_index.update(&snapshot);
+                        if rebuilt {
+                            self.board_state.invalidate(&snapshot, &self.card_index);
+                        }
+                        let alerts = updated_notices(&snapshot, (!rebuilt).then_some(&self.alerts));
                         if self.alerts != alerts {
                             *activity = tray::Activity::new(&alerts);
                         }
@@ -593,8 +597,6 @@ impl Screen {
                         }
                         self.alerts = alerts;
                         self.data = snapshot;
-                        self.card_index.update(&self.data);
-                        self.board_state.invalidate(&self.data, &self.card_index);
                         cards_changed |= full;
                         self.close_hidden_card();
                     }
