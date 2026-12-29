@@ -346,7 +346,12 @@ impl CardIndex {
             .map_or(0, |report| report.hidden(cards, &self.positions, visible));
         CardResults {
             hidden_issues,
-            cards: visible.iter().map(|&i| &cards[i]).collect(),
+            // Filters only remove rows and preserve their original order.
+            cards: if visible.len() == cards.len() {
+                cards.iter().collect()
+            } else {
+                visible.iter().map(|&i| &cards[i]).collect()
+            },
             total: scope.entries.len(),
             options: scope.options.clone(),
             pc_labels: scope.pc_labels.clone(),
