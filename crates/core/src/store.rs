@@ -354,6 +354,16 @@ fn list_candidates(
 pub struct BoardSnapshot(Connection);
 
 impl BoardSnapshot {
+    pub fn monitored_cards(self, repo: &str) -> Result<Vec<Value>> {
+        create_card_views(&self.0)?;
+        query_cards(&self.0, REPO_CARDS, params![repo, false])
+    }
+
+    pub fn issue_refresh_candidates(self) -> Result<Vec<Value>> {
+        create_card_views(&self.0)?;
+        query_cards(&self.0, REFRESH_ISSUES, [])
+    }
+
     /// Newest first. Avoid loading threads and attachments for a background poll.
     pub fn missing_closure_times(self, since: DateTime<Utc>) -> Result<Vec<Value>> {
         query_cards(

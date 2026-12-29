@@ -2389,6 +2389,35 @@ fn hook_reads_only_requests_and_conflicts_and_matches_the_board() -> Result<()> 
 }
 
 #[test]
+fn refresh_reads_are_pinned_before_concurrent_writes() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let (monitored, manual) = {
+        let mut state = app.shared.lock();
+        let fields = sync::github_fields("org/repo", 1, &authored(1));
+        state.store.append(
+            "gh:org/repo#1",
+            json!({"op":"github","fields":fields,"at":now()}),
+        )?;
+        (state.store.board_snapshot()?, state.store.board_snapshot()?)
+    };
+    // Both reads still refer to the state before this write.
+    app.shared.request_lock("task_verify")?.store.append(
+        "gh:org/repo#1",
+        json!({"op":"github","fields":{"status":"done"},"at":now()}),
+    )?;
+    assert_eq!(monitored.monitored_cards("org/repo")?[0]["status"], "todo");
+    assert_eq!(manual.issue_refresh_candidates()?[0]["status"], "todo");
+    assert!(
+        app.shared
+            .lock()
+            .store
+            .issue_refresh_candidates()?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
 fn repo_snapshots_keep_feed_visibility_and_refresh_preserves_concurrent_claims() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let who = actor("owner");
