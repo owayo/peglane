@@ -421,6 +421,101 @@ impl App {
     }
 }
 
+/// Pagination follows the store's ID order. Count visible matches across all
+/// pages, including recent completions omitted from the default listing.
+struct BoardPage<'a> {
+    after: &'a str,
+    limit: usize,
+    include_done: bool,
+    counts: Value,
+    more: bool,
+}
+
+impl<'a> BoardPage<'a> {
+    fn new(args: &'a Value) -> Result<Self> {
+        let limit = match args.get("limit") {
+            Some(n) => n
+                .as_u64()
+                .filter(|n| (1..=100).contains(n))
+                .context("Expected a limit from 1 to 100")?,
+            None => 50,
+        };
+        let after = match args.get("after") {
+            Some(id) => id
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .context("Expected a card ID")?,
+            None => "",
+        };
+        Ok(Self {
+            after,
+            limit: limit as usize,
+            include_done: args["column"] == "done",
+            counts: json!({"todo":0,"doing":0,"review":0,"done":0}),
+            more: false,
+        })
+    }
+
+    fn includes(&mut self, card: &Value, returned: usize) -> bool {
+        if let Some(column) = card["status"].as_str()
+            && let Some(n) = self.counts.get_mut(column)
+        {
+            *n = json!(n.as_u64().unwrap() + 1);
+        }
+        if (!self.include_done && card["status"] == "done")
+            || card["id"].as_str().unwrap_or_default() <= self.after
+        {
+            return false;
+        }
+        if returned == self.limit {
+            self.more = true;
+            return false;
+        }
+        true
+    }
+}
+
+// Only project cards after visible() has removed pending handoff attachments.
+fn list_card(mut card: Value) -> Value {
+    let count = |v: &Value| v.as_array().map_or(0, Vec::len);
+    card["thread_count"] = json!(count(&card["thread"]));
+    card["attachment_count"] = json!(count(&card["attachments"]));
+    card["conflict"] = json!(card["conflict"] == true);
+    if let Some(holder) = card["holder"].as_object_mut() {
+        holder.retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "node" | "node_id" | "provider" | "session" | "state" | "branch" | "display_name"
+            )
+        });
+    }
+    card.as_object_mut().unwrap().retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "id" | "kind"
+                | "status"
+                | "title"
+                | "repo"
+                | "number"
+                | "url"
+                | "labels"
+                | "pr"
+                | "pr_repo"
+                | "generation"
+                | "updated_at"
+                | "mine"
+                | "approved"
+                | "conflict"
+                | "pr_conflict"
+                | "to"
+                | "holder"
+                | "thread_count"
+                | "attachment_count"
+        )
+    });
+    card
+}
+
 impl State {
     fn snapshot(
         &mut self,
@@ -475,6 +570,9 @@ impl State {
                 }
             }
         }
+        let mut page = (method == "board_list")
+            .then(|| BoardPage::new(p))
+            .transpose()?;
         let mut cards = vec![];
         let stored = if method == "hook" {
             self.store.hook_candidates()?
@@ -534,6 +632,11 @@ impl State {
             {
                 continue;
             }
+            if let Some(page) = &mut page
+                && !page.includes(&c, cards.len())
+            {
+                continue;
+            }
             if method == "inbox" {
                 if mine && c["pr_conflict"] == true {
                     c["coordinate_pr"] = json!(peglane_core::coordination::linked_pr(&c));
@@ -586,7 +689,7 @@ impl State {
                 c["mine"] = json!(mine);
                 c.as_object_mut().unwrap().remove("previous");
             }
-            cards.push(c);
+            cards.push(if page.is_some() { list_card(c) } else { c });
         }
         if method == "hook" {
             let run = actor["run_id"].as_str().context("Missing run")?;
@@ -607,6 +710,12 @@ impl State {
                 .collect();
             let conflict = cards.iter().any(|c| peglane_core::in_conflict(c, actor));
             return Ok(json!({"ok":true,"requests":ids,"conflict":conflict}));
+        }
+        if let Some(page) = page {
+            result["counts"] = page.counts;
+            if page.more {
+                result["next_after"] = cards.last().unwrap()["id"].clone();
+            }
         }
         result["cards"] = Value::Array(cards);
         if next_version.is_some() {

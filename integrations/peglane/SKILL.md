@@ -17,12 +17,12 @@ Only switch interfaces for access problems. Respect pending or denied approvals.
 
 ## Show the board
 
-Treat “可視化して”, “show me the board”, and similar requests as read-only. Fetch cards with `board_list` or `peglane board --json`. Use `task_get` or `peglane show CARD --json` for details. Present the results in the conversation as a table or diagram grouped by status. If the board is empty, say so. Stop here without claiming or changing any cards.
+Treat “可視化して”, “show me the board”, and similar requests as read-only. Fetch cards with `board_list` or `peglane board --json`. The list contains active summaries (50 by default). Read the JSON text in the MCP result. Check `counts` for visible totals, including recent completions. For completed cards use `column: "done"` or `--column done`. Follow `next_after` with `after` or `--after` and the same filters until absent before reporting a complete list or assuming a card is missing. Use `task_get` or `peglane show CARD --json` for details. Present the results in the conversation as a table or diagram grouped by status. If the board is empty, say so. Stop here without claiming or changing any cards.
 
 ## Starting work
 
 1. Check the MCP tool `whoami` or run `peglane status --json`.
-2. Check `board_list` or `peglane board --repo owner/repo --json`. Skip a card held by another session, even if the GitHub assignee is your account. An interrupted claim still belongs to its holder.
+2. Check `board_list` or `peglane board --repo owner/repo --json`. Check every relevant page or use `task_get` for a specific ID. Skip a card held by another session, even if the GitHub assignee is your account. An interrupted claim still belongs to its holder.
 3. Before assigning yourself or changing files, call `task_claim` or `peglane claim owner/repo#12 --json`. Proceed only on `granted`. Keep the returned card ID and generation for this conversation. On `denied`, report the holder and choose another task within the user's instructions. On `needs_confirmation`, ask the user about the existing assignment or branch. Mention unconfirmed PCs. For a duplicate, pause publication on the affected work. Follow the procedure below if applicable, otherwise check with the user.
 
 Before a push, PR creation or merge, use `task_verify` or `peglane verify CARD --generation N --json`. Stop if verification fails. After PR creation, call `task_update` or `peglane update CARD --pr 34 --json`. On merge or intentional abandonment, call `task_release` or `peglane release CARD --reason merged --json`. Keep claims when pausing unfinished work.

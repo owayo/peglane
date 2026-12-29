@@ -2,6 +2,8 @@
 
 **Accepted · 2026-12-27**
 
+[ADR 0028](0028-agent-board-pages.md) changes the agent list representation. The local framing rules still apply.
+
 ## Context
 
 A board or a single card with a long history can exceed the 32 MiB local JSON frame limit. Approval and visibility decisions must remain consistent across the response. Retrying a request can repeat a side effect.

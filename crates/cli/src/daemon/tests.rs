@@ -2125,8 +2125,13 @@ fn hook_reads_only_requests_and_conflicts_and_matches_the_board() -> Result<()> 
             s.snapshot_reads, before,
             "hook must not read the full board"
         );
-        let board = s.snapshot("board_list", &json!({}), actor, &[], Utc::now())?;
-        let cards = board["cards"].as_array().unwrap();
+        // Compare with every visible card, including those beyond the first page.
+        let cards: Vec<_> = s
+            .store
+            .cards()?
+            .into_iter()
+            .filter_map(|c| visible(c, actor))
+            .collect();
         let ids: Vec<_> = cards
             .iter()
             .filter(|c| {
@@ -2313,5 +2318,105 @@ fn holder_presence_matches_detail_order_and_is_scoped_to_each_response() -> Resu
     check(&mut state, false)?;
     state.remote.get_mut("two").unwrap()[0]["branch"] = json!("updated");
     assert_eq!(check(&mut state, true)?, "updated");
+    Ok(())
+}
+
+#[test]
+fn board_summaries_count_attachments_only_after_handoff_visibility() -> Result<()> {
+    let (app, dir) = sandbox()?;
+    let (owner, viewer) = (actor("owner"), actor("viewer"));
+    let args = json!({"card":"org/repo#1","github_state":authored(1)});
+    let grant = app.claim(&args, &owner, false)?;
+    let file = dir.path().join("sample");
+    fs::write(&file, "sample")?;
+    app.task(
+        "task_handoff",
+        &json!({"card":grant["card"],"note":"pending","to":{}}),
+        &owner,
+        false,
+    )?;
+    app.task(
+        "attachment_add",
+        &json!({"card":grant["card"],"path":file}),
+        &owner,
+        false,
+    )?;
+    let summary = |actor| -> Result<Value> {
+        Ok(app.snapshot("board_list", &json!({}), actor)?["cards"][0].take())
+    };
+    assert_eq!(summary(&owner)?["attachment_count"], 1);
+    let pending = summary(&viewer)?;
+    assert_eq!(pending["attachment_count"], 0);
+    assert!(pending.get("handoff").is_none());
+    assert!(pending.get("attachments").is_none());
+    let c = app.shared.lock().card(&args)?;
+    app.task(
+        "approve",
+        &json!({"card":grant["card"],"owner":c["stamp"],"approval_hash":c["approval_hash"]}),
+        &owner,
+        true,
+    )?;
+    assert_eq!(summary(&viewer)?["attachment_count"], 1);
+    Ok(())
+}
+
+#[test]
+fn board_pages_count_only_visible_cards_and_keep_details_out_of_the_list() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let owner = actor("owner");
+    let other = actor("other");
+    let list = |args: Value| app.snapshot("board_list", &args, &owner);
+    let id = "gh:org/repo#1";
+    let claim = app.claim(
+        &json!({"card":id,"github_state":authored(1)}),
+        &owner,
+        false,
+    )?;
+    app.task(
+        "task_update",
+        &json!({"card":id,"note":"details only"}),
+        &owner,
+        false,
+    )?;
+    app.create(&json!({"title":"private","to":{}}), &other, false)?;
+    {
+        let mut state = app.shared.lock();
+        for (id, status) in [("R1", "done"), ("R2", "todo"), ("R3", "todo")] {
+            state.store.append(
+                id,
+                json!({"op":"create","at":now(),
+                "fields":{"kind":"request","title":id,"status":status,"approved":true}}),
+            )?;
+        }
+    }
+    let first = list(json!({"limit":2}))?;
+    assert_eq!(
+        first["counts"],
+        json!({"done":1,"doing":1,"todo":2,"review":0})
+    );
+    assert_eq!(first["cards"].as_array().unwrap().len(), 2);
+    assert_eq!(first["next_after"], "R3");
+    let last = list(json!({"limit":2,"after":first["next_after"]}))?;
+    assert_eq!(last["counts"], first["counts"]);
+    assert!(last.get("next_after").is_none());
+    let card = &last["cards"][0];
+    assert_eq!(card["id"], id);
+    assert_eq!(card["mine"], true);
+    assert_eq!(card["holder"]["session"], "owner");
+    assert_eq!(card["generation"], claim["generation"]);
+    assert!(card["conflict"].is_boolean());
+    assert!(card["holder"].get("cwd").is_none());
+    for field in ["body", "thread", "attachments", "previous"] {
+        assert!(card.get(field).is_none());
+    }
+    let detail = app.task("task_get", &json!({"card":id}), &owner, false)?;
+    let entries = detail["card"]["thread"].as_array().unwrap();
+    assert_eq!(entries.last().unwrap()["note"], "details only");
+    assert_eq!(card["thread_count"], entries.len());
+    assert_eq!(list(json!({"column":"done"}))?["cards"][0]["id"], "R1");
+    assert_eq!(board(&app)?.len(), 5);
+    for bad in [json!({"limit":0}), json!({"limit":101}), json!({"after":7})] {
+        assert!(list(bad).is_err());
+    }
     Ok(())
 }

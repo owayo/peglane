@@ -232,6 +232,12 @@ If `status`, `board` or `verify` cannot acquire the board lock within one second
 
 If the conversation ID arrives after a duplicate claim, the session still gets the warning in its inbox and on the next prompt.
 
+### Browse the board
+
+`board_list` and `peglane board --json` return up to 50 active card summaries by default. Use `column: "done"` or `--column done` for recent completions. The `counts` object covers visible matches across all pages, including completed cards when no column is specified. For the body, history and attachments, use `task_get` or `peglane show CARD --json`.
+
+Pass `next_after` back as `after` (CLI `--after`) with the same filters until it is absent. Set `limit` (CLI `--limit`) to 1–100. Each page uses the latest board in card ID order. Restart the listing to see changes to earlier cards. MCP clients should parse the JSON text in `content[0].text` for this tool.
+
 ### Claim an issue
 
 In the session that will do the work, replace the repository and issue number with yours.
