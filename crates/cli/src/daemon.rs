@@ -926,8 +926,13 @@ impl App {
         let shared = self.shared.clone();
         let network = self.network.clone();
         self.stop_reads.submit(
-            run,
+            run.clone(),
             Box::new(move || {
+                // A queued request can outlive the session or its working directory.
+                // Keep finish_worktree's check for changes while Git is running.
+                if !shared.lock().sessions.worktree_pending(&run, request) {
+                    return;
+                }
                 let worktree = read();
                 let changed = {
                     let mut state = shared.lock();

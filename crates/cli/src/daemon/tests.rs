@@ -501,11 +501,21 @@ fn delayed_stop_allows_board_reads_and_preserves_the_newer_branch() -> Result<()
 
 #[test]
 fn stop_reads_only_the_latest_queued_worktree_per_run() -> Result<()> {
+    check_queued_stop_reads(false)
+}
+
+#[test]
+fn ended_session_skips_queued_stop_reads() -> Result<()> {
+    check_queued_stop_reads(true)
+}
+
+fn check_queued_stop_reads(end_session: bool) -> Result<()> {
     use std::sync::mpsc;
     let (app, dir) = sandbox()?;
     let stop = json!({"session_id":"chat","event":"Stop","cwd":dir.path()});
     let mut releases = Vec::new();
     let (read, observed) = mpsc::channel();
+    let mut branches = Vec::new();
     for branch in ["first", "second", "obsolete", "latest"] {
         let (release, resume) = mpsc::channel();
         let blocked = releases.len() < 2;
@@ -530,15 +540,30 @@ fn stop_reads_only_the_latest_queued_worktree_per_run() -> Result<()> {
                 }
             },
         )?;
+        if blocked {
+            branches.push(observed.recv_timeout(Duration::from_secs(30))?);
+        }
+    }
+    if end_session {
+        app.dispatch(
+            std::process::id(),
+            "hook",
+            json!({"session_id":"chat","event":"SessionEnd"}),
+        )?;
     }
     for release in releases {
         release.send(())?;
     }
     wait_for_stop_reads(&app, 0);
-    let mut branches: Vec<_> = observed.try_iter().collect();
+    branches.extend(observed.try_iter());
     branches.sort_unstable();
-    assert_eq!(branches, ["first", "latest", "second"]);
-    assert_eq!(app.shared.lock().sessions.list()[0]["branch"], "latest");
+    if end_session {
+        assert_eq!(branches, ["first", "second"]);
+        assert!(app.shared.lock().sessions.list().is_empty());
+    } else {
+        assert_eq!(branches, ["first", "latest", "second"]);
+        assert_eq!(app.shared.lock().sessions.list()[0]["branch"], "latest");
+    }
     Ok(())
 }
 
