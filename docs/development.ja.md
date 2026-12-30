@@ -77,17 +77,17 @@ Windows のランナーでは、初回インストールと上書きの直後に
 
 ### Homebrew
 
-Release が公開した配布物を検証すると、[Update Homebrew](../.github/workflows/homebrew.yml) が Apple Silicon 用の PKG をダウンロードし、同じタグの `SHA256SUMS-<バージョン>.txt` と照合します。一致したら [Cask](https://github.com/owayo/homebrew-peglane/blob/main/Casks/peglane.rb) の版と SHA-256 を更新します。続いて [tap の CI](https://github.com/owayo/homebrew-peglane/actions/workflows/test.yml) がインストール、デーモンへの接続、削除を検証します。`dry_run` では公開しません。
+Release が公開した配布物を検証すると、[Update Homebrew](../.github/workflows/homebrew.yml) が Apple Silicon 用の PKG をダウンロードし、同じタグの `SHA256SUMS-<バージョン>.txt` と照合します。[Cask](https://github.com/owayo/homebrew-peglane/blob/main/Casks/peglane.rb) の版と SHA-256 が更新されるのは照合に成功したときだけです。続いて [tap の CI](https://github.com/owayo/homebrew-peglane/actions/workflows/test.yml) がインストール、デーモンへの接続、削除を検証します。`dry_run` では公開しません。
 
-GitHub の環境 `homebrew` は `main` ブランチだけに許可し、tap に書き込める Deploy Key の秘密鍵を `HOMEBREW_TAP_KEY` として保管します。Update Homebrew で環境を指定していても、呼び出し元の Release から[シークレットを名前で渡す](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow)必要があります。
+tap に書き込める Deploy Key の秘密鍵は、`main` 専用の `Homebrew` 環境に保管します。[Update Homebrew](../.github/workflows/homebrew.yml) で環境を指定していても、[Release](../.github/workflows/release.yml) から鍵を名前で渡す必要があります。
 
 新しいタグを作らずに公開済みの最新版を反映するには、`main` で **Update Homebrew** を実行してください。版と SHA-256 が一致すれば変更しません。古い版への更新と、同じ版で SHA-256 が異なる場合はエラーになります。設計の経緯は [ADR 0022](adr/0022-homebrew-cask.md) にあります。
 
 ## Microsoft Store
 
-1. Partner Center の「製品 ID」から GitHub Actions のリポジトリ変数に値を転記します。`STORE_IDENTITY_NAME` には `Package/Identity/Name`、`STORE_PUBLISHER` には `Package/Identity/Publisher`（`CN=` を含む）、`STORE_PUBLISHER_DISPLAY_NAME` には `Package/Properties/PublisherDisplayName`、`STORE_PRODUCT_ID` には Store ID を設定します。
+1. Partner Center の「製品 ID」を開きます。パッケージ名（`Package/Identity/Name`）、発行元（`Package/Identity/Publisher`、`CN=` を含む）、表示名（`Package/Properties/PublisherDisplayName`）、Store ID を、[公開前の設定チェック](../.github/workflows/release.yml)で参照するリポジトリ変数に転記します。
 2. **初回公開**では `store` をオフにします。Release の本番実行後、Actions の成果物 `store-msix` を展開し、署名前の x64 MSIX を [Partner Center で初回提出](https://learn.microsoft.com/ja-jp/windows/uwp/monetize/create-and-manage-submissions-using-windows-store-services)します。年齢区分、価格、プライバシー情報、日英の掲載文と画像を登録します。審査用メモには、CLI、常駐デーモン、ユーザーが承認したエージェントの起動に `runFullTrust` が必要な理由を書きます。MSIX は GitHub Releases には添付しません。
-3. **更新**には GitHub の環境 `microsoft-store` を使い、ブランチを `main` に限定します。Partner Center 提出用アプリの `AZURE_AD_TENANT_ID`、`AZURE_AD_APPLICATION_CLIENT_ID`、`AZURE_AD_APPLICATION_SECRET` を環境の Secrets に登録します。初回公開後、`main` の Release で `store` をオンにすると、GitHub での公開を確認後、新しい MSIX と登録済み言語の[掲載文](../packaging/store/listings.toml)を提出します。Microsoft が審査処理を受け付けた時点でジョブは終了します。審査結果や公開時期は Partner Center で確認してください。
+3. **更新**には GitHub の環境 `Microsoft Store` を使い、ブランチを `main` に限定します。Partner Center 提出用アプリのテナント ID、クライアント ID、クライアントシークレットを、[Store 提出ジョブ](../.github/workflows/release.yml)に合わせてこの環境に登録します。初回公開後、`main` の Release で `store` をオンにすると、GitHub での公開を確認後、新しい MSIX と登録済み言語の[掲載文](../packaging/store/listings.toml)を提出します。GitHub の Deployments から Store の製品ページを開けます。ジョブの成功は Microsoft が審査を受け付けたことを示します。審査結果や公開時期は Partner Center で確認してください。
 
 自動提出の対象は x64 パッケージが 1 つの無料アプリです。価格、対象地域、画像、言語の追加は Partner Center で管理します。手動で更新する版では `store` をオフにして成果物を使います。失敗したジョブを再実行する前に、処理中の申請や下書きを確認してください。API で作った下書きは画面で編集しないでください。確定後のタイムアウトでも申請が受理されている場合があります。
 

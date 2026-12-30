@@ -339,8 +339,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment:
-      name: microsoft-store
-      url: https://partner.microsoft.com/dashboard/products/${{ vars.STORE_PRODUCT_ID }}/overview
+      name: Microsoft Store
+      url: https://apps.microsoft.com/detail/${{ vars.STORE_PRODUCT_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
