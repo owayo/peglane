@@ -40,6 +40,7 @@ apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 
 [target.'cfg(windows)'.dependencies]
 base64 = "0.23.1"
+mimalloc.workspace = true
 windows-native-keyring-store = { version = "1.1.0", default-features = false }
 windows-sys = { version = "0.101.0", features = [
     "Wdk_System_Threading", "Win32_System_Kernel", "Win32_UI_Shell",
