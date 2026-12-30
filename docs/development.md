@@ -1,6 +1,6 @@
 # Developing Peglane
 
-[日本語](development.ja.md) · [Architecture decisions](adr/README.md)
+[日本語](development.ja.md) · [Architecture decisions](adr/README.md) · [Report a vulnerability](../SECURITY.md#report-a-vulnerability-privately)
 
 ## Build and test
 

@@ -336,6 +336,8 @@ peglane attach-git "owner/repo#12"
 
 検証時は `PEGLANE_HOME` に別のフォルダの絶対パスを指定できます。この場合はデーモンを手動で起動します。AI の設定とスキルの保存先は変わりません。
 
+保存する情報と共有の範囲は[プライバシーポリシー](docs/privacy.ja.md)に記載しています。脆弱性は[非公開の報告窓口](SECURITY.md#脆弱性を非公開で報告する)からお知らせください。
+
 ## ライセンス
 
 <!-- standard:license:start -->

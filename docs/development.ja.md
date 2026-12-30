@@ -1,6 +1,6 @@
 # Peglane の開発
 
-[English](development.md) · [設計判断の記録](adr/README.md)
+[English](development.md) · [設計判断の記録](adr/README.md) · [脆弱性を非公開で報告する](../SECURITY.md#脆弱性を非公開で報告する)
 
 ## ビルドとテスト
 

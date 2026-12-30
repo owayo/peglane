@@ -336,6 +336,8 @@ Peglane stores the group key in `$HOME/.peglane/settings.json`, history in `stat
 
 Set `PEGLANE_HOME` to a separate absolute directory for testing. With a custom home, start the daemon manually. Agent setup and skill installation still write to the client directories.
 
+Read the [privacy policy](docs/privacy.md) for details on data storage and sharing. [Report vulnerabilities privately](SECURITY.md#report-a-vulnerability-privately).
+
 ## License
 
 <!-- standard:license:start -->
