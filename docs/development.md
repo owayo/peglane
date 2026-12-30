@@ -45,7 +45,7 @@ On macOS, run this at the repository root.
 make install
 ```
 
-This installs the signed release build directly in `/Applications` without `sudo`. If you cannot write there, use `make install INSTALL_DIR="$HOME/Applications"`. Add `~/.local/bin` to PATH if needed. Remove an existing [Homebrew or standalone PKG installation](../packaging/README.md#homebrew) first. To change folders, run `make uninstall` with the old `INSTALL_DIR` before reinstalling.
+`make install` extracts the app from the PKG built by `make bundle`, marks the local copy and signs it again. It places the app in `/Applications/Peglane.app` and links `~/.local/bin/peglane` to the CLI without running the PKG installer or using `sudo`. If you cannot write there, use `make install INSTALL_DIR="$HOME/Applications"`. Add `~/.local/bin` to PATH if needed. Remove an existing [Homebrew or standalone PKG installation](../packaging/README.md#homebrew) first. To change folders, run `make uninstall` with the old `INSTALL_DIR` before reinstalling.
 
 On Windows, run `mise exec -- make install`. The per-user installer adds `%LOCALAPPDATA%\Programs\Peglane` to PATH.
 

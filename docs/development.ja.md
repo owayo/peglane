@@ -33,7 +33,7 @@ PowerShell では `$env:PEGLANE_HOME = Join-Path $HOME ".peglane-demo"`、macOS 
 
 ## パッケージの作成とインストール
 
-`mise exec -- make test-install` で `target/dist/` にインストーラーとアーカイブを作り、中身を検査します。macOS では一時ホームと模擬の LaunchAgent を使い、ローカルへの導入、更新、失敗時の復旧、削除も試します。PATH やログイン時の設定は変わりません。
+`mise exec -- make test-install` で `target/dist/` にインストーラーとアーカイブを作り、中身を検査します。macOS では一時ホームと模擬の LaunchAgent を使ってローカルへの導入と更新を試し、失敗時に元に戻せるか、削除できるかも確認します。PATH やログイン時の設定は変わりません。
 
 Windows では `mise exec -- cargo test --locked -p peglane-cli --test windows_launcher` で、デーモンの代わりに検証用のコンソールアプリを起動します。引数と作業フォルダ、コンソールがないこと、終了コードを確認します。実機での確認には、検証用 PC で Windows Terminal を既定の端末にして EXE 版をインストールし、サインアウトしてから再度サインインします。端末が一瞬も表示されず、`peglane-launcher.exe` とその子の `peglane.exe daemon` が 1 つずつ動くことを確認してください。アプリや `status` はタスクを再起動することがあるため、先に `peglane check-daemon` を実行します。
 
@@ -45,7 +45,7 @@ macOS ではリポジトリ直下で次を実行します。
 make install
 ```
 
-`sudo` を使わず、署名済みのリリースビルドを `/Applications` に直接配置します。書き込めない場合は `make install INSTALL_DIR="$HOME/Applications"` を使ってください。必要に応じて `~/.local/bin` を PATH に追加します。[Homebrew や PKG で導入した版](../packaging/README.md#homebrew)がある場合は先に削除してください。配置先を変更するときは元の `INSTALL_DIR` を指定して `make uninstall` を実行してから入れ直します。
+`make install` は `make bundle` で作った PKG からアプリを取り出し、ローカル版の印を付けて再署名します。PKG インストーラーや `sudo` は使いません。アプリを `/Applications/Peglane.app` に配置し、`~/.local/bin/peglane` に CLI のリンクを作ります。書き込めない場合は `make install INSTALL_DIR="$HOME/Applications"` を使ってください。必要に応じて `~/.local/bin` を PATH に追加します。[Homebrew や PKG で導入した版](../packaging/README.md#homebrew)がある場合は先に削除してください。配置先を変更するときは元の `INSTALL_DIR` を指定して `make uninstall` を実行してから入れ直します。
 
 Windows では `mise exec -- make install` を実行します。インストーラーが現在のユーザーの PATH に `%LOCALAPPDATA%\Programs\Peglane` を追加します。
 

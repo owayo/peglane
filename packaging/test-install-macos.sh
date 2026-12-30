@@ -45,11 +45,14 @@ expect_failure() {
     fi
 }
 
-# Reuse the release binaries that were just packaged.
+# Exercise the same package that the outer test just verified.
 unset MAKEFLAGS MAKEOVERRIDES
-local_make=(/usr/bin/make -o release SYSTEM_TOOLS=1)
+local_make=(/usr/bin/make -o bundle SYSTEM_TOOLS=1)
 "${local_make[@]}" install
 [[ -f $HOME/loaded && -x $link && $(readlink "$link") == "$cli" ]]
+[[ ! -e $app/Contents/Resources/agent.sh ]]
+[[ $(plutil -extract PeglaneLocalInstall raw "$app/Contents/Info.plist") == true ]]
+[[ -f $root/Peglane.app/Contents/Resources/agent.sh ]]
 [[ $(plutil -extract ProgramArguments.0 raw "$agent") == "$cli" ]]
 [[ $(plutil -extract EnvironmentVariables.PATH raw "$agent") == *":${cli%/*}:"* ]]
 codesign --verify --deep --strict "$app"

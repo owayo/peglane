@@ -50,7 +50,7 @@ peglane status --json
 
 ### ソースからのローカルインストール
 
-`make install` はアプリを署名して `/Applications/Peglane.app` に直接配置し、CLI へのリンクを `~/.local/bin/peglane` に作ります。`sudo` は使いません。LaunchAgent は配置先の CLI を起動します。必要に応じて `~/.local/bin` を PATH に加えてください。
+`make install` はビルドした PKG からアプリを取り出し、ローカル版の印を付けて再署名してから `/Applications/Peglane.app` に直接配置し、CLI へのリンクを `~/.local/bin/peglane` に作ります。`sudo` は使いません。LaunchAgent は配置先の CLI を起動します。必要に応じて `~/.local/bin` を PATH に加えてください。
 
 ホームに配置する場合は `make install INSTALL_DIR="$HOME/Applications"` を使います。更新には同じコマンドを実行し、削除には同じ配置先で `make uninstall` を実行します。ローカル版と PKG 版は同じ LaunchAgent を使うため、切り替えるときは先に元の版を削除してください。
 

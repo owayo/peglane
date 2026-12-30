@@ -27,7 +27,7 @@ case "$1" in
         ;;
 esac
 case "$1" in
-    bundle|install)
+    bundle)
         app="$stage/root/Peglane.app"
         mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/scripts"
         sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
@@ -35,11 +35,7 @@ case "$1" in
             install -m 755 "target/release/$bin" "$app/Contents/MacOS/$bin"
         done
         install -m 644 LICENSE packaging/macos/com.owayo.peglane.daemon.plist "$app/Contents/Resources/"
-        if [[ $1 == install ]]; then
-            plutil -insert PeglaneLocalInstall -bool true "$app/Contents/Info.plist"
-        else
-            install -m 644 packaging/macos/agent.sh "$app/Contents/Resources/"
-        fi
+        install -m 644 packaging/macos/agent.sh "$app/Contents/Resources/"
         icons="$stage/Peglane.iconset"
         mkdir "$icons"
         for size in 16 32 128 256 512; do
@@ -54,10 +50,6 @@ case "$1" in
         verify_app "$app"
         xcrun clang -Wall -Wextra -Werror -Os packaging/macos/stop-peglane.c -o "$stage/scripts/stop-peglane"
         codesign --force --sign - "$stage/scripts/stop-peglane"
-        if [[ $1 == install ]]; then
-            bash packaging/local-macos.sh install "$app" "$stage/scripts/stop-peglane"
-            exit
-        fi
         mkdir -p "$dist"
         tar -czf "$archive" -C "$stage/root" Peglane.app
         # Avoid relocating the package to an unrelated portable copy on this Mac.
@@ -73,18 +65,28 @@ case "$1" in
         productbuild --distribution packaging/macos/Distribution.xml \
             --package-path "$stage" --resources packaging/macos/resources "$pkg"
         ;;
-    test-install)
-        tar -xzf "$archive" -C "$stage"
-        verify_app "$stage/Peglane.app"
+    install|test-install)
         pkgutil --expand-full "$pkg" "$stage/check"
         component="$stage/check/Peglane.pkg"
-        verify_app "$component/Payload/Peglane.app"
+        app="$component/Payload/Peglane.app"
+        verify_app "$app"
         for name in preinstall postinstall agent.sh; do
             test -x "$component/Scripts/$name"
             cmp "packaging/macos/$name" "$component/Scripts/$name"
         done
         test -x "$component/Scripts/stop-peglane"
         codesign --verify --strict "$component/Scripts/stop-peglane"
+        if [[ $1 == install ]]; then
+            # Only the local copy belongs to make uninstall. It has no package receipt.
+            rm "$app/Contents/Resources/agent.sh"
+            plutil -insert PeglaneLocalInstall -bool true "$app/Contents/Info.plist"
+            codesign --force --sign - "$app"
+            verify_app "$app"
+            bash packaging/local-macos.sh install "$app" "$component/Scripts/stop-peglane"
+            exit
+        fi
+        tar -xzf "$archive" -C "$stage"
+        verify_app "$stage/Peglane.app"
         bash packaging/test-pkg-distribution.sh "$pkg" "$stage"
         bash packaging/test-pkg-upgrade.sh "$component/Scripts"
         bash packaging/test-install-macos.sh "$stage" "$component/Scripts/stop-peglane"

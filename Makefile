@@ -24,7 +24,6 @@ endif
 ifeq ($(OS),Windows_NT)
 WINDOWS_INSTALL_DIR := $(subst \,/,$(LOCALAPPDATA))/Programs/Peglane
 INSTALL_DIR ?= $(WINDOWS_INSTALL_DIR)
-INSTALL_BUILD := bundle
 PACKAGE := powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File packaging/package-windows.ps1
 # The Windows login task is registered by the per-user installer.
 ifneq ($(filter install uninstall run,$(MAKECMDGOALS)),)
@@ -35,7 +34,6 @@ endif
 else
 INSTALL_DIR ?= /Applications
 export INSTALL_DIR
-INSTALL_BUILD := release
 PACKAGE := bash packaging/package-macos.sh
 endif
 
@@ -102,7 +100,7 @@ bundle: release ## Package the release build as an app
 test-install: bundle ## Test packaging and installation in a temporary folder
 	$(RUN) $(PACKAGE) test-install
 
-install: $(INSTALL_BUILD) ## Install the release app, CLI and login service
+install: bundle ## Install the release app to INSTALL_DIR with the CLI and login service
 	$(info Installing Peglane in $(INSTALL_DIR))
 	$(PACKAGE) install
 
