@@ -757,7 +757,12 @@ impl State {
 
 impl BoardData<'_> {
     fn candidates(&self, reader: peglane_core::BoardSnapshot) -> Result<Vec<Value>> {
-        reader.cards(self.actor, self.p, self.method == "inbox")
+        reader.cards(
+            self.actor,
+            self.p,
+            self.method == "inbox",
+            self.now - DONE_RETENTION,
+        )
     }
 }
 
