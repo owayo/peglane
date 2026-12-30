@@ -77,6 +77,17 @@ pub fn inspect(pids: &[Pid], kind: ProcessRefreshKind) -> Option<ProcessSnapshot
     Some(ProcessSnapshot(rows))
 }
 
+// Keep real PID lifetimes and parent links for daemon tests, but let their
+// client and hook fixtures choose the agent even when run inside another one.
+#[cfg(test)]
+pub fn inspect_without_agent(pids: &[Pid], kind: ProcessRefreshKind) -> Option<ProcessSnapshot> {
+    let mut snapshot = inspect(pids, kind)?;
+    for process in snapshot.0.values_mut() {
+        process.provider = None;
+    }
+    Some(snapshot)
+}
+
 // Batch the likely ancestors so sysinfo needs only one refresh on macOS
 // and on Windows fallback. Never cache desktop access or a resolved caller.
 #[derive(Default)]

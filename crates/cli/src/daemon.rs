@@ -991,7 +991,14 @@ impl App {
 
     #[cfg(test)]
     fn dispatch(&self, pid: u32, method: &str, p: Value) -> Result<Value> {
-        self.dispatch_traced(pid, method, p, &StatusTrace::default())
+        self.dispatch_with_probes(
+            pid,
+            method,
+            p,
+            &StatusTrace::default(),
+            &mut sessions::inspect_without_agent,
+            sessions::Worktree::read,
+        )
     }
 
     fn dispatch_traced(

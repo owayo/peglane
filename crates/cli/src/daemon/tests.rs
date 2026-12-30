@@ -226,7 +226,7 @@ fn periodic_process_check_allows_status_board_and_verification() -> Result<()> {
         s.sessions.remove("owner");
         s.sessions.restore(&resumed);
         drop(s);
-        sessions::inspect(pids, kind)
+        sessions::inspect_without_agent(pids, kind)
     });
     assert_eq!(app.shared.lock().sessions.list(), [resumed.clone()]);
     app.refresh_sessions(&mut |_, _| None);
@@ -267,16 +267,17 @@ fn repeated_mcp_calls_refresh_the_caller_and_parents_in_one_probe() -> Result<()
             |_| sessions::Worktree::default(),
         )
     };
-    let first = request("first", &mut sessions::inspect)?;
+    let first = request("first", &mut sessions::inspect_without_agent)?;
     let mut batches = Vec::new();
     let second = request("second", &mut |pids, kind| {
         assert!(app.shared.0.try_lock().is_ok());
         batches.push(pids.to_vec());
-        sessions::inspect(pids, kind)
+        sessions::inspect_without_agent(pids, kind)
     })?;
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0][0].as_u32(), pid);
     assert!(batches[0].len() >= 2);
+    assert_eq!(first["session"]["provider"], "codex");
     assert_eq!(first["session"]["session"], "first");
     assert_eq!(second["session"]["session"], "second");
     assert_ne!(first["session"]["run_id"], second["session"]["run_id"]);
@@ -341,7 +342,7 @@ fn an_end_delayed_during_identification_does_not_end_the_next_run() -> Result<()
                 app.dispatch(pid, "hook", hook("SessionStart")).unwrap();
                 resumed = Some(app.shared.lock().sessions.list());
             }
-            sessions::inspect(pids, kind)
+            sessions::inspect_without_agent(pids, kind)
         },
         |_| unreachable!(),
     )?;
@@ -382,7 +383,7 @@ fn failed_or_stale_occupancy_checks_cannot_displace_a_session() -> Result<()> {
                 owner["run_id"] = json!("new");
                 state.sessions.restore(&owner);
                 drop(state);
-                sessions::inspect(pids, kind)
+                sessions::inspect_without_agent(pids, kind)
             },
             |_| unreachable!(),
         );
@@ -429,7 +430,7 @@ fn while_git_waits(app: &App, hook: Value, check: impl FnOnce() -> Result<()>) -
                 "hook",
                 hook,
                 &StatusTrace::default(),
-                &mut sessions::inspect,
+                &mut sessions::inspect_without_agent,
                 move |_| {
                     started.send(()).unwrap();
                     resume
@@ -480,7 +481,7 @@ fn delayed_stop_allows_board_reads_and_preserves_the_newer_branch() -> Result<()
             "hook",
             stop.clone(),
             &StatusTrace::default(),
-            &mut sessions::inspect,
+            &mut sessions::inspect_without_agent,
             |_| sessions::Worktree {
                 repo: Some("sample/new".into()),
                 branch: "new".into(),
@@ -492,7 +493,7 @@ fn delayed_stop_allows_board_reads_and_preserves_the_newer_branch() -> Result<()
             "hook",
             json!({"session_id":"chat","event":"UserPromptSubmit","cwd":dir.path()}),
             &StatusTrace::default(),
-            &mut sessions::inspect,
+            &mut sessions::inspect_without_agent,
             |_| panic!("unchanged worktree should be reused"),
         )?;
         Ok(())
@@ -534,7 +535,7 @@ fn check_queued_stop_reads(end_session: bool) -> Result<()> {
             "hook",
             stop.clone(),
             &StatusTrace::default(),
-            &mut sessions::inspect,
+            &mut sessions::inspect_without_agent,
             move |_| {
                 read.send(branch).unwrap();
                 if blocked {
@@ -583,7 +584,7 @@ fn hook_sync_tracks_session_changes_and_skips_unchanged_worktrees() -> Result<()
             "hook",
             hook,
             &StatusTrace::default(),
-            &mut sessions::inspect,
+            &mut sessions::inspect_without_agent,
             move |_| sessions::Worktree {
                 repo: Some("sample/repo".into()),
                 branch: branch.into(),
@@ -623,7 +624,7 @@ fn mcp_keeps_the_hook_worktree_across_prompts_and_stops() -> Result<()> {
             method,
             params,
             &StatusTrace::default(),
-            &mut sessions::inspect,
+            &mut sessions::inspect_without_agent,
             move |path| {
                 if mcp {
                     reads.fetch_add(1, Ordering::Relaxed);

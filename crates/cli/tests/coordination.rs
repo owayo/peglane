@@ -290,6 +290,26 @@ impl Drop for Mcp {
 
 #[test]
 fn concurrent_mcp_bridges_keep_pending_requests_in_their_own_conversations() {
+    // Run both bridges under the same Codex parent regardless of which
+    // terminal or agent launched Cargo. Leave other CLI/MCP tests untouched.
+    let exe = std::env::current_exe().unwrap();
+    let name = format!("codex{}", std::env::consts::EXE_SUFFIX);
+    if !exe.ends_with(&name) {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join(name);
+        fs::copy(exe, &parent).unwrap();
+        let test = "concurrent_mcp_bridges_keep_pending_requests_in_their_own_conversations";
+        let output = Command::new(parent)
+            .args(["--exact", test])
+            .output()
+            .unwrap();
+        // A stale --exact filter would also exit successfully with zero tests.
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(test),
+            "{output:?}"
+        );
+        return;
+    }
     let mut node = Node::new("Desk", &peglane_net::new_key().unwrap(), 0, None);
     node.start();
     node.until(&["status"], |s| s["ok"] == true);
@@ -302,6 +322,7 @@ fn concurrent_mcp_bridges_keep_pending_requests_in_their_own_conversations() {
         );
         mcp.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         let session = mcp.call("whoami", json!({}))["session"].clone();
+        assert_eq!(session["provider"], "codex");
         assert_eq!(session["session"], id);
         (mcp, session)
     });
