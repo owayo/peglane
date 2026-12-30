@@ -4759,7 +4759,7 @@ dependencies = [
 
 [[package]]
 name = "peglane-cli"
-version = "26.12.109"
+version = "26.12.110"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -4785,7 +4785,7 @@ dependencies = [
 
 [[package]]
 name = "peglane-core"
-version = "26.12.109"
+version = "26.12.110"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4798,7 +4798,7 @@ dependencies = [
 
 [[package]]
 name = "peglane-desktop"
-version = "26.12.109"
+version = "26.12.110"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4822,7 +4822,7 @@ dependencies = [
 
 [[package]]
 name = "peglane-net"
-version = "26.12.109"
+version = "26.12.110"
 dependencies = [
  "anyhow",
  "blake3",
