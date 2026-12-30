@@ -80,21 +80,15 @@ Download the file for your system from **Assets** on the [latest GitHub release]
 
 ### Homebrew on Apple silicon
 
-The [Peglane cask](https://github.com/owayo/homebrew-peglane) installs the macOS PKG, including the CLI and login agent. If you installed Peglane from source or ran the PKG yourself, [remove that installation first](packaging/README.md#homebrew).
-
-Run `brew install --cask owayo/peglane/peglane`, then check the daemon with `peglane status --json`. Open Peglane from Applications. The PKG is unsigned and Apple has not notarized the app. See [Apple’s guidance on opening apps safely](https://support.apple.com/102445).
+On Apple silicon, the [Homebrew Cask](https://github.com/owayo/homebrew-peglane#readme) installs the same PKG, including the CLI and login agent. [Remove any previous installation](packaging/README.md#homebrew) before switching. The PKG is unsigned and the app has not been notarized. See [Apple’s guidance on opening apps safely](https://support.apple.com/102445).
 
 ### Desktop and CLI
 
-**Switching from `make install` to the macOS PKG?** Remove the local copy first. Both use the same LaunchAgent.
+If you built Peglane from source, [remove the local copy before running the PKG](docs/development.md#switching-from-a-local-build-to-the-macos-pkg). Both use the same LaunchAgent.
 
-1. Save your work, quit Peglane from the menu bar and close Peglane’s MCP sessions.
-2. From the root of the source repository, run `make uninstall` as the user who installed it. If you set `INSTALL_DIR`, use the same value. Your settings, cards and attachments stay in place.
-3. Run the PKG and reconnect MCP after installation.
+On Windows, run the setup EXE and open Peglane from the Start menu. On macOS, run the PKG and open Peglane from Applications. The title bar shows the version you're running.
 
-On Windows, run the setup EXE and open Peglane from the Start menu. On macOS, run the PKG and open Peglane from Applications. The title bar shows the version you're running, for example `Peglane v0.1.0`.
-
-**Save your work before updating.** The EXE, PKG and `make install` close your running copy of Peglane at the destination, including the tray, daemon, CLI and MCP sessions. Unsaved edits can be lost. Claude Code, Codex and copies in other folders stay open. Reconnect MCP after the update.
+**Save your work before updating.** The EXE and PKG installers close your running copy of Peglane at the destination, including the tray, daemon, CLI and MCP sessions. Unsaved edits can be lost. Claude Code, Codex and copies in other folders stay open. Reconnect MCP after the update.
 
 If the macOS package cannot stop the previous installation, the update stops. The installer tries to restore the previous LaunchAgent if it was loaded before the update.
 
@@ -110,17 +104,13 @@ Both installers are unsigned. The macOS app is ad hoc signed and has not been no
 
 Large boards and card histories require an up-to-date desktop, CLI and daemon. They can transfer local replies up to 256 MiB. Older clients are limited to 32 MiB per reply.
 
+See [installing from source](docs/development.md#install-and-package) and [removing the Homebrew or standalone PKG installation](packaging/README.md#homebrew).
+
 ### Microsoft Store package
 
 The [Store build](docs/development.md#microsoft-store) for Windows 11 x64 registers `peglane.exe` as an app execution alias and starts Peglane in the tray at login. Open Peglane once, then run `peglane status --json` in a new terminal. Remove the EXE installation before switching editions. Both use the same board and daemon.
 
 If you disabled Peglane in Windows Startup settings or Task Manager, select **Open Startup settings** in Peglane and turn it back on there. Administrator policies can lock the switch.
-
-### Install from source
-
-After [setting up the build tools](docs/development.md), run `make install` at the repository root. On macOS this installs `/Applications/Peglane.app`, links the CLI at `~/.local/bin/peglane` and starts the user’s LaunchAgent without `sudo`. For a personal app folder, use `make install INSTALL_DIR="$HOME/Applications"`. On Windows, run `mise exec -- make install` for the current user.
-
-Use `make run` to install and open the app, or `make uninstall` to remove it while keeping board data. Use the same `INSTALL_DIR` for all three commands. See [packaging and removal](packaging/README.md) for Homebrew and standalone PKG removal.
 
 ## Quickstart
 

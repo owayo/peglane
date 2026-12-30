@@ -35,7 +35,7 @@ PowerShell では `$env:PEGLANE_HOME = Join-Path $HOME ".peglane-demo"`、macOS 
 
 `mise exec -- make test-install` で `target/dist/` にインストーラーとアーカイブを作り、中身を検査します。macOS では一時ホームと模擬の LaunchAgent を使ってローカルへの導入と更新を試し、失敗時に元に戻せるか、削除できるかも確認します。PATH やログイン時の設定は変わりません。
 
-Windows では `mise exec -- cargo test --locked -p peglane-cli --test windows_launcher` で、デーモンの代わりに検証用のコンソールアプリを起動します。引数と作業フォルダ、コンソールがないこと、終了コードを確認します。実機での確認には、検証用 PC で Windows Terminal を既定の端末にして EXE 版をインストールし、サインアウトしてから再度サインインします。端末が一瞬も表示されず、`peglane-launcher.exe` とその子の `peglane.exe daemon` が 1 つずつ動くことを確認してください。アプリや `status` はタスクを再起動することがあるため、先に `peglane check-daemon` を実行します。
+Windows では `mise exec -- cargo test --locked -p peglane-cli --test windows_launcher` で、デーモンの代わりに検証用のコンソールアプリを起動します。引数や作業フォルダ、終了コードに加え、コンソールが開かないことも検査対象です。実機での確認には、検証用 PC で Windows Terminal を既定の端末にして EXE 版をインストールし、サインアウトしてから再度サインインします。端末が一瞬も表示されず、`peglane-launcher.exe` とその子の `peglane.exe daemon` が 1 つずつ動くことを確認してください。アプリや `status` はタスクを再起動することがあるため、先に `peglane check-daemon` を実行します。
 
 更新前に編集中の内容を保存してください。EXE、PKG、`make install` は更新先で現在のユーザーが起動した Peglane 本体、デーモン、CLI（MCP サーバーを含む）を自動終了します。更新後に MCP を再接続してください。削除前には手動で Peglane と MCP セッションを終了します。
 
@@ -52,6 +52,14 @@ Windows では `mise exec -- make install` を実行します。インストー�
 どちらもログイン時にデーモンが起動します。Peglane を開き、新しい端末で `peglane status --json` を実行します。`make run` でインストールと起動をまとめて行えます。`make uninstall` でボードのデータを残してアプリを削除できます。`INSTALL_DIR` を指定した場合は同じ値を使ってください。
 
 両 OS のインストーラーは未署名です。macOS アプリにはアドホック署名を施しています。Apple の公証は受けていません。インストール先と手動での削除方法は[配布と削除の手順](../packaging/README.md)にあります。
+
+### ローカル版から macOS の PKG に切り替える
+
+`make install` で導入したローカル版を先に削除してください。どちらも同じ LaunchAgent を使います。
+
+1. 編集内容を保存し、メニューバーから Peglane を終了して、Peglane の MCP セッションを閉じます。
+2. 導入時と同じユーザーで、ソースのリポジトリ直下から `make uninstall` を実行します。`INSTALL_DIR` を指定していた場合は同じ値を指定してください。設定、カード、添付は残ります。
+3. PKG を直接実行するか、`brew install --cask owayo/peglane/peglane` で導入します。新しい端末で `peglane status --json` を確認し、MCP を再接続してください。
 
 ## CI とリリース
 

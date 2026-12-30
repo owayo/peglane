@@ -53,6 +53,14 @@ Both commands register the daemon at login. Open Peglane and check `peglane stat
 
 Both installers are unsigned. The macOS app has an ad hoc signature and has not been notarized. See [packaging and removal](../packaging/README.md) for file locations and manual removal.
 
+### Switching from a local build to the macOS PKG
+
+Remove the copy installed with `make install` first. Both installations use the same LaunchAgent.
+
+1. Save your work, quit Peglane from the menu bar and close Peglane’s MCP sessions.
+2. From the root of the source repository, run `make uninstall` as the user who installed it. If you set `INSTALL_DIR`, use the same value. Your settings, cards and attachments stay in place.
+3. Run the PKG directly or use `brew install --cask owayo/peglane/peglane`. Check `peglane status --json` in a new terminal and reconnect MCP after installation.
+
 ## CI and releases
 
 [CI](../.github/workflows/ci.yml) checks the workspace and builds packages on Windows x64 and Apple Silicon macOS. The hosted runners test installation, restarting the stopped daemon from the CLI, upgrading during an MCP session and uninstalling. A separate portable copy must survive the upgrade.

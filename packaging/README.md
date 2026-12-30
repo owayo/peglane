@@ -18,7 +18,7 @@ mise exec -- make test-install
 
 `peglane-<バージョン>-windows-x64-setup.exe` は現在のユーザーの `%LOCALAPPDATA%\Programs\Peglane` に CLI、デスクトップアプリ、ログオン用のランチャーを置き、スタートメニューとユーザーの PATH に登録します。新しい端末を開いて `peglane status --json` を実行してください。
 
-ログオン時はタスク スケジューラの `Peglane Daemon <SID>` が [`peglane-launcher.exe`](../docs/adr/0024-windows-logon-launcher.md) を実行し、端末を開かずに同じフォルダの `peglane.exe daemon` を起動します。上書き更新では同じインストール先の旧タスクを切り替え、不要になった `daemon.ps1` を削除します。実行先や引数が異なる同名のタスクがあると、セットアップはそのタスクを変更せずに停止します。
+ログオン時はタスク スケジューラの `Peglane Daemon <SID>` が [`peglane-launcher.exe`](../docs/adr/0024-windows-logon-launcher.md) を実行し、端末を開かずに同じフォルダの `peglane.exe daemon` を起動します。上書き更新で同じインストール先の旧タスクが切り替わると、不要になった `daemon.ps1` は削除されます。実行先や引数が異なる同名のタスクがあると、セットアップはそのタスクを変更せずに停止します。
 
 セットアップはタスクの起動後、インストール先のデーモンが接続を受け付けるまで最長 3 分待ちます。待機中は進行バーが動きます。接続できなかったり、別の場所のデーモンに接続したりすると、ファイルを配置したままエラーで終了します。詳細画面とタスク スケジューラで起動状況を確認してください。別の場所のデーモンは自動終了しません。
 
@@ -34,7 +34,7 @@ mise exec -- make test-install
 
 Mac にログインしてターミナルで実行します。インストールと削除には管理者権限が必要です。
 
-```sh
+```bash
 brew install --cask owayo/peglane/peglane
 peglane status --json
 ```

@@ -80,29 +80,23 @@ PC 同士は LAN または VPN で直接同期します。依頼や引き継ぎ�
 
 ### Homebrew（Apple Silicon 搭載 Mac）
 
-[Homebrew の Cask](https://github.com/owayo/homebrew-peglane) は macOS 用の PKG を使い、アプリと CLI の導入、ログイン時のデーモン起動をまとめて設定します。ソースからビルドした版や、PKG を直接実行して入れた版がある場合は、[先に削除してください](packaging/README.md#homebrew)。
-
-ターミナルで `brew install --cask owayo/peglane/peglane` を実行し、`peglane status --json` でデーモンの動作を確認します。「アプリケーション」から Peglane を開いてください。PKG は未署名で、アプリは Apple の公証を受けていないため、[macOS の警告](https://support.apple.com/ja-jp/102445)が出ることがあります。
+Apple Silicon 搭載 Mac では [Homebrew の Cask](packaging/README.md#homebrew) からも同じ PKG を導入できます。CLI とログイン時のデーモン起動も設定されます。別の方法で導入した版があれば先に削除してください。PKG は未署名で、アプリは Apple の公証を受けていないため、[macOS の警告](https://support.apple.com/ja-jp/102445)が出ることがあります。
 
 ### デスクトップアプリと CLI
 
-**macOS で `make install` から PKG に切り替える場合**は、先にローカル版を削除してください。どちらも同じ LaunchAgent を使います。
+ソースから導入した版と PKG 版は同じ LaunchAgent を使います。PKG の実行前に[ローカル版を削除してください](docs/development.ja.md#ローカル版から-macos-の-pkg-に切り替える)。
 
-1. 編集内容を保存し、メニューバーから Peglane を終了して、Peglane の MCP セッションを閉じます。
-2. 導入時と同じユーザーで、ソースのリポジトリ直下から `make uninstall` を実行します。`INSTALL_DIR` を指定していた場合は同じ値を指定してください。設定、カード、添付は残ります。
-3. PKG を実行し、インストール後に MCP を再接続します。
+セットアップ用の EXE を実行したら、Windows のスタートメニューから Peglane を開いてください。macOS では PKG を実行し、「アプリケーション」から開きます。タイトルバーには起動中のバージョンが表示されます。
 
-Windows ではセットアップ用の EXE を実行し、スタートメニューから Peglane を開きます。macOS では PKG を実行し、「アプリケーション」から開きます。タイトルバーに `Peglane v0.1.0` のように、起動中のバージョンが表示されます。
-
-**更新前に編集中の内容を保存してください。** EXE、PKG、`make install` は、更新先で起動中の自分の Peglane（本体、トレイ、デーモン、CLI、MCP セッション）を自動終了します。未保存の入力は失われることがあります。Claude Code、Codex や別のフォルダにある Peglane は動いたままです。更新後に MCP を再接続してください。
+**更新前に編集中の内容を保存してください。** EXE と PKG は、更新先で起動中の自分の Peglane（本体、トレイ、デーモン、CLI、MCP セッション）を自動終了します。未保存の入力は失われることがあります。Claude Code、Codex や別のフォルダにある Peglane は動いたままです。更新後に MCP を再接続してください。
 
 macOS の PKG で旧版の停止に失敗すると、更新を中止します。更新前に旧版の LaunchAgent が読み込まれていた場合は、再登録を試みます。
 
-Windows のインストーラーは実行ファイルのパスを大文字と小文字を区別せずに照合します。ソフトハイフンの有無や文字の Unicode 表現が異なる別フォルダのコピーは停止しません。
+更新時に Windows のインストーラーが実行ファイルのパスを照合するときは、大文字と小文字を区別しません。ソフトハイフンの有無や文字の Unicode 表現が異なる別フォルダのコピーは停止しません。
 
-Windows の EXE 版は、インストール先のデーモンに接続できるまで進行バーを表示します。先にアプリを開いた場合も、起動を待つ間は画面に「デーモンの起動を待っています…」と表示されます。待ち時間は最長 3 分です。接続できない場合は、インストーラーの詳細画面とタスク スケジューラの `Peglane Daemon` タスクを確認してください。
+EXE 版の進行バーは、インストール先のデーモンに接続できると消えます。先にアプリを開いた場合も、起動を待つ間は画面に「デーモンの起動を待っています…」と表示されます。待ち時間は最長 3 分です。接続できない場合は、インストーラーの詳細画面とタスク スケジューラの `Peglane Daemon` タスクを確認してください。
 
-各 PC でインストーラーを実行すると、PATH に `peglane` が加わり、ログイン時にデーモンが起動するようになります。Windows では現在のユーザーのタスクが端末を開かずにデーモンを起動します。EXE 版を上書き更新すると、従来の PowerShell を使うタスクも自動で切り替わります。macOS では LaunchAgent に登録します。新しい端末を開き、`peglane status --json` で確認してください。
+各 PC でインストーラーを実行すると、PATH に `peglane` が加わり、ログイン時にデーモンが起動するようになります。このとき Windows では、現在のユーザーのタスクが端末を開かずにデーモンを起動します。EXE 版を上書き更新すると、従来の PowerShell を使うタスクも自動で切り替わります。macOS では LaunchAgent に登録します。新しい端末を開き、`peglane status --json` で確認してください。
 
 Windows では「設定」→「この PC」→「Windows サインイン時に Peglane を起動」で自動起動を切り替えます。変更はすぐに保存され、次回のサインインから反映されます。オンにすると、EXE 版はデーモンがバックグラウンドで、Store 版はアプリがトレイで起動します。オフにしても実行中の処理は止まりません。アプリや CLI を使うと、必要に応じてデーモンが起動します。
 
@@ -110,17 +104,13 @@ Windows では「設定」→「この PC」→「Windows サインイン時に 
 
 大きなボードや長い履歴を開くときは、デスクトップ、CLI、デーモンを一緒に更新してください。更新後は 1 回の応答で最大 256 MiB を受け取れます。旧クライアントの上限は 32 MiB です。
 
+ソースから導入する場合は[開発ガイド](docs/development.ja.md#パッケージの作成とインストール)を、Homebrew や PKG で入れた版を削除する場合は[配布と削除の手順](packaging/README.md#homebrew)を参照してください。
+
 ### Microsoft Store 向けパッケージ
 
 Windows 11 x64 の [Store 版](docs/development.ja.md#microsoft-store)は、アプリ実行エイリアスに `peglane.exe` を登録し、ログイン時にトレイで起動します。最初に一度 Peglane を開き、新しい端末で `peglane status --json` を確認してください。EXE 版とボードやデーモンを共有するため、切り替える前に EXE 版をアンインストールしてください。
 
 Windows の設定やタスク マネージャーで自動起動を無効にした場合は、Peglane の「スタートアップを開く」から Windows の設定でオンに戻してください。管理者が設定を固定している場合は切り替えられません。
-
-### ソースからインストール
-
-[ビルド環境](docs/development.ja.md)を用意し、リポジトリ直下で `make install` を実行します。macOS では `sudo` を使わずに `/Applications/Peglane.app` を配置し、`~/.local/bin/peglane` に CLI のリンクを作って LaunchAgent を起動します。自分のホームに入れる場合は `make install INSTALL_DIR="$HOME/Applications"` を使います。Windows では `mise exec -- make install` で現在のユーザーにインストールします。
-
-インストール後に画面も開くには `make run`、ボードのデータを残して削除するには `make uninstall` を使います。インストール時に `INSTALL_DIR` を指定した場合は、どちらにも同じ値を指定してください。Homebrew や PKG で導入した場合は[配布と削除の手順](packaging/README.md)を参照してください。
 
 ## クイックスタート
 
