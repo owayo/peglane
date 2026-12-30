@@ -1,6 +1,6 @@
 # 0002. Allow claims when peers are offline
 
-**Accepted · 2026-12-26**
+**Accepted · 2026-12-26** · Extended by [0034](0034-forget-offline-peers.md)
 
 ## Context
 

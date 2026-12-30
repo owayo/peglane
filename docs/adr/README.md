@@ -3,7 +3,7 @@
 | Number | Decision | Status |
 | --- | --- | --- |
 | 0001 | [Keep the board in a per-user daemon](0001-per-user-daemon.md) | Accepted |
-| 0002 | [Allow claims when peers are offline](0002-offline-claims.md) | Accepted |
+| 0002 | [Allow claims when peers are offline](0002-offline-claims.md) | Accepted, extended by [0034](0034-forget-offline-peers.md) |
 | 0003 | [Keep authored issue refresh separate from repository sync](0003-authored-issues.md) | Accepted, account source superseded by [0004](0004-github-credentials.md), assignment filter by [0009](0009-assigned-issues.md) |
 | 0004 | [Connect a GitHub account per Peglane home](0004-github-credentials.md) | Accepted |
 | 0005 | [Detect local agents independently of their configuration folders](0005-local-agent-folders.md) | Accepted, single-folder selection superseded by [0006](0006-multiple-agent-folders.md) |
@@ -35,5 +35,6 @@
 | 0031 | [Refresh the worktree asynchronously on Stop](0031-stop-worktree-refresh.md) | Accepted |
 | 0032 | [Check replay order separately for each card in a batch](0032-batched-card-replay.md) | Accepted |
 | 0033 | [Read GitHub refresh candidates outside the state lock](0033-github-refresh-reads.md) | Accepted |
+| 0034 | [Remove retired computers from local votes](0034-forget-offline-peers.md) | Accepted |
 
 [Development guide](../development.md)

@@ -1,7 +1,7 @@
 use super::{
     Hello, INTERVAL, MAX_PEERS, Peer, Runtime, VERSION, endpoint, now, valid_emoji, valid_name,
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -115,6 +115,24 @@ impl Peers {
             }
         }
         peers
+    }
+
+    pub fn forget(&mut self, runtime: &Runtime, id: &str) -> Result<()> {
+        let known = self.known.get(id).context("Unknown peer ID")?;
+        // The list presents every peer as offline while paused. Check the
+        // actual heartbeat here, under the same lock as registration.
+        ensure!(!known.online(), "Cannot remove an online peer");
+        ensure!(
+            !runtime.manual.contains(&endpoint(&known.peer.address)?),
+            "Remove {} from Manual peers and save settings first",
+            known.peer.address
+        );
+        let removed = self.known.remove(id).unwrap();
+        if let Err(error) = self.save() {
+            self.known.insert(id.to_owned(), removed);
+            return Err(error.context("Unable to save peers"));
+        }
+        Ok(())
     }
 
     pub fn register(&mut self, runtime: &Runtime, remote: Hello, ip: Ipv4Addr) -> Result<Peer> {

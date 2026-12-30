@@ -98,6 +98,7 @@ const MAX_BRIDGES: usize = 128;
 pub struct CheckedPeer<'a> {
     pid: u32,
     pub desktop: bool,
+    pub cli: bool,
     batch: Option<Batch<'a>>,
 }
 
@@ -140,6 +141,7 @@ impl McpAncestry {
             CheckedPeer {
                 pid,
                 desktop,
+                cli: false,
                 batch: Some(Batch {
                     ancestry: self,
                     requested,
@@ -147,10 +149,17 @@ impl McpAncestry {
                 }),
             }
         } else {
-            let desktop = is_desktop(peer, inspect(&[peer], kind).as_ref());
+            let snapshot = inspect(&[peer], kind);
+            let desktop = is_desktop(peer, snapshot.as_ref());
+            // Only the peer-management commands need to identify the CLI.
+            // The MCP bridge uses the same binary but always sends clientInfo.
+            let cli = matches!(method, "peer_list" | "forget_peer")
+                && std::env::current_exe()
+                    .is_ok_and(|exe| matches_executable(peer, snapshot.as_ref(), &exe));
             CheckedPeer {
                 pid,
                 desktop,
+                cli,
                 batch: None,
             }
         }
@@ -159,6 +168,14 @@ impl McpAncestry {
 
 /// デスクトップ専用の操作では、パイプやソケットから得た PID で実行ファイルを照合する。
 fn is_desktop(pid: Pid, system: Option<&ProcessSnapshot>) -> bool {
+    let Ok(server) = std::env::current_exe() else {
+        return false;
+    };
+    let sibling = server.with_file_name(format!("peglane-desktop{}", std::env::consts::EXE_SUFFIX));
+    matches_executable(pid, system, &sibling)
+}
+
+fn matches_executable(pid: Pid, system: Option<&ProcessSnapshot>, expected: &Path) -> bool {
     let Some(exe) = system
         .and_then(|s| s.0.get(&pid))
         .filter(|p| !p.exited)
@@ -166,11 +183,7 @@ fn is_desktop(pid: Pid, system: Option<&ProcessSnapshot>) -> bool {
     else {
         return false;
     };
-    let Ok(server) = std::env::current_exe() else {
-        return false;
-    };
-    let sibling = server.with_file_name(format!("peglane-desktop{}", std::env::consts::EXE_SUFFIX));
-    match (exe.canonicalize(), sibling.canonicalize()) {
+    match (exe.canonicalize(), expected.canonicalize()) {
         (Ok(actual), Ok(expected)) => actual == expected,
         _ => false,
     }
@@ -1319,6 +1332,18 @@ mod tests {
         assert_ne!(resumed["run_id"], active["run_id"]);
         assert_eq!(resumed["session"], "chat");
         assert_eq!(sessions.list(), [resumed]);
+    }
+
+    #[test]
+    fn peer_management_requires_the_cli_binary_without_an_mcp_client() {
+        let pid = std::process::id();
+        let ancestry = McpAncestry::default();
+        let check = |args: &Value| ancestry.check_peer(pid, "forget_peer", args, &mut inspect);
+        assert!(check(&json!({})).cli);
+        assert!(!check(&json!({"clientInfo":{"name":"peglane"}})).cli);
+        let missing = ancestry.check_peer(u32::MAX, "forget_peer", &json!({}), &mut inspect);
+        assert!(!missing.cli);
+        assert!(!missing.desktop);
     }
 
     #[test]

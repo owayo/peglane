@@ -244,6 +244,16 @@ impl Network {
         self.runtime.peers.lock().unwrap().list(&self.runtime)
     }
 
+    /// Stop polling and voting with a retired peer on this computer.
+    /// A new authenticated handshake registers it again.
+    pub fn forget_peer(&self, node_id: &str) -> Result<()> {
+        self.runtime
+            .peers
+            .lock()
+            .unwrap()
+            .forget(&self.runtime, node_id)
+    }
+
     pub fn warnings(&self) -> Vec<String> {
         self.runtime.peers.lock().unwrap().warnings()
     }

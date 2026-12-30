@@ -1032,6 +1032,21 @@ impl App {
         let peer = self.ancestry.check_peer(pid, method, &p, probe);
         let gui = peer.desktop;
         trace.mark(StatusStage::CallerChecked);
+        if matches!(method, "peer_list" | "forget_peer") {
+            ensure!(gui || peer.cli, "Use the Peglane desktop app or CLI");
+            // Serialize the registry update with network replacement. Holding
+            // only a cloned Arc here could write the previous group's cache.
+            let net = self.network.read().unwrap();
+            if method == "forget_peer" {
+                net.forget_peer(p["node_id"].as_str().context("Expected a node ID")?)?;
+            }
+            let peers: Vec<_> = net
+                .peers()
+                .into_iter()
+                .filter(|peer| !peer.node_id.is_empty())
+                .collect();
+            return Ok(json!({"ok":true,"peers":peers,"external_input":true}));
+        }
         if !gui
             && !matches!(
                 method,
