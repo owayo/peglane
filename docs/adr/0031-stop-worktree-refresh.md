@@ -1,6 +1,6 @@
 # 0031. Refresh the worktree asynchronously on Stop
 
-**Accepted · 2026-12-29**
+**Accepted · 2026-12-29** · Extended by [0035](0035-session-worktrees.md)
 
 ## Context
 

@@ -1,6 +1,6 @@
 # 0014. Stream oversized local replies on one connection
 
-**Accepted · 2026-12-27**
+**Accepted · 2026-12-27** · Extended by [0037](0037-desktop-summaries.md)
 
 [ADR 0028](0028-agent-board-pages.md) changes the agent list representation. The local framing rules still apply.
 
