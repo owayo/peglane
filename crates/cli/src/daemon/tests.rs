@@ -885,6 +885,53 @@ fn desktop_snapshot_keeps_cards_when_an_unassigned_session_changes() -> Result<(
 }
 
 #[test]
+fn compact_snapshots_send_counts_and_keep_details_in_task_get() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let id = "R1";
+    let owner = actor("owner");
+    let p = json!({"card":id});
+    let at = now();
+    let body = "long text".repeat(1500);
+    app.shared.lock().store.append(
+        id,
+        json!({"op":"create", "at":at,
+        "fields":{"kind":"request","title":"Review","body":body}}),
+    )?;
+    let read = |params: Value| app.snapshot("snapshot", &params, &Value::Null);
+    let full = read(json!({}))?;
+    let compact = read(json!({"compact":true,"cards_version":full["cards_version"]}))?;
+    let summary = &compact["cards"][0];
+    assert!(summary.get("body").is_none());
+    assert!(summary.get("thread").is_none());
+    assert_eq!(summary["thread_count"], 0);
+    let mut expected = full["cards"][0].clone();
+    assert_eq!(
+        expected.as_object_mut().unwrap().remove("body"),
+        Some(json!(body))
+    );
+    expected.as_object_mut().unwrap().remove("thread");
+    expected["thread_count"] = json!(0);
+    assert_eq!(*summary, expected);
+    let args = json!({"compact":true,"cards_version":compact["cards_version"]});
+    assert!(read(args.clone())?.get("cards").is_none());
+    let update = json!({"op":"comment","at":at,"note":"a long note ".repeat(2000)});
+    app.shared.lock().store.append(id, update)?;
+    let changed = read(args)?;
+    assert_eq!(changed["cards"][0]["thread_count"], 1);
+    assert_eq!(
+        serde_json::to_vec(&changed["cards"])?.len(),
+        serde_json::to_vec(&compact["cards"])?.len()
+    );
+    let detail = app.task("task_get", &p, &owner, true)?;
+    assert_eq!(detail["card"]["body"], body);
+    assert_eq!(detail["card"]["thread"].as_array().unwrap().len(), 1);
+    let legacy = read(json!({"cards_version":changed["cards_version"]}))?;
+    assert_eq!(legacy["cards"][0]["thread"], detail["card"]["thread"]);
+    assert!(legacy["cards"][0].get("thread_count").is_none());
+    Ok(())
+}
+
+#[test]
 fn desktop_snapshot_tracks_local_sessions_and_online_peers_without_card_writes() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let local = actor("local");

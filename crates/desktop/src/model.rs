@@ -19,6 +19,12 @@ pub fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
         .unwrap_or_default()
 }
 
+pub fn thread_count(card: &Value) -> u64 {
+    card["thread_count"]
+        .as_u64()
+        .unwrap_or_else(|| list(card, "thread").len() as u64)
+}
+
 pub fn provider_name(provider: &str) -> &str {
     match provider {
         "claude-code" => "Claude Code",
@@ -637,7 +643,7 @@ pub struct Worker {
     poll: SnapshotPoll,
     version: Option<String>,
     details: IpcWorker,
-    reading: Option<String>,
+    reading: bool,
     wanted: Option<String>,
 }
 
@@ -654,7 +660,7 @@ impl Worker {
             poll: SnapshotPoll::Due(Instant::now()),
             version: None,
             details,
-            reading: None,
+            reading: false,
             wanted: None,
         }
     }
@@ -682,25 +688,30 @@ impl Worker {
     }
 
     pub fn request_detail(&mut self, id: &str) {
-        self.wanted = (!id.is_empty()).then(|| id.to_owned());
+        // Even an empty ID (close) or the same ID (new board version)
+        // supersedes any reply still in flight.
+        self.wanted = Some(id.to_owned());
+    }
+
+    pub fn loading_detail(&self) -> bool {
+        self.reading || self.wanted.is_some()
     }
 
     fn detail_reply(&mut self) -> Option<Reply> {
-        if self.reading.is_some() {
+        if self.reading {
             let (_, result) = self.details.reply()?;
-            if self.reading.take() == self.wanted {
-                self.wanted = None;
+            self.reading = false;
+            if self.wanted.is_none() {
                 return Some(("task_get", result));
             }
         }
         // Discard both errors and missing-file warnings for an old selection.
         // Collapse any intervening clicks to the most recently selected card.
-        if let Some(id) = &self.wanted {
+        if let Some(id) = self.wanted.take().filter(|id| !id.is_empty()) {
             if let Err(error) = self.details.request("task_get", json!({"card":id})) {
-                self.wanted = None;
                 return Some(("task_get", Err(error)));
             }
-            self.reading = self.wanted.clone();
+            self.reading = true;
         }
         None
     }
@@ -727,7 +738,7 @@ impl Worker {
                 }
             }
         }
-        let mut args = json!({});
+        let mut args = json!({"compact":true});
         if let Some(version) = &self.version {
             args["cards_version"] = json!(version);
         }
@@ -818,6 +829,7 @@ mod tests {
         for version in ["a", "b", "b"] {
             assert!(worker.next_reply_at(now).is_none());
             let params = snapshot.take("snapshot");
+            assert_eq!(params["compact"], true);
             assert_eq!(params["cards_version"], data["cards_version"]);
             assert!(worker.next_reply_at(now).is_none());
             assert!(snapshot.requests.try_recv().is_err());
@@ -904,6 +916,31 @@ mod tests {
         worker.request_detail("");
         detail.reply("task_get", Err("closed".into()));
         assert!(worker.next_reply().is_none());
+        assert!(detail.requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_new_read_supersedes_a_slow_reply_even_for_the_same_card() {
+        let (mut worker, _action, _snapshot, detail) = test_worker();
+        let now = Instant::now();
+        worker.request_detail("R1");
+        assert!(worker.next_reply_at(now).is_none());
+        assert_eq!(detail.take("task_get")["card"], "R1");
+        worker.request_detail("R1");
+        detail.reply("task_get", Ok(json!({"card":{"id":"R1","body":"old"}})));
+        assert!(worker.next_reply_at(now).is_none());
+        assert_eq!(detail.take("task_get")["card"], "R1");
+
+        // Returning to R1 must not revive a read from the previous selection.
+        worker.request_detail("R2");
+        worker.request_detail("R1");
+        detail.reply("task_get", Err("stale".into()));
+        assert!(worker.next_reply_at(now).is_none());
+        assert_eq!(detail.take("task_get")["card"], "R1");
+        let fresh = json!({"card":{"id":"R1","body":"new","thread":[{"note":"new"}]}});
+        detail.reply("task_get", Ok(fresh.clone()));
+        assert_eq!(worker.next_reply_at(now).unwrap().1.unwrap(), fresh);
+        assert!(worker.next_reply_at(now).is_none());
         assert!(detail.requests.try_recv().is_err());
     }
 

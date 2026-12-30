@@ -40,6 +40,7 @@ const DONE_RETENTION: chrono::Duration = chrono::Duration::days(30);
 // 30-day retention boundary can change visible cards without a write.
 struct CardVersion {
     id: String,
+    compact: bool,
     revision: u64,
     node_id: Value,
     // One identity and its live display fields per distinct visible holder.
@@ -721,13 +722,16 @@ impl State {
         if desktop {
             let mut sessions = self.sessions.list();
             let mut unchanged = false;
+            let compact = p["compact"] == true;
             // Filtered requests must never populate or hit the unfiltered cache.
-            if p.as_object()
-                .is_some_and(|args| args.keys().all(|k| k == "cards_version"))
-            {
+            if p.as_object().is_some_and(|args| {
+                args.keys()
+                    .all(|k| matches!(k.as_str(), "cards_version" | "compact"))
+            }) {
                 let revision = self.store.card_revision();
                 let previous = self.card_version.as_ref().filter(|v| {
                     v.revision == revision
+                        && v.compact == compact
                         && v.node_id == self.settings["node_id"]
                         && (v.created..=v.expires).contains(&now)
                         && v.presence_matches(&sessions, &self.remote, peers)
@@ -740,6 +744,7 @@ impl State {
                     result["cards_version"] = json!(id);
                     next_version = Some(CardVersion {
                         id,
+                        compact,
                         revision,
                         node_id: self.settings["node_id"].clone(),
                         holders: HashSet::new(),
@@ -808,6 +813,7 @@ impl BoardData<'_> {
             self.p,
             self.method == "inbox",
             self.now - DONE_RETENTION,
+            self.method == "snapshot" && self.p["compact"] == true,
         )
     }
 }

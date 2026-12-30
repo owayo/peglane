@@ -729,11 +729,10 @@ impl Screen {
                     .child(IconName::ChevronRight),
             );
         }
-        for (field, icon) in [
-            ("thread", IconName::MessageSquare),
-            ("attachments", IconName::Paperclip),
+        for (count, icon) in [
+            (thread_count(card), IconName::MessageSquare),
+            (list(card, "attachments").len() as u64, IconName::Paperclip),
         ] {
-            let count = list(card, field).len();
             if count > 0 {
                 footer = footer.child(row().gap_1().child(icon).child(count.to_string()));
             }
@@ -751,7 +750,6 @@ impl Screen {
         .hover(|el| el.border_color(rgb(BLUE)))
         .on_click(cx.listener(move |app, _, _, cx| {
             app.select(&id);
-            app.submit("task_get", json!({"card":id}));
             cx.notify();
         }))
         .on_drag(drag, |item, _, _, cx| cx.new(|_| item.clone()))

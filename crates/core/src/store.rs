@@ -103,6 +103,7 @@ fn list_query<'a>(
     filters: &'a Value,
     inbox: bool,
     since: &'a str,
+    compact: bool,
 ) -> (String, Vec<Option<&'a str>>) {
     let identity = ["node_id", "session", "provider"].map(|k| actor[k].as_str());
     let destination = destination_args(actor);
@@ -195,8 +196,14 @@ fn list_query<'a>(
             };
         }
     }
+    let projection = if compact {
+        "json_set(json_remove(value, '$.thread', '$.body'), '$.thread_count',
+                  coalesce(json_array_length(value, '$.thread'), 0))"
+    } else {
+        "value"
+    };
     let sql = format!(
-        "SELECT value FROM current_cards WHERE id IN (
+        "SELECT {projection} FROM current_cards WHERE id IN (
             {ids}
             UNION ALL SELECT id FROM cards WHERE json_extract(value, '$.kind') = 'sync'
                 AND json_extract(value, '$.created_feed') IS NOT NULL
@@ -408,9 +415,10 @@ fn list_candidates(
     filters: &Value,
     inbox: bool,
     since: DateTime<Utc>,
+    compact: bool,
 ) -> Result<Vec<Value>> {
     let since = since.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let (sql, args) = list_query(actor, filters, inbox, &since);
+    let (sql, args) = list_query(actor, filters, inbox, &since, compact);
     query_cards(db, &sql, rusqlite::params_from_iter(args))
 }
 
@@ -453,9 +461,10 @@ impl BoardSnapshot {
         filters: &Value,
         inbox: bool,
         since: DateTime<Utc>,
+        compact: bool,
     ) -> Result<Vec<Value>> {
         create_card_views(&self.0)?;
-        list_candidates(&self.0, actor, filters, inbox, since)
+        list_candidates(&self.0, actor, filters, inbox, since, compact)
     }
 }
 
@@ -1176,7 +1185,7 @@ mod tests {
                 ],
             ),
         ] {
-            let (sql, args) = list_query(&actor, &filters, inbox, "2026-01-01T00:00:00");
+            let (sql, args) = list_query(&actor, &filters, inbox, "2026-01-01T00:00:00", false);
             let plan = store
                 .db
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
@@ -1254,6 +1263,7 @@ mod tests {
                 &filters,
                 false,
                 "2026-01-01T00:00:00Z".parse()?,
+                false,
             )?;
             assert_eq!(rows.len(), count, "{filters}");
             assert!(rows.iter().any(|r| r["id"] == "feed"));
@@ -1284,7 +1294,7 @@ mod tests {
         }
         let ids = |filters: Value, inbox: bool| -> Result<Vec<String>> {
             Ok(
-                list_candidates(&store.db, &actor, &filters, inbox, Utc::now())?
+                list_candidates(&store.db, &actor, &filters, inbox, Utc::now(), false)?
                     .iter()
                     .map(|c| c["id"].as_str().unwrap().to_owned())
                     .collect(),
@@ -1369,14 +1379,14 @@ mod tests {
             ids(json!({"column":"todo","to_me":true}), false)?,
             ["c", "d", "sync:created:one"]
         );
-        let incoming = list_candidates(&store.db, &actor, &json!({}), true, Utc::now())?;
+        let incoming = list_candidates(&store.db, &actor, &json!({}), true, Utc::now(), false)?;
         assert_eq!(incoming[0]["pr_conflict"], true);
         assert_eq!(
             ids(json!({}), true)?,
             ["a", "c", "f", "i", "j", "k", "l", "sync:created:one"]
         );
         assert_eq!(
-            list_candidates(&store.db, &actor, &json!({}), false, Utc::now())?,
+            list_candidates(&store.db, &actor, &json!({}), false, Utc::now(), false)?,
             store.cards()?
         );
         Ok(())
@@ -1405,14 +1415,14 @@ mod tests {
         let filters = [json!({"mine":true}), json!({"to_me":true})];
         for f in &filters {
             assert_eq!(
-                list_candidates(&local.db, &actor, f, false, Utc::now())?.len(),
+                list_candidates(&local.db, &actor, f, false, Utc::now(), false)?.len(),
                 1
             );
         }
         local.apply(batch.clone())?;
         local.apply(batch)?;
         for f in &filters {
-            assert!(list_candidates(&local.db, &actor, f, false, Utc::now())?.is_empty());
+            assert!(list_candidates(&local.db, &actor, f, false, Utc::now(), false)?.is_empty());
         }
         Ok(())
     }
