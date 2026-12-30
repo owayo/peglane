@@ -12,13 +12,22 @@ pub(super) fn release_confirmation(card: &Value) -> Option<(&'static str, Value)
     })
 }
 
+// The summary owns live presence and actions. Never show an older request
+// body alongside an approval button for a different revision.
+fn detail_content<'a>(card: &'a Value, detail: &'a Value) -> Option<&'a Value> {
+    if !card["thread_count"].is_u64() {
+        return Some(card); // Older daemons send complete cards.
+    }
+    (detail["id"] == card["id"] && detail["approval_hash"] == card["approval_hash"])
+        .then_some(detail)
+}
+
 impl Screen {
     pub(super) fn detail(&mut self, cx: &Context<Self>) -> impl IntoElement {
         let card = self
             .card_index
             .get(&self.data, &self.selected)
             .expect("selected card");
-        self.detail_cache.prepare(card);
         let fields = self.fields.as_ref().expect("detail fields");
         let mut pane = col()
             .id("detail")
@@ -53,6 +62,22 @@ impl Screen {
         if card["holder"].is_object() {
             pane = pane.child(small(person(&card["holder"], &self.data)).text_color(rgb(BLUE)));
         }
+        let Some(content) = detail_content(card, &self.detail_card) else {
+            return if self.worker.loading_detail() {
+                pane.child(Spinner::new().with_size(px(20.)).color(rgb(BLUE).into()))
+            } else {
+                pane.child(btn(
+                    "load-detail",
+                    t!("open_details").into_owned(),
+                    cx,
+                    |app, _| {
+                        app.error = None;
+                        app.worker.request_detail(&app.selected);
+                    },
+                ))
+            };
+        };
+        self.detail_cache.prepare(content);
         let settings = &self.data["settings"];
         if let Some(action) = inbox_action(card, settings) {
             pane = pane.child(self.next_step(card, action));
@@ -236,7 +261,10 @@ impl Screen {
             ));
         }
         pane = pane.child(title(t!("thread").into_owned()));
-        for (message, note) in list(card, "thread").iter().zip(&self.detail_cache.history) {
+        for (message, note) in list(content, "thread")
+            .iter()
+            .zip(&self.detail_cache.history)
+        {
             pane = pane.child(
                 col()
                     .gap_1()
@@ -499,6 +527,35 @@ fn github_links_ignore_untrusted_url() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_cards_use_the_selected_preview_and_updated_history() {
+        let mut summary = json!({"id":"R1","thread_count":1,"approval_hash":"first"});
+        assert_eq!(thread_count(&summary), 1);
+        assert!(detail_content(&summary, &Value::Null).is_none());
+        let mut full = json!({"id":"R1","body":"Review this","approval_hash":"first",
+            "thread":[{"note":"one"}]});
+        let mut cache = DetailCache::default();
+        cache.prepare(detail_content(&summary, &full).unwrap());
+        assert_eq!(cache.previews[0].source, "Review this");
+        assert_eq!(cache.history[0].source, "one");
+
+        summary["thread_count"] = json!(2);
+        full["thread"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"note":"two"}));
+        cache.prepare(detail_content(&summary, &full).unwrap());
+        assert_eq!(cache.history[1].source, "two");
+        assert_eq!(thread_count(&summary), thread_count(&full));
+        assert_eq!(detail_content(&full, &Value::Null), Some(&full));
+
+        summary["approval_hash"] = json!("revised");
+        assert!(detail_content(&summary, &full).is_none());
+        summary["approval_hash"] = full["approval_hash"].clone();
+        summary["id"] = json!("R2");
+        assert!(detail_content(&summary, &full).is_none());
+    }
 
     #[test]
     fn history_reuses_text_across_redraw_append_and_late_insertion() {

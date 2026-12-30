@@ -1,6 +1,6 @@
 # 0010. Reuse the desktop’s copy of unchanged cards
 
-**Accepted · 2026-12-27**
+**Accepted · 2026-12-27** · Extended by [0037](0037-desktop-summaries.md)
 
 The event cursor check was replaced by [ADR 0013](0013-board-revisions.md).
 

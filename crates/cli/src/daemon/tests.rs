@@ -226,7 +226,7 @@ fn periodic_process_check_allows_status_board_and_verification() -> Result<()> {
         s.sessions.remove("owner");
         s.sessions.restore(&resumed);
         drop(s);
-        sessions::inspect(pids, kind)
+        sessions::inspect_without_agent(pids, kind)
     });
     assert_eq!(app.shared.lock().sessions.list(), [resumed.clone()]);
     app.refresh_sessions(&mut |_, _| None);
@@ -267,16 +267,17 @@ fn repeated_mcp_calls_refresh_the_caller_and_parents_in_one_probe() -> Result<()
             |_| sessions::Worktree::default(),
         )
     };
-    let first = request("first", &mut sessions::inspect)?;
+    let first = request("first", &mut sessions::inspect_without_agent)?;
     let mut batches = Vec::new();
     let second = request("second", &mut |pids, kind| {
         assert!(app.shared.0.try_lock().is_ok());
         batches.push(pids.to_vec());
-        sessions::inspect(pids, kind)
+        sessions::inspect_without_agent(pids, kind)
     })?;
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0][0].as_u32(), pid);
     assert!(batches[0].len() >= 2);
+    assert_eq!(first["session"]["provider"], "codex");
     assert_eq!(first["session"]["session"], "first");
     assert_eq!(second["session"]["session"], "second");
     assert_ne!(first["session"]["run_id"], second["session"]["run_id"]);
@@ -341,7 +342,7 @@ fn an_end_delayed_during_identification_does_not_end_the_next_run() -> Result<()
                 app.dispatch(pid, "hook", hook("SessionStart")).unwrap();
                 resumed = Some(app.shared.lock().sessions.list());
             }
-            sessions::inspect(pids, kind)
+            sessions::inspect_without_agent(pids, kind)
         },
         |_| unreachable!(),
     )?;
@@ -382,7 +383,7 @@ fn failed_or_stale_occupancy_checks_cannot_displace_a_session() -> Result<()> {
                 owner["run_id"] = json!("new");
                 state.sessions.restore(&owner);
                 drop(state);
-                sessions::inspect(pids, kind)
+                sessions::inspect_without_agent(pids, kind)
             },
             |_| unreachable!(),
         );
@@ -429,7 +430,7 @@ fn while_git_waits(app: &App, hook: Value, check: impl FnOnce() -> Result<()>) -
                 "hook",
                 hook,
                 &StatusTrace::default(),
-                &mut sessions::inspect,
+                &mut sessions::inspect_without_agent,
                 move |_| {
                     started.send(()).unwrap();
                     resume
@@ -469,12 +470,18 @@ fn delayed_stop_allows_board_reads_and_preserves_the_newer_branch() -> Result<()
         let board = app.snapshot("board_list", &json!({}), &actor("other"))?;
         assert_eq!(board["cards"], json!([]));
         assert_eq!(app.shared.lock().sessions.list()[0]["state"], "waiting");
+        let status = app.dispatch(
+            pid,
+            "whoami",
+            json!({"thread_id":"chat", "cwd":dir.path().join("other")}),
+        )?;
+        assert_eq!(status["session"]["cwd"], json!(dir.path()));
         app.dispatch_with_probes(
             pid,
             "hook",
             stop.clone(),
             &StatusTrace::default(),
-            &mut sessions::inspect,
+            &mut sessions::inspect_without_agent,
             |_| sessions::Worktree {
                 repo: Some("sample/new".into()),
                 branch: "new".into(),
@@ -486,7 +493,7 @@ fn delayed_stop_allows_board_reads_and_preserves_the_newer_branch() -> Result<()
             "hook",
             json!({"session_id":"chat","event":"UserPromptSubmit","cwd":dir.path()}),
             &StatusTrace::default(),
-            &mut sessions::inspect,
+            &mut sessions::inspect_without_agent,
             |_| panic!("unchanged worktree should be reused"),
         )?;
         Ok(())
@@ -528,7 +535,7 @@ fn check_queued_stop_reads(end_session: bool) -> Result<()> {
             "hook",
             stop.clone(),
             &StatusTrace::default(),
-            &mut sessions::inspect,
+            &mut sessions::inspect_without_agent,
             move |_| {
                 read.send(branch).unwrap();
                 if blocked {
@@ -577,7 +584,7 @@ fn hook_sync_tracks_session_changes_and_skips_unchanged_worktrees() -> Result<()
             "hook",
             hook,
             &StatusTrace::default(),
-            &mut sessions::inspect,
+            &mut sessions::inspect_without_agent,
             move |_| sessions::Worktree {
                 repo: Some("sample/repo".into()),
                 branch: branch.into(),
@@ -596,6 +603,62 @@ fn hook_sync_tracks_session_changes_and_skips_unchanged_worktrees() -> Result<()
     let changed = run("Stop", "feature")?;
     assert_ne!(changed, stop);
     assert_ne!(changed, run("SessionEnd", "feature")?);
+    Ok(())
+}
+
+#[test]
+fn mcp_keeps_the_hook_worktree_across_prompts_and_stops() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (app, _dir) = sandbox()?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let call = |method: &str, event: &str, cwd: &str| -> Result<Value> {
+        let mcp = method != "hook";
+        let mut params = json!({"provider":"codex", "session_id":"chat", "thread_id":"chat",
+            "event":event, "cwd":cwd});
+        if mcp {
+            params["clientInfo"] = json!({"name":"codex"});
+        }
+        let reads = reads.clone();
+        let reply = app.dispatch_with_probes(
+            std::process::id(),
+            method,
+            params,
+            &StatusTrace::default(),
+            &mut sessions::inspect_without_agent,
+            move |path| {
+                if mcp {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+                sessions::Worktree {
+                    repo: Some("org/repo".into()),
+                    branch: path.to_string_lossy().into_owned(),
+                }
+            },
+        )?;
+        wait_for_stop_reads(&app, 0);
+        Ok(reply)
+    };
+    // Without a hook the bridge still supplies the working directory.
+    let status = call("whoami", "", "worktree")?;
+    assert_eq!(status["session"]["branch"], "worktree");
+    reads.store(0, Ordering::Relaxed);
+    // Even an unchanged folder makes the hook authoritative for this run.
+    call("hook", "SessionStart", "worktree")?;
+    call("inbox", "", "original")?;
+    for _ in 0..5 {
+        call("hook", "UserPromptSubmit", "worktree")?;
+        let before = app.shared.lock().sync_revision();
+        for _ in 0..3 {
+            call("inbox", "", "original")?;
+        }
+        assert_eq!(app.shared.lock().sync_revision(), before);
+        call("hook", "Stop", "worktree")?;
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    call("hook", "UserPromptSubmit", "moved")?;
+    let status = call("whoami", "", "original")?;
+    assert_eq!(status["session"]["cwd"], "moved");
+    assert_eq!(status["session"]["branch"], "moved");
     Ok(())
 }
 
@@ -800,6 +863,75 @@ fn desktop_snapshot_expires_done_cards_only_after_thirty_days() -> Result<()> {
 }
 
 #[test]
+fn desktop_snapshot_keeps_cards_when_an_unassigned_session_changes() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let p = json!({"card":"org/repo#1","github_state":authored(1)});
+    let claim = app.claim(&p, &actor("owner"), false)?;
+    assert_eq!(claim["result"], "granted");
+    session_hook(&app, "SessionStart", "unassigned")?;
+    let poll = |p: &Value| app.snapshot("snapshot", p, &Value::Null);
+    let first = poll(&json!({}))?;
+    let request = json!({"cards_version":first["cards_version"]});
+    let reads = app.shared.lock().snapshot_reads;
+    for (event, expected) in [("Stop", "waiting"), ("UserPromptSubmit", "active")] {
+        session_hook(&app, event, "unassigned")?;
+        let response = poll(&request)?;
+        assert_eq!(response["sessions"][0]["state"], expected);
+        assert_eq!(response["cards_version"], first["cards_version"]);
+        assert!(response.get("cards").is_none());
+        assert_eq!(app.shared.lock().snapshot_reads, reads);
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_snapshots_send_counts_and_keep_details_in_task_get() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let id = "R1";
+    let owner = actor("owner");
+    let p = json!({"card":id});
+    let at = now();
+    let body = "long text".repeat(1500);
+    app.shared.lock().store.append(
+        id,
+        json!({"op":"create", "at":at,
+        "fields":{"kind":"request","title":"Review","body":body}}),
+    )?;
+    let read = |params: Value| app.snapshot("snapshot", &params, &Value::Null);
+    let full = read(json!({}))?;
+    let compact = read(json!({"compact":true,"cards_version":full["cards_version"]}))?;
+    let summary = &compact["cards"][0];
+    assert!(summary.get("body").is_none());
+    assert!(summary.get("thread").is_none());
+    assert_eq!(summary["thread_count"], 0);
+    let mut expected = full["cards"][0].clone();
+    assert_eq!(
+        expected.as_object_mut().unwrap().remove("body"),
+        Some(json!(body))
+    );
+    expected.as_object_mut().unwrap().remove("thread");
+    expected["thread_count"] = json!(0);
+    assert_eq!(*summary, expected);
+    let args = json!({"compact":true,"cards_version":compact["cards_version"]});
+    assert!(read(args.clone())?.get("cards").is_none());
+    let update = json!({"op":"comment","at":at,"note":"a long note ".repeat(2000)});
+    app.shared.lock().store.append(id, update)?;
+    let changed = read(args)?;
+    assert_eq!(changed["cards"][0]["thread_count"], 1);
+    assert_eq!(
+        serde_json::to_vec(&changed["cards"])?.len(),
+        serde_json::to_vec(&compact["cards"])?.len()
+    );
+    let detail = app.task("task_get", &p, &owner, true)?;
+    assert_eq!(detail["card"]["body"], body);
+    assert_eq!(detail["card"]["thread"].as_array().unwrap().len(), 1);
+    let legacy = read(json!({"cards_version":changed["cards_version"]}))?;
+    assert_eq!(legacy["cards"][0]["thread"], detail["card"]["thread"]);
+    assert!(legacy["cards"][0].get("thread_count").is_none());
+    Ok(())
+}
+
+#[test]
 fn desktop_snapshot_tracks_local_sessions_and_online_peers_without_card_writes() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let local = actor("local");
@@ -842,6 +974,35 @@ fn desktop_snapshot_tracks_local_sessions_and_online_peers_without_card_writes()
     assert_eq!(live["sessions"][1]["state"], "waiting");
     assert_eq!(live["cards"][1]["holder"]["state"], "waiting");
     assert!(poll(&mut state, true)?.get("cards").is_none());
+    let reads = state.snapshot_reads;
+    let mut unrelated = actor("unassigned");
+    unrelated["node_id"] = json!("two");
+    state.remote.get_mut("two").unwrap().push(unrelated);
+    for (field, value) in [("state", "waiting"), ("cwd", "new"), ("branch", "feature")] {
+        state.remote.get_mut("two").unwrap()[1][field] = json!(value);
+        let current = poll(&mut state, true)?;
+        assert_eq!(current["sessions"][2][field], value);
+        assert_eq!(current["cards_version"], live["cards_version"]);
+        assert!(current.get("cards").is_none());
+    }
+    state.remote.get_mut("two").unwrap()[0]["cwd"] = json!("elsewhere");
+    assert!(poll(&mut state, true)?.get("cards").is_none());
+    assert_eq!(state.snapshot_reads, reads);
+    for (field, value) in [
+        ("state", "active"),
+        ("display_name", "New name"),
+        ("branch", "updated"),
+        ("account", "new-account"),
+        ("node", "Renamed"),
+    ] {
+        state.remote.get_mut("two").unwrap()[0][field] = json!(value);
+        assert_eq!(poll(&mut state, true)?["cards"][1]["holder"][field], value);
+    }
+    state.remote.get_mut("two").unwrap().remove(0);
+    assert_eq!(
+        poll(&mut state, true)?["cards"][1]["holder"]["state"],
+        "interrupted"
+    );
     let offline = poll(&mut state, false)?;
     assert_eq!(offline["cards"][1]["holder"]["state"], "offline");
     assert_eq!(offline["sessions"], json!([local]));
@@ -1079,6 +1240,30 @@ fn restart_sessions(app: &App) -> Result<()> {
 }
 
 #[test]
+fn resume_checks_the_claiming_directory_independently_of_the_hook() -> Result<()> {
+    let (app, dir) = sandbox()?;
+    let caller = dir.path().join("caller");
+    let claim = |session: &str, cwd: &std::path::Path, resume: bool| {
+        app.dispatch(
+            std::process::id(),
+            "task_claim",
+            json!({"card":"org/repo#2", "clientInfo":{"name":"codex"}, "thread_id":session,
+                   "resume":resume, "cwd":cwd, "github_state":authored(2)}),
+        )
+    };
+    session_hook(&app, "SessionStart", "first")?;
+    let first = claim("first", &caller, false)?;
+    assert_eq!(first["result"], "granted");
+    assert_eq!(first["holder"]["cwd"], json!(caller));
+    assert_eq!(app.shared.lock().sessions.list()[0]["cwd"], json!(app.home));
+    session_hook(&app, "SessionEnd", "first")?;
+    session_hook(&app, "SessionStart", "second")?;
+    assert_eq!(claim("second", dir.path(), true)?["result"], "denied");
+    assert_eq!(claim("second", &caller, true)?["result"], "granted");
+    Ok(())
+}
+
+#[test]
 fn session_end_survives_restart_without_releasing_the_claim() -> Result<()> {
     for ended in [false, true] {
         for restart in [false, true] {
@@ -1167,7 +1352,7 @@ fn filtered_lists_and_empty_inbox_skip_the_full_board() -> Result<()> {
             .shared
             .lock()
             .prepare_board(method, p, actor, &[], Utc::now())?;
-        let (reader, data) = board.data.unwrap();
+        let (reader, mut data) = board.data.unwrap();
         Ok(data.candidates(reader)?.len())
     };
     assert_eq!(candidates("inbox", &json!({}), &other)?, 0);
@@ -2538,6 +2723,9 @@ fn holder_presence_matches_detail_order_and_is_scoped_to_each_response() -> Resu
             online: id == "three" || online,
         });
         let response = state.desktop_at(&json!({}), &peers, Utc::now())?;
+        let request = json!({"cards_version":response["cards_version"]});
+        let cached = state.desktop_at(&request, &peers, Utc::now())?;
+        assert!(cached.get("cards").is_none());
         let cards = &response["cards"];
         assert_eq!(cards.as_array().unwrap().len(), 4);
         for c in cards.as_array().unwrap() {
@@ -2661,6 +2849,99 @@ fn board_pages_count_only_visible_cards_and_keep_details_out_of_the_list() -> Re
     for bad in [json!({"limit":0}), json!({"limit":101}), json!({"after":7})] {
         assert!(list(bad).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn default_pages_match_full_visibility_without_decoding_every_completion() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let owner = actor("owner");
+    let other = actor("other");
+    app.create(&json!({"title":"private","to":{}}), &other, false)?;
+    app.refresh_created(|| Ok(("octo".into(), vec![authored(7)])))?;
+    let now = Utc::now();
+    {
+        let mut state = app.shared.lock();
+        for (id, holder) in [("gh:org/repo#1", &owner), ("gh:org/repo#2", &other)] {
+            let stamp = state.store.stamp();
+            state.store.append(
+                id,
+                json!({"op":"claim","stamp":stamp,"base":0,"holder":holder,
+                "fields":{"kind":"issue","repo":"org/repo","pr":23}}),
+            )?;
+        }
+        for (id, time) in [
+            (
+                "Rold",
+                Some(now - DONE_RETENTION - chrono::Duration::seconds(1)),
+            ),
+            ("Rexact", Some(now - DONE_RETENTION)),
+            ("Rlegacy", None),
+        ] {
+            state.store.append(
+                id,
+                json!({"op":"create","at":time.map(|t|t.to_rfc3339()),
+                "fields":{"kind":"issue","status":"done"}}),
+            )?;
+        }
+        state.store.append_many((0..35).map(|i| (format!("R{i:03}"),
+            json!({"op":"create","at":now.to_rfc3339(),"fields":{"kind":"request","status":"todo"}}))))?;
+    }
+    let check = |viewer: &Value| -> Result<usize> {
+        let mut state = app.shared.lock();
+        let stored = state.store.cards()?;
+        let feeds = sync::created_feeds(&stored, "one");
+        let mut after = None;
+        let mut decoded = 0;
+        let mut conflicts = 0;
+        loop {
+            let mut p = json!({"limit":4});
+            if let Some(id) = after.take() {
+                p["after"] = id;
+            }
+            let mut reference = BoardPage::new(&p)?;
+            let mut cards = vec![];
+            for card in &stored {
+                if !retained(card, &feeds, now, None) {
+                    continue;
+                }
+                if let Some(mut c) = visible(card.clone(), viewer)
+                    && reference.includes(&c, cards.len())
+                {
+                    state.decorate(&mut c, &[]);
+                    c["mine"] = json!(same(viewer, &c["holder"]));
+                    cards.push(list_card(c));
+                }
+            }
+            let prepare =
+                |state: &mut State| state.prepare_board("board_list", &p, viewer, &[], now);
+            let (reader, mut data) = prepare(&mut state)?.data.unwrap();
+            decoded += data.candidates(reader)?.len();
+            let (result, _) = prepare(&mut state)?.read(None)?;
+            assert_eq!(result["cards"], json!(cards));
+            assert_eq!(result["counts"], reference.counts);
+            let next = reference.more.then(|| cards.last().unwrap()["id"].clone());
+            assert_eq!(result.get("next_after"), next.as_ref());
+            conflicts += cards.iter().filter(|c| c["pr_conflict"] == true).count();
+            if next.is_none() {
+                break;
+            }
+            after = next;
+        }
+        assert_eq!(conflicts, 2);
+        Ok(decoded)
+    };
+    let before = check(&owner)?;
+    app.shared.lock().store.append_many((0..500).map(|i| {
+        (
+            format!("RD{i:03}"),
+            json!({"op":"create","at":now.to_rfc3339(),"fields":{"kind":"issue","status":"done"}}),
+        )
+    }))?;
+    assert_eq!(check(&owner)?, before);
+    check(&other)?;
+    app.refresh_created(|| Ok(("other".into(), vec![])))?;
+    check(&owner)?;
     Ok(())
 }
 

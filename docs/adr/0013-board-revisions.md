@@ -1,6 +1,6 @@
 # 0013. Track changes to board data separately from replication
 
-**Accepted · 2026-12-27**
+**Accepted · 2026-12-27** · Extended by [0037](0037-desktop-summaries.md)
 
 [ADR 0029](0029-pinned-board-reads.md) describes how readers pin the revision while capturing live presence.
 

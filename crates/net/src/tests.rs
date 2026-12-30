@@ -221,6 +221,7 @@ fn sync_votes_objects_and_offline_names() -> Result<()> {
     });
     assert_eq!(win.peers()[0].name, "Mac");
     assert_eq!(win.peers()[0].emoji, "👩🏽‍💻");
+    assert!(win.forget_peer("Mac").is_err());
     let replies = win.vote(json!("claim"));
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0].1, Some(json!({"against":"claim"})));
@@ -242,6 +243,7 @@ fn sync_votes_objects_and_offline_names() -> Result<()> {
     assert_eq!(fs::read(&dest)?, data);
 
     win.set_paused(true);
+    assert!(win.forget_peer("Mac").is_err());
     *a.outgoing.lock().unwrap() = json!("updated");
     assert_eq!(win.vote(json!({}))[0].1, None);
     win.set_paused(false);
@@ -256,6 +258,38 @@ fn sync_votes_objects_and_offline_names() -> Result<()> {
     let mut new_group = win_cfg;
     new_group.group_key = new_key()?;
     assert!(Network::start(new_group, a)?.peers().is_empty());
+    Ok(())
+}
+
+#[test]
+fn forgetting_a_peer_preserves_manual_votes_and_survives_save_errors() -> Result<()> {
+    let home = tempdir()?;
+    let handler = Arc::new(TestHandler::default());
+    let local = config(&home, "Desk", None);
+    let desk = Network::start(local.clone(), handler.clone())?;
+    let laptop = Network::start(config(&home, "Laptop", Some(&desk)), handler.clone())?;
+    wait_for(|| !desk.peers().is_empty());
+    let address = desk.peers()[0].address.clone();
+    laptop.shutdown();
+    desk.shutdown();
+
+    let mut manual = local.clone();
+    manual.manual_peers.push(address);
+    let desk = Network::start(manual, handler.clone())?;
+    assert!(desk.forget_peer("Laptop").is_err());
+    assert_eq!(desk.peers()[0].node_id, "Laptop");
+    desk.shutdown();
+
+    let desk = Network::start(local.clone(), handler)?;
+    let cache = local.objects.join(".peers.json");
+    fs::remove_file(&cache)?;
+    fs::create_dir(&cache)?;
+    assert!(desk.forget_peer("Laptop").is_err());
+    assert_eq!(desk.peers()[0].node_id, "Laptop");
+    fs::remove_dir(cache)?;
+    desk.forget_peer("Laptop")?;
+    assert!(desk.peers().is_empty());
+    assert!(desk.forget_peer("Laptop").is_err());
     Ok(())
 }
 

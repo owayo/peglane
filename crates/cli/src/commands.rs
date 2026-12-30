@@ -31,6 +31,13 @@ struct Task {
 enum Command {
     /// Show the daemon, peers and current session.
     Status,
+    /// List computers registered on this PC, including offline ones.
+    Peers,
+    /// Stop waiting for an offline computer. Its claims and history stay on the board.
+    ForgetPeer {
+        /// Exact node_id from peglane peers.
+        node_id: String,
+    },
     /// List active card summaries. Use --column done for completed cards.
     Board {
         #[arg(long)]
@@ -226,6 +233,8 @@ impl Command {
     fn request(self) -> Result<(&'static str, Value)> {
         let (method, mut params) = match self {
             Self::Status => ("whoami", json!({})),
+            Self::Peers => ("peer_list", json!({})),
+            Self::ForgetPeer { node_id } => ("forget_peer", json!({"node_id":node_id})),
             Self::Board {
                 repo,
                 column,
@@ -331,7 +340,10 @@ impl Command {
                 && value.as_bool() != Some(false)
                 && !value.as_array().is_some_and(Vec::is_empty)
         });
-        if !matches!(method, "attach_git" | "fetch_git") {
+        if !matches!(
+            method,
+            "attach_git" | "fetch_git" | "peer_list" | "forget_peer"
+        ) {
             crate::mcp::prepare(method, &mut params)?;
         }
         Ok((method, params))
@@ -407,6 +419,13 @@ mod tests {
     #[test]
     fn cli_contract() {
         Cli::command().debug_assert();
+        let peers = Cli::try_parse_from(["peglane", "peers"]).unwrap();
+        assert_eq!(peers.command.request().unwrap(), ("peer_list", json!({})));
+        let forget = Cli::try_parse_from(["peglane", "forget-peer", "old-pc"]).unwrap();
+        assert_eq!(
+            forget.command.request().unwrap(),
+            ("forget_peer", json!({"node_id":"old-pc"}))
+        );
         let page =
             Cli::try_parse_from(["peglane", "board", "--limit", "10", "--after", "R1"]).unwrap();
         assert_eq!(

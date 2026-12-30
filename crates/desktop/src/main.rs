@@ -1,5 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(any(windows, target_os = "macos"))]
 rust_i18n::i18n!("locales", fallback = "en");
 #[cfg(any(windows, target_os = "macos"))]

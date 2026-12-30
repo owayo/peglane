@@ -408,6 +408,7 @@ impl Screen {
                                     .key
                                     .update(cx, |input, cx| input.set_value("", window, cx));
                                 prefs.confirm_group = false;
+                                app.confirm = None;
                                 app.settings_tab = tab;
                                 app.error = None;
                                 cx.notify();
@@ -417,6 +418,7 @@ impl Screen {
             sections = match self.settings_tab {
                 SettingsTab::General => sections.child(self.preferences_panel(prefs, cx)),
                 SettingsTab::Sync => sections.child(self.group_panel(prefs, cx))
+                    .child(self.registered_peers(cx))
                     .child(section(IconName::Cable, tr("手動の接続先", "Manual peers"))
                         .child(hint(tr("VPN などで PC が自動検出されないときだけ、相手のプライベート IP を 1 行ずつ入力します。", "If discovery fails, enter each computer’s private IP address on a separate line.")))
                         .child(multiline(tr("プライベート IP（任意）", "Private IP addresses (optional)"), &prefs.peers))),
@@ -495,6 +497,90 @@ impl Screen {
         let mut params = prefs.changes(settings, cx);
         params["group_key"] = json!(if create { "" } else { key.trim() });
         self.submit("settings", params);
+    }
+
+    fn registered_peers(&self, cx: &Context<Self>) -> Div {
+        let mut area = section(IconName::Monitor, tr("登録済みの PC", "Registered PCs"));
+        let mut peers = list(&self.data, "peers")
+            .iter()
+            .filter(|p| !s(p, "node_id").is_empty())
+            .peekable();
+        if peers.peek().is_none() {
+            return area.child(hint(tr(
+                "まだ他の PC と接続していません。",
+                "No other computers are registered.",
+            )));
+        }
+        let paused = self.data["paused"] == true;
+        area = area.child(hint(if paused {
+            tr(
+                "接続状態を確認するには、同期を再開してください。",
+                "Resume sync to check which computers are online.",
+            )
+        } else {
+            tr(
+                "使わなくなった PC を外すと、この PC での着手時に応答を待ちません。手動の接続先にある場合は、先にアドレスを消して設定を保存してください。",
+                "Remove a retired PC to stop waiting for it when claiming work here. If listed under Manual peers, delete its address and save settings first.",
+            )
+        }));
+        for peer in peers {
+            let id = s(peer, "node_id");
+            let online = peer["online"] == true;
+            let status = if paused {
+                tag(tr("同期停止中", "Sync paused"), SUB)
+            } else if online {
+                tag(tr("接続中", "Online"), TEAL)
+            } else {
+                tag(tr("オフライン", "Offline"), SUB)
+            };
+            let mut actions = wrap()
+                .child(
+                    small(device_label(peer))
+                        .text_size(px(14.))
+                        .text_color(rgb(INK)),
+                )
+                .child(status)
+                .child(small(s(peer, "address").to_owned()));
+            let mut entry = col().gap_1();
+            if !online && !paused {
+                let args = json!({"node_id":id});
+                let confirming = self
+                    .confirm
+                    .as_ref()
+                    .is_some_and(|(method, p)| *method == "forget_peer" && *p == args);
+                if confirming {
+                    actions = actions.child(btn(
+                        format!("cancel-forget-{id}"),
+                        tr("キャンセル", "Cancel"),
+                        cx,
+                        |app, _| app.confirm = None,
+                    ));
+                }
+                let label = if confirming {
+                    tr("この PC の登録から外す", "Remove from this PC")
+                } else {
+                    tr("登録を外す", "Remove")
+                };
+                actions = actions.child(
+                    btn(format!("forget-{id}"), label, cx, move |app, _| {
+                        if confirming {
+                            app.submit("forget_peer", args.clone());
+                        } else {
+                            app.confirm = Some(("forget_peer", args.clone()));
+                        }
+                    })
+                    .disabled(self.worker.busy()),
+                );
+                if confirming {
+                    entry = entry.child(hint(tr(
+                        "カードの担当や履歴は残ります。再接続すると再び登録されます。",
+                        "Claims and history stay on the board. Reconnecting registers this PC again.",
+                    )));
+                }
+            }
+            area = area.child(entry.child(actions).child(small(id.to_owned())));
+        }
+        area
     }
 
     fn group_panel(&self, prefs: &Preferences, cx: &Context<Self>) -> Div {

@@ -77,6 +77,17 @@ pub fn inspect(pids: &[Pid], kind: ProcessRefreshKind) -> Option<ProcessSnapshot
     Some(ProcessSnapshot(rows))
 }
 
+// Keep real PID lifetimes and parent links for daemon tests, but let their
+// client and hook fixtures choose the agent even when run inside another one.
+#[cfg(test)]
+pub fn inspect_without_agent(pids: &[Pid], kind: ProcessRefreshKind) -> Option<ProcessSnapshot> {
+    let mut snapshot = inspect(pids, kind)?;
+    for process in snapshot.0.values_mut() {
+        process.provider = None;
+    }
+    Some(snapshot)
+}
+
 // Batch the likely ancestors so sysinfo needs only one refresh on macOS
 // and on Windows fallback. Never cache desktop access or a resolved caller.
 #[derive(Default)]
@@ -87,6 +98,7 @@ const MAX_BRIDGES: usize = 128;
 pub struct CheckedPeer<'a> {
     pid: u32,
     pub desktop: bool,
+    pub cli: bool,
     batch: Option<Batch<'a>>,
 }
 
@@ -129,6 +141,7 @@ impl McpAncestry {
             CheckedPeer {
                 pid,
                 desktop,
+                cli: false,
                 batch: Some(Batch {
                     ancestry: self,
                     requested,
@@ -136,10 +149,17 @@ impl McpAncestry {
                 }),
             }
         } else {
-            let desktop = is_desktop(peer, inspect(&[peer], kind).as_ref());
+            let snapshot = inspect(&[peer], kind);
+            let desktop = is_desktop(peer, snapshot.as_ref());
+            // Only the peer-management commands need to identify the CLI.
+            // The MCP bridge uses the same binary but always sends clientInfo.
+            let cli = matches!(method, "peer_list" | "forget_peer")
+                && std::env::current_exe()
+                    .is_ok_and(|exe| matches_executable(peer, snapshot.as_ref(), &exe));
             CheckedPeer {
                 pid,
                 desktop,
+                cli,
                 batch: None,
             }
         }
@@ -148,6 +168,14 @@ impl McpAncestry {
 
 /// デスクトップ専用の操作では、パイプやソケットから得た PID で実行ファイルを照合する。
 fn is_desktop(pid: Pid, system: Option<&ProcessSnapshot>) -> bool {
+    let Ok(server) = std::env::current_exe() else {
+        return false;
+    };
+    let sibling = server.with_file_name(format!("peglane-desktop{}", std::env::consts::EXE_SUFFIX));
+    matches_executable(pid, system, &sibling)
+}
+
+fn matches_executable(pid: Pid, system: Option<&ProcessSnapshot>, expected: &Path) -> bool {
     let Some(exe) = system
         .and_then(|s| s.0.get(&pid))
         .filter(|p| !p.exited)
@@ -155,11 +183,7 @@ fn is_desktop(pid: Pid, system: Option<&ProcessSnapshot>) -> bool {
     else {
         return false;
     };
-    let Ok(server) = std::env::current_exe() else {
-        return false;
-    };
-    let sibling = server.with_file_name(format!("peglane-desktop{}", std::env::consts::EXE_SUFFIX));
-    match (exe.canonicalize(), sibling.canonicalize()) {
+    match (exe.canonicalize(), expected.canonicalize()) {
         (Ok(actual), Ok(expected)) => actual == expected,
         _ => false,
     }
@@ -333,6 +357,9 @@ pub struct Sessions {
     // A CLI status probe can run before MCP connects. Only these fresh,
     // unnamed runs may be adopted without an explicit conversation ID.
     status_only: BTreeSet<String>,
+    // A bridge keeps its startup directory even when the conversation moves.
+    // Track the source locally rather than exposing it in session snapshots.
+    hook_worktrees: BTreeSet<String>,
     pending_worktrees: BTreeMap<String, Uuid>,
     checked: Option<Instant>,
 }
@@ -461,6 +488,12 @@ impl Sessions {
         let cwd = nonempty(&params["cwd"])?;
         let run = actor["run_id"].as_str()?;
         let live = self.live.get_mut(run)?;
+        // The first hook may agree with the bridge's current directory.
+        if hook {
+            self.hook_worktrees.insert(run.to_owned());
+        } else if self.hook_worktrees.contains(run) {
+            return None;
+        }
         if live["cwd"] != cwd {
             // Do not display the previous folder's branch while Git is running.
             live["cwd"] = json!(cwd);
@@ -672,6 +705,7 @@ impl Sessions {
 
     pub fn remove(&mut self, run_id: &str) {
         self.pending_worktrees.remove(run_id);
+        self.hook_worktrees.remove(run_id);
         self.status_only.remove(run_id);
         if self.live.remove(run_id).is_some() {
             self.revision += 1;
@@ -747,6 +781,7 @@ impl Sessions {
                 self.revision += 1;
                 self.status_only.remove(run);
                 self.pending_worktrees.remove(run);
+                self.hook_worktrees.remove(run);
                 holder["state"] = json!("interrupted");
                 expired.push(holder.clone());
             }
@@ -1297,6 +1332,18 @@ mod tests {
         assert_ne!(resumed["run_id"], active["run_id"]);
         assert_eq!(resumed["session"], "chat");
         assert_eq!(sessions.list(), [resumed]);
+    }
+
+    #[test]
+    fn peer_management_requires_the_cli_binary_without_an_mcp_client() {
+        let pid = std::process::id();
+        let ancestry = McpAncestry::default();
+        let check = |args: &Value| ancestry.check_peer(pid, "forget_peer", args, &mut inspect);
+        assert!(check(&json!({})).cli);
+        assert!(!check(&json!({"clientInfo":{"name":"peglane"}})).cli);
+        let missing = ancestry.check_peer(u32::MAX, "forget_peer", &json!({}), &mut inspect);
+        assert!(!missing.cli);
+        assert!(!missing.desktop);
     }
 
     #[test]

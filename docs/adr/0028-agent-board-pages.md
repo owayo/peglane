@@ -1,6 +1,6 @@
 # 0028. Return visible board summaries in ID order
 
-**Accepted · 2026-12-29**
+**Accepted · 2026-12-29** · Extended by [0036](0036-board-indexes.md)
 
 ## Context
 

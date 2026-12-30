@@ -17,6 +17,7 @@ publish = false
 anyhow = "1.0.105"
 blake3 = "1.8.9"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+mimalloc = "0.1.52"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tempfile = "3.27"

@@ -1,6 +1,8 @@
 //! A node's sequence number is its replication cursor. The HLC orders events
 //! across nodes, including events learned via a third computer.
+mod page;
 mod replay;
+pub use page::PageCandidates;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -58,13 +60,51 @@ const HELD_IDS: &str = "SELECT id FROM cards
       AND json_extract(value, '$.holder.session') = ?
       AND json_extract(value, '$.holder.provider') IS ?";
 
+// Index whole UTC seconds. SQLite accepts date-only strings, numeric dates and
+// normalized invalid dates that chrono rejects. Leave those to retained(), as
+// well as the cutoff second itself, without rounding fractional timestamps.
+const DONE_TIME: &str = "CASE
+    WHEN json_extract(value, '$.updated_at') GLOB '????-??-??T??:??:??*'
+     AND json_extract(value, '$.updated_at') NOT GLOB '*[^0-9T:.Z+-]*'
+     AND instr(json_extract(value, '$.updated_at'), char(0)) = 0
+     AND substr(json_extract(value, '$.updated_at'), 12, 2) < '24'
+     AND (substr(json_extract(value, '$.updated_at'), -1) = 'Z'
+        OR substr(json_extract(value, '$.updated_at'), -6) GLOB '[+-]??:??')
+     AND strftime('%Y-%m-%dT%H:%M:%S', substr(json_extract(value, '$.updated_at'), 1, 19))
+         = substr(json_extract(value, '$.updated_at'), 1, 19)
+     AND julianday(json_extract(value, '$.updated_at')) IS NOT NULL
+    THEN strftime('%Y-%m-%dT%H:%M:%S', substr(json_extract(value, '$.updated_at'), 1, 19) ||
+        CASE WHEN substr(json_extract(value, '$.updated_at'), -1) = 'Z'
+            THEN 'Z' ELSE substr(json_extract(value, '$.updated_at'), -6) END)
+    END";
+
+fn done_ids() -> String {
+    format!(
+        "SELECT id FROM cards INDEXED BY completed_cards
+            WHERE json_extract(value, '$.status') = 'done' AND {DONE_TIME} >= ?
+         UNION ALL SELECT id FROM cards INDEXED BY completed_cards
+            WHERE json_extract(value, '$.status') = 'done' AND {DONE_TIME} IS NULL"
+    )
+}
+
+fn retained_ids() -> String {
+    format!(
+        "SELECT id FROM cards INDEXED BY unfinished_cards
+            WHERE json_extract(value, '$.status') IS NOT 'done'
+         UNION ALL {}",
+        done_ids()
+    )
+}
+
 // Intersect indexed ID sets, then restore the selectors needed by created_feeds.
 // Only static predicates are joined here. All caller input is bound separately.
 fn list_query<'a>(
     actor: &'a Value,
     filters: &'a Value,
     inbox: bool,
-) -> Option<(String, Vec<Option<&'a str>>)> {
+    since: &'a str,
+    compact: bool,
+) -> (String, Vec<Option<&'a str>>) {
     let identity = ["node_id", "session", "provider"].map(|k| actor[k].as_str());
     let destination = destination_args(actor);
     let mut queries = Vec::new();
@@ -115,7 +155,8 @@ fn list_query<'a>(
         );
         args.push(Some(repo));
     }
-    if let Some(status) = filters["column"].as_str() {
+    let column = filters["column"].as_str();
+    if let Some(status) = column.filter(|s| *s != "done") {
         queries.push("SELECT id FROM cards WHERE json_extract(value, '$.status') = ?".into());
         args.push(Some(status));
     }
@@ -126,18 +167,49 @@ fn list_query<'a>(
         ));
         args.extend(destination);
     }
-    if queries.is_empty() {
-        return None;
+    let mut ids = queries.join(" INTERSECT ");
+    if column.is_none_or(|status| status == "done") {
+        args.push(Some(since));
+        if inbox || filters["mine"] == true {
+            // An empty inbox or owner lookup must not walk the entire live
+            // board. Check the timestamps of the indexed matches directly.
+            let status = if column.is_some() {
+                "json_extract(value, '$.status') = 'done' AND"
+            } else {
+                "json_extract(value, '$.status') IS NOT 'done' OR"
+            };
+            ids = format!(
+                "SELECT id FROM cards WHERE id IN ({ids})
+                           AND ({status} ({DONE_TIME} < ?) IS NOT TRUE)"
+            );
+        } else {
+            let live = if column.is_some() {
+                done_ids()
+            } else {
+                retained_ids()
+            };
+            ids = if ids.is_empty() {
+                live
+            } else {
+                // Keep the entire UNION inside the intersection.
+                format!("{ids} INTERSECT SELECT id FROM ({live})")
+            };
+        }
     }
-    let ids = queries.join(" INTERSECT ");
+    let projection = if compact {
+        "json_set(json_remove(value, '$.thread', '$.body'), '$.thread_count',
+                  coalesce(json_array_length(value, '$.thread'), 0))"
+    } else {
+        "value"
+    };
     let sql = format!(
-        "SELECT value FROM current_cards WHERE id IN (
+        "SELECT {projection} FROM current_cards WHERE id IN (
             {ids}
             UNION ALL SELECT id FROM cards WHERE json_extract(value, '$.kind') = 'sync'
                 AND json_extract(value, '$.created_feed') IS NOT NULL
         ) ORDER BY id"
     );
-    Some((sql, args))
+    (sql, args)
 }
 
 // Manual refresh can close outstanding issues and reopen completed issues
@@ -342,10 +414,11 @@ fn list_candidates(
     actor: &Value,
     filters: &Value,
     inbox: bool,
+    since: DateTime<Utc>,
+    compact: bool,
 ) -> Result<Vec<Value>> {
-    let Some((sql, args)) = list_query(actor, filters, inbox) else {
-        return query_cards(db, ALL_CARDS, []);
-    };
+    let since = since.format("%Y-%m-%dT%H:%M:%S").to_string();
+    let (sql, args) = list_query(actor, filters, inbox, &since, compact);
     query_cards(db, &sql, rusqlite::params_from_iter(args))
 }
 
@@ -382,9 +455,16 @@ impl BoardSnapshot {
         )
     }
 
-    pub fn cards(self, actor: &Value, filters: &Value, inbox: bool) -> Result<Vec<Value>> {
+    pub fn cards(
+        self,
+        actor: &Value,
+        filters: &Value,
+        inbox: bool,
+        since: DateTime<Utc>,
+        compact: bool,
+    ) -> Result<Vec<Value>> {
         create_card_views(&self.0)?;
-        list_candidates(&self.0, actor, filters, inbox)
+        list_candidates(&self.0, actor, filters, inbox, since, compact)
     }
 }
 
@@ -399,6 +479,8 @@ impl Store {
     pub fn open(path: &Path, node_id: &str) -> Result<Self> {
         ensure!(!node_id.is_empty(), "missing node ID");
         let db = Connection::open(path)?;
+        // Keep write and replay statements hot alongside the indexed board queries.
+        db.set_prepared_statement_cache_capacity(64);
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
@@ -428,6 +510,11 @@ impl Store {
                 json_extract(value, '$.creator.node_id'), json_extract(value, '$.creator.session'), id
              ) WHERE json_extract(value, '$.creator.session') IS NOT NULL;
              CREATE INDEX IF NOT EXISTS card_status ON cards (json_extract(value, '$.status'), id);
+             CREATE INDEX IF NOT EXISTS unfinished_cards ON cards(
+                id, json_extract(value, '$.status'), json_extract(value, '$.kind'),
+                json_type(value, '$.approved'), json_extract(value, '$.created_feed')
+             )
+                WHERE json_extract(value, '$.status') IS NOT 'done';
              CREATE INDEX IF NOT EXISTS approved_handoffs ON cards (id)
                 WHERE json_extract(value, '$.handoff.approved') = 1;
              CREATE INDEX IF NOT EXISTS starting_run ON cards (
@@ -464,7 +551,11 @@ impl Store {
         )?;
         let destination = destination_keys("$.to").join(", ");
         db.execute_batch(&format!(
-            "CREATE INDEX IF NOT EXISTS card_destination ON cards ({destination}, id);
+            "CREATE INDEX IF NOT EXISTS completed_cards ON cards (
+                {DONE_TIME}, id, json_type(value, '$.approved'), json_extract(value, '$.kind'),
+                json_extract(value, '$.updated_at')
+             ) WHERE json_extract(value, '$.status') = 'done';
+             CREATE INDEX IF NOT EXISTS card_destination ON cards ({destination}, id);
              CREATE INDEX IF NOT EXISTS pending_destinations ON cards ({destination}, id)
                 WHERE json_extract(value, '$.kind') = 'request'
                   AND json_extract(value, '$.status') = 'todo'
@@ -594,11 +685,8 @@ impl Store {
     pub fn get(&self, card: &str) -> Result<Option<Value>> {
         let data: Option<String> = self
             .db
-            .query_row(
-                "SELECT value FROM current_cards WHERE id = ?1",
-                [card],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT value FROM current_cards WHERE id = ?1")?
+            .query_row([card], |row| row.get(0))
             .optional()?;
         Ok(data.map(|text| serde_json::from_str(&text)).transpose()?)
     }
@@ -659,7 +747,7 @@ impl Store {
     }
 
     fn cursors(&self) -> Result<BTreeMap<String, i64>> {
-        let mut stmt = self.db.prepare("SELECT node, seq FROM received")?;
+        let mut stmt = self.db.prepare_cached("SELECT node, seq FROM received")?;
         Ok(stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
@@ -671,7 +759,7 @@ impl Store {
 
     pub fn delta(&self, summary: &Value) -> Result<Value> {
         let peer: BTreeMap<String, i64> = serde_json::from_value(summary.clone())?;
-        let mut stmt = self.db.prepare(
+        let mut stmt = self.db.prepare_cached(
             "SELECT seq, millis, counter, card, action FROM events
              WHERE node = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq",
         )?;
@@ -734,9 +822,8 @@ impl Store {
 
 fn cursor(tx: &Transaction<'_>, node: &str) -> Result<i64> {
     Ok(tx
-        .query_row("SELECT seq FROM received WHERE node = ?1", [node], |row| {
-            row.get(0)
-        })
+        .prepare_cached("SELECT seq FROM received WHERE node = ?1")?
+        .query_row([node], |row| row.get(0))
         .optional()?
         .unwrap_or(0))
 }
@@ -762,31 +849,32 @@ fn insert_event(tx: &Transaction<'_>, mut event: Event, local_echo: bool) -> Res
         event.encoded_len(&encoded)? <= MAX_EVENT,
         "event exceeds 16 MiB"
     );
-    let changed = tx.execute(
-        "INSERT INTO events (node, seq, millis, counter, card, action)
+    let changed = tx
+        .prepare_cached(
+            "INSERT INTO events (node, seq, millis, counter, card, action)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(node, seq) DO NOTHING",
-        params![
+        )?
+        .execute(params![
             stamp.node,
             event.seq,
             stamp.millis,
             stamp.counter,
             event.card,
             encoded
-        ],
-    )?;
+        ])?;
     if changed == 0 {
         // Replay is normal. Reusing a sequence with different content suggests
         // that an old backup has been restored or a node ID has been copied.
-        let same = tx.query_row(
-            "SELECT millis, counter, card, action FROM events WHERE node = ?1 AND seq = ?2",
-            params![stamp.node, event.seq],
-            |row| {
+        let same = tx
+            .prepare_cached(
+                "SELECT millis, counter, card, action FROM events WHERE node = ?1 AND seq = ?2",
+            )?
+            .query_row(params![stamp.node, event.seq], |row| {
                 Ok(row.get::<_, i64>(0)? == stamp.millis
                     && row.get::<_, u32>(1)? == stamp.counter
                     && row.get::<_, String>(2)? == event.card
                     && row.get::<_, String>(3)? == encoded)
-            },
-        )?;
+            })?;
         ensure!(same, "conflicting sequence for node {}", stamp.node);
     } else {
         ensure!(!local_echo, "peer created an event under our node ID");
@@ -1075,6 +1163,12 @@ mod tests {
         let store = memory("one")?;
         let actor = json!({"node_id":"one","session":"chat","provider":"codex"});
         for (filters, inbox, indexes) in [
+            (
+                json!({}),
+                false,
+                &["unfinished_cards", "completed_cards"][..],
+            ),
+            (json!({"column":"done"}), false, &["completed_cards"]),
             (json!({"mine":true}), false, &["rebind_session"][..]),
             (json!({"column":"todo"}), false, &["card_status"]),
             (json!({"to_me":true}), false, &["card_destination"]),
@@ -1091,7 +1185,7 @@ mod tests {
                 ],
             ),
         ] {
-            let (sql, args) = list_query(&actor, &filters, inbox).unwrap();
+            let (sql, args) = list_query(&actor, &filters, inbox, "2026-01-01T00:00:00", false);
             let plan = store
                 .db
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
@@ -1103,7 +1197,78 @@ mod tests {
                 assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
             }
             assert!(!plan.iter().any(|step| step == "SCAN cards"), "{plan:?}");
+            if indexes.contains(&"completed_cards") {
+                assert_eq!(
+                    plan.iter()
+                        .filter(|step| step.starts_with("SEARCH cards ")
+                            && step.contains("completed_cards"))
+                        .count(),
+                    2,
+                    "{plan:?}"
+                );
+            }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn board_reads_skip_expired_rows_and_keep_uncertain_times() -> Result<()> {
+        let store = memory("one")?;
+        store.db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+             INSERT INTO cards SELECT i, json_object('id', i, 'status', 'done',
+                 'repo', 'Org/Repo', 'updated_at', '2024-02-29T23:59:59.987654321+00:00')
+             FROM n",
+        )?;
+        let insert = |id: &str, time: Value| -> Result<()> {
+            let card = json!({"id":id,"kind":"request","repo":"Org/Repo",
+                "status":"done","updated_at":time});
+            store.db.execute(
+                "INSERT INTO cards VALUES (?, ?)",
+                params![id, card.to_string()],
+            )?;
+            Ok(())
+        };
+        insert("boundary", json!("2026-01-01T00:00:00Z"))?;
+        insert("later", json!("2026-01-01T00:00:00.000000001+00:00"))?;
+        insert("offset", json!("2025-12-31T23:00:00-01:00"))?;
+        insert("invalid", json!("2023-02-29T00:00:00Z"))?;
+        insert("date-only", json!("2024-03-01"))?;
+        insert("numeric", json!(123))?;
+        insert("clock", json!("now"))?;
+        insert("two-z", json!("2024-01-01T00:00:00ZZ"))?;
+        insert("two-zones", json!("2024-01-01T00:00:00+00:00Z"))?;
+        insert("missing", Value::Null)?;
+        store.db.execute_batch(
+            "UPDATE cards SET value = json_set(value, '$.status', 'todo') WHERE id = '1';
+             UPDATE cards SET value = json_set(value, '$.holder',
+                json_object('session','s','node_id','one','provider','codex'))
+             WHERE id IN ('1','2','missing','later');
+             INSERT INTO cards VALUES ('feed', json_object('id', 'feed', 'kind', 'sync',
+                'created_feed', 'user'))",
+        )?;
+        let actor = json!({"session":"s","node_id":"one","provider":"codex"});
+        for (filters, count) in [
+            (json!({}), 12),
+            (json!({"repo":"org/repo"}), 12),
+            (json!({"column":"done"}), 11),
+            (json!({"column":"todo"}), 2),
+            (json!({"column":"done","repo":"org/repo"}), 11),
+            (json!({"mine":true}), 4),
+            (json!({"mine":true,"column":"done"}), 3),
+        ] {
+            let rows = list_candidates(
+                &store.db,
+                &actor,
+                &filters,
+                false,
+                "2026-01-01T00:00:00Z".parse()?,
+                false,
+            )?;
+            assert_eq!(rows.len(), count, "{filters}");
+            assert!(rows.iter().any(|r| r["id"] == "feed"));
+        }
+        assert!(store.get("2")?.is_some());
         Ok(())
     }
 
@@ -1128,10 +1293,12 @@ mod tests {
             )?;
         }
         let ids = |filters: Value, inbox: bool| -> Result<Vec<String>> {
-            Ok(list_candidates(&store.db, &actor, &filters, inbox)?
-                .iter()
-                .map(|c| c["id"].as_str().unwrap().to_owned())
-                .collect())
+            Ok(
+                list_candidates(&store.db, &actor, &filters, inbox, Utc::now(), false)?
+                    .iter()
+                    .map(|c| c["id"].as_str().unwrap().to_owned())
+                    .collect(),
+            )
         };
         insert(
             "unrelated",
@@ -1212,14 +1379,14 @@ mod tests {
             ids(json!({"column":"todo","to_me":true}), false)?,
             ["c", "d", "sync:created:one"]
         );
-        let incoming = list_candidates(&store.db, &actor, &json!({}), true)?;
+        let incoming = list_candidates(&store.db, &actor, &json!({}), true, Utc::now(), false)?;
         assert_eq!(incoming[0]["pr_conflict"], true);
         assert_eq!(
             ids(json!({}), true)?,
             ["a", "c", "f", "i", "j", "k", "l", "sync:created:one"]
         );
         assert_eq!(
-            list_candidates(&store.db, &actor, &json!({}), false)?,
+            list_candidates(&store.db, &actor, &json!({}), false, Utc::now(), false)?,
             store.cards()?
         );
         Ok(())
@@ -1247,12 +1414,15 @@ mod tests {
         local.apply(json!([batch[1]]))?;
         let filters = [json!({"mine":true}), json!({"to_me":true})];
         for f in &filters {
-            assert_eq!(list_candidates(&local.db, &actor, f, false)?.len(), 1);
+            assert_eq!(
+                list_candidates(&local.db, &actor, f, false, Utc::now(), false)?.len(),
+                1
+            );
         }
         local.apply(batch.clone())?;
         local.apply(batch)?;
         for f in &filters {
-            assert!(list_candidates(&local.db, &actor, f, false)?.is_empty());
+            assert!(list_candidates(&local.db, &actor, f, false, Utc::now(), false)?.is_empty());
         }
         Ok(())
     }
@@ -1383,6 +1553,60 @@ mod tests {
         assert_eq!(store.attachment_revision(), files);
         assert_eq!(store.summary()?, json!({}));
         assert!(store.cards()?.is_empty());
+
+        // Reuse the same statements after the aborted batch, with new bindings.
+        store.append("R3", create("Retry"))?;
+        assert_eq!(store.summary()?, json!({"one":1}));
+        assert_eq!(store.get("R3")?.unwrap()["title"], "Retry");
+        assert!(store.get("R1")?.is_none());
+        assert!(store.get("R2")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "manual release-mode measurement"]
+    fn measure_card_writes() -> Result<()> {
+        use std::time::Instant;
+
+        let mut store = memory("local")?;
+        let id = |n| format!("gh:org/repo#{n}");
+        let comment = || json!({"op":"comment","note":"Progress","at":"2026-12-02T00:00:00Z"});
+        store.append_many((1..=784).flat_map(|n| {
+            let create = json!({"op":"create","fields":{"kind":"issue","title":"Work",
+                "repo":"org/repo","number":n,"approved":true,"status":"todo"}});
+            std::iter::once((id(n), create)).chain((0..8).map(move |_| (id(n), comment())))
+        }))?;
+        let single = id(101);
+        let mut batches = Vec::new();
+        let mut appends = Vec::new();
+        let mut reads = Vec::new();
+        for i in 0..12 {
+            let batch: Vec<_> = (1..=100).map(|n| (id(n), comment())).collect();
+            let action = comment();
+            let start = Instant::now();
+            store.append_many(batch)?;
+            let batch_time = start.elapsed();
+            let start = Instant::now();
+            store.append(&single, action)?;
+            let append_time = start.elapsed();
+            let start = Instant::now();
+            let card = store.get(&single)?.unwrap();
+            let read_time = start.elapsed();
+            assert_eq!(card["thread"].as_array().unwrap().len(), 9 + i);
+            if i > 0 {
+                batches.push(batch_time);
+                appends.push(append_time);
+                reads.push(read_time);
+            }
+        }
+        for (name, mut times) in [
+            ("append_many(100)", batches),
+            ("append", appends),
+            ("get", reads),
+        ] {
+            times.sort_unstable();
+            eprintln!("{name} median: {:?}", times[times.len() / 2]);
+        }
         Ok(())
     }
 

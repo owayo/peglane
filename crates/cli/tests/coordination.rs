@@ -290,6 +290,26 @@ impl Drop for Mcp {
 
 #[test]
 fn concurrent_mcp_bridges_keep_pending_requests_in_their_own_conversations() {
+    // Run both bridges under the same Codex parent regardless of which
+    // terminal or agent launched Cargo. Leave other CLI/MCP tests untouched.
+    let exe = std::env::current_exe().unwrap();
+    let name = format!("codex{}", std::env::consts::EXE_SUFFIX);
+    if !exe.ends_with(&name) {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join(name);
+        fs::copy(exe, &parent).unwrap();
+        let test = "concurrent_mcp_bridges_keep_pending_requests_in_their_own_conversations";
+        let output = Command::new(parent)
+            .args(["--exact", test])
+            .output()
+            .unwrap();
+        // A stale --exact filter would also exit successfully with zero tests.
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(test),
+            "{output:?}"
+        );
+        return;
+    }
     let mut node = Node::new("Desk", &peglane_net::new_key().unwrap(), 0, None);
     node.start();
     node.until(&["status"], |s| s["ok"] == true);
@@ -302,6 +322,7 @@ fn concurrent_mcp_bridges_keep_pending_requests_in_their_own_conversations() {
         );
         mcp.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         let session = mcp.call("whoami", json!({}))["session"].clone();
+        assert_eq!(session["provider"], "codex");
         assert_eq!(session["session"], id);
         (mcp, session)
     });
@@ -393,6 +414,11 @@ fn mcp_tools_control_the_same_board_as_the_cli_and_require_human_approval() {
         json!({"name":"approve","arguments":{"card":request["card"]}}),
     );
     assert_eq!(forbidden["error"]["code"], -32602);
+    let forbidden = mcp.rpc(
+        "tools/call",
+        json!({"name":"forget_peer","arguments":{"node_id":"other"}}),
+    );
+    assert_eq!(forbidden["error"]["code"], -32602);
     let pending = mcp.call("task_get", json!({"card":request["card"]}));
     assert_eq!(pending["card"]["approved"], false);
     mcp.call(
@@ -403,6 +429,52 @@ fn mcp_tools_control_the_same_board_as_the_cli_and_require_human_approval() {
     assert_eq!(detail["card"]["handoff"]["approved"], false);
     mcp.call("task_release", owned);
     assert!(node.run(&["show", ISSUE], 0)["card"]["holder"].is_null());
+}
+
+#[test]
+fn removing_an_offline_peer_stops_votes_until_it_reconnects() {
+    let (mut desk, mut mac) = pair();
+    desk.start();
+    mac.start();
+    let peers = desk.until(&["peers"], |r| r["peers"][0]["online"] == true);
+    let id = peers["peers"][0]["node_id"].as_str().unwrap();
+    let forget = ["forget-peer", id];
+    let (code, reply) = cli(desk.home.path(), &forget);
+    assert_ne!(code, 0);
+    assert!(reply["reason"].as_str().unwrap().contains("online"));
+    mac.run(CLAIM, 0);
+    let original = desk.until(&["show", ISSUE], |r| r["card"]["holder"]["node_id"] == id);
+    mac.stop();
+    desk.stop();
+
+    // Deleting a manual address alone leaves the registered PC in the vote.
+    let path = desk.home.path().join("settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    settings["manual_peers"] = json!([]);
+    fs::write(path, settings.to_string()).unwrap();
+    desk.start();
+    let saved = desk.until(&["peers"], |r| r["peers"][0]["online"] == false);
+    assert_eq!(saved["peers"][0]["node_id"], id);
+    let claim = |node: &Node, card: &str| {
+        node.run(&["claim", card, CLAIM[2], CLAIM[3]], 0)["unconfirmed"].clone()
+    };
+    assert_eq!(claim(&desk, "ACME/Sample#13"), json!(["Mac"]));
+    assert_eq!(desk.run(&forget, 0)["peers"], json!([]));
+    assert_eq!(desk.run(&["status"], 0)["peers"], json!([]));
+    assert_eq!(claim(&desk, "ACME/Sample#14"), json!([]));
+    desk.stop();
+    desk.start();
+    let restarted = desk.until(&["status"], |r| r["ok"] == true);
+    assert_eq!(restarted["peers"], json!([]));
+    let card = desk.run(&["show", ISSUE], 0);
+    assert_eq!(card["card"]["holder"]["node_id"], id);
+    assert_eq!(card["card"]["thread"], original["card"]["thread"]);
+
+    // The other computer still has the desktop address and the group key.
+    mac.start();
+    let rejoined = desk.until(&["peers"], |r| r["peers"][0]["online"] == true);
+    assert_eq!(rejoined["peers"][0]["node_id"], id);
+    assert_eq!(claim(&desk, "ACME/Sample#15"), json!([]));
 }
 
 #[test]

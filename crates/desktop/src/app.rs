@@ -358,6 +358,7 @@ struct Screen {
     group: Group,
     collapsed: BTreeSet<String>,
     selected: String,
+    detail_card: Value,
     detail_cache: detail::DetailCache,
     fields: Option<forms::Fields>,
     pending_note: Option<forms::SubmittedNote>,
@@ -453,6 +454,7 @@ impl Screen {
             search: None,
             collapsed: BTreeSet::new(),
             selected: String::new(),
+            detail_card: Value::Null,
             detail_cache: Default::default(),
             fields: None,
             pending_note: None,
@@ -476,9 +478,13 @@ impl Screen {
     }
     fn select(&mut self, id: &str) {
         if self.selected != id {
+            self.detail_card = Value::Null;
             self.detail_cache = Default::default();
         }
-        self.worker.request_detail("");
+        self.worker.request_detail(id);
+        if !id.is_empty() {
+            self.error = None;
+        }
         self.selected = id.to_owned();
         self.fields = None;
         self.confirm = None;
@@ -495,11 +501,6 @@ impl Screen {
         }
     }
     fn submit(&mut self, method: &'static str, params: Value) {
-        if method == "task_get" {
-            self.worker.request_detail(&self.selected);
-            self.error = None;
-            return;
-        }
         let note = self
             .fields
             .as_ref()
@@ -596,19 +597,32 @@ impl Screen {
                             tray::notify(t!(&key).into_owned());
                         }
                         self.alerts = alerts;
+                        // A late event can change history without changing the
+                        // last update time. Use the daemon's version instead.
+                        let new_version =
+                            reconnected || self.data["cards_version"] != snapshot["cards_version"];
                         self.data = snapshot;
                         cards_changed |= full;
                         self.close_hidden_card();
+                        if full
+                            && new_version
+                            && self
+                                .card_index
+                                .get(&self.data, &self.selected)
+                                .is_some_and(|card| card["thread_count"].is_u64())
+                        {
+                            self.worker.request_detail(&self.selected);
+                        }
                     }
                     Err(e) => self.disconnected = Some(e),
                 }
             } else if method == "task_get" {
                 match reply {
-                    Ok(reply)
-                        if reply["card"]["id"] == self.selected
-                            && !list(&reply, "missing").is_empty() =>
-                    {
-                        self.error = Some(t!("missing_files").into_owned());
+                    Ok(mut reply) if reply["card"]["id"] == self.selected => {
+                        self.detail_card = reply["card"].take();
+                        if !list(&reply, "missing").is_empty() {
+                            self.error = Some(t!("missing_files").into_owned());
+                        }
                     }
                     Err(e) => self.error = Some(e),
                     _ => {}
