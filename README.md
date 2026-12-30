@@ -128,13 +128,15 @@ In **Settings → This PC → Language**, choose **Auto**, **日本語** or **En
 
 At startup, **Auto** uses the first Japanese or English entry in the operating system’s preferred languages. If neither appears, Peglane uses English. To check again after changing your OS preferences, select **Auto** again. This setting applies to the desktop, tray and notifications on this PC. It leaves card text and agent sessions unchanged. Changing only the language keeps sync running and sessions on other PCs visible.
 
+### Offline computers
+
 If a computer stays offline, Peglane waits 8 seconds before retrying a failed sync and doubles the delay up to 64 seconds. Rediscovery clears the delay. Claim votes still include offline computers. When a computer reconnects, Peglane can fetch up to eight extra batches of history per peer every four seconds. Regular updates take priority.
 
 To stop waiting for a retired computer, open **Settings → Sync group → Registered PCs** on each remaining PC. If the address appears under **Manual peers**, delete it and save settings first. Select **Remove** beside the offline PC and confirm. From the CLI, find its `node_id` with `peglane peers` and run `peglane forget-peer <NODE_ID>`. Existing claims and history stay on the board. Reconnecting with the same group key registers the computer again.
 
 ### Use multiple configuration folders
 
-In **Settings → Agent integration**, select **Add folders** for Claude Code or Codex. You can select several folders you use for `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. On macOS, press ⌘⇧G in the picker to enter a hidden path such as `~/.claude-private`.
+In **Settings → Agent integration**, select **Add folders** for Claude Code or Codex. You can select several folders you use for `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. On macOS, press `⌘` + `⇧` + `G` in the picker to enter a hidden path such as `~/.claude-private`.
 
 Adding a folder leaves its contents untouched. Use the buttons under a path to register MCP and hooks or install the skill just there. With two or more folders, you can also run either action for all folders of that agent. If a folder has moved, remove it from the list or use the other folders individually.
 
@@ -175,7 +177,7 @@ In rows with issues, the hint below each column heading explains how Peglane gro
 
 Assigning an issue on GitHub alone doesn't move it to **In progress**. A request card moves to **In review** when the session reports its result.
 
-Press `Ctrl+F` (`⌘F` on macOS) to search. Enter `studio #124` to find cards matching both terms. Search by title, repository, issue or PR number, computer name, emoji or agent. Combine the search with filters in the sidebar.
+Press `Ctrl` + `F` (`⌘` + `F` on macOS) to search. Enter `studio #124` to find cards matching both terms. Search by title, repository, issue or PR number, computer name, emoji or agent. Combine the search with filters in the sidebar.
 
 While an approved handoff is pending, the card, search results and filter counts use the handoff recipient. After acceptance, they use the original request destination again.
 
