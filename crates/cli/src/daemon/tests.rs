@@ -469,6 +469,12 @@ fn delayed_stop_allows_board_reads_and_preserves_the_newer_branch() -> Result<()
         let board = app.snapshot("board_list", &json!({}), &actor("other"))?;
         assert_eq!(board["cards"], json!([]));
         assert_eq!(app.shared.lock().sessions.list()[0]["state"], "waiting");
+        let status = app.dispatch(
+            pid,
+            "whoami",
+            json!({"thread_id":"chat", "cwd":dir.path().join("other")}),
+        )?;
+        assert_eq!(status["session"]["cwd"], json!(dir.path()));
         app.dispatch_with_probes(
             pid,
             "hook",
@@ -596,6 +602,62 @@ fn hook_sync_tracks_session_changes_and_skips_unchanged_worktrees() -> Result<()
     let changed = run("Stop", "feature")?;
     assert_ne!(changed, stop);
     assert_ne!(changed, run("SessionEnd", "feature")?);
+    Ok(())
+}
+
+#[test]
+fn mcp_keeps_the_hook_worktree_across_prompts_and_stops() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (app, _dir) = sandbox()?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let call = |method: &str, event: &str, cwd: &str| -> Result<Value> {
+        let mcp = method != "hook";
+        let mut params = json!({"provider":"codex", "session_id":"chat", "thread_id":"chat",
+            "event":event, "cwd":cwd});
+        if mcp {
+            params["clientInfo"] = json!({"name":"codex"});
+        }
+        let reads = reads.clone();
+        let reply = app.dispatch_with_probes(
+            std::process::id(),
+            method,
+            params,
+            &StatusTrace::default(),
+            &mut sessions::inspect,
+            move |path| {
+                if mcp {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+                sessions::Worktree {
+                    repo: Some("org/repo".into()),
+                    branch: path.to_string_lossy().into_owned(),
+                }
+            },
+        )?;
+        wait_for_stop_reads(&app, 0);
+        Ok(reply)
+    };
+    // Without a hook the bridge still supplies the working directory.
+    let status = call("whoami", "", "worktree")?;
+    assert_eq!(status["session"]["branch"], "worktree");
+    reads.store(0, Ordering::Relaxed);
+    // Even an unchanged folder makes the hook authoritative for this run.
+    call("hook", "SessionStart", "worktree")?;
+    call("inbox", "", "original")?;
+    for _ in 0..5 {
+        call("hook", "UserPromptSubmit", "worktree")?;
+        let before = app.shared.lock().sync_revision();
+        for _ in 0..3 {
+            call("inbox", "", "original")?;
+        }
+        assert_eq!(app.shared.lock().sync_revision(), before);
+        call("hook", "Stop", "worktree")?;
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    call("hook", "UserPromptSubmit", "moved")?;
+    let status = call("whoami", "", "original")?;
+    assert_eq!(status["session"]["cwd"], "moved");
+    assert_eq!(status["session"]["branch"], "moved");
     Ok(())
 }
 
@@ -1126,6 +1188,30 @@ fn restart_sessions(app: &App) -> Result<()> {
     s.store = Store::open(&app.home.join("state.sqlite"), "one")?;
     s.sessions = Sessions::restore_claims(&s.store, "one")?;
     s.sessions.refresh();
+    Ok(())
+}
+
+#[test]
+fn resume_checks_the_claiming_directory_independently_of_the_hook() -> Result<()> {
+    let (app, dir) = sandbox()?;
+    let caller = dir.path().join("caller");
+    let claim = |session: &str, cwd: &std::path::Path, resume: bool| {
+        app.dispatch(
+            std::process::id(),
+            "task_claim",
+            json!({"card":"org/repo#2", "clientInfo":{"name":"codex"}, "thread_id":session,
+                   "resume":resume, "cwd":cwd, "github_state":authored(2)}),
+        )
+    };
+    session_hook(&app, "SessionStart", "first")?;
+    let first = claim("first", &caller, false)?;
+    assert_eq!(first["result"], "granted");
+    assert_eq!(first["holder"]["cwd"], json!(caller));
+    assert_eq!(app.shared.lock().sessions.list()[0]["cwd"], json!(app.home));
+    session_hook(&app, "SessionEnd", "first")?;
+    session_hook(&app, "SessionStart", "second")?;
+    assert_eq!(claim("second", dir.path(), true)?["result"], "denied");
+    assert_eq!(claim("second", &caller, true)?["result"], "granted");
     Ok(())
 }
 

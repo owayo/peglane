@@ -1171,6 +1171,11 @@ impl App {
                 // Resolving a hook can bind imported claims without changing presence.
                 hook_changed = hook && before != s.sync_revision();
                 trace.mark(StatusStage::RunObserved);
+                // Git bundles and the same-directory check on resume use the
+                // caller's directory, independently of the displayed worktree.
+                if matches!(method, "task_claim" | "attach_git" | "fetch_git") {
+                    actor["cwd"] = json!(p["cwd"].as_str().unwrap_or_default());
+                }
                 actor
             } else {
                 let settings = &s.settings;

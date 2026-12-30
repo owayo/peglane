@@ -333,6 +333,9 @@ pub struct Sessions {
     // A CLI status probe can run before MCP connects. Only these fresh,
     // unnamed runs may be adopted without an explicit conversation ID.
     status_only: BTreeSet<String>,
+    // A bridge keeps its startup directory even when the conversation moves.
+    // Track the source locally rather than exposing it in session snapshots.
+    hook_worktrees: BTreeSet<String>,
     pending_worktrees: BTreeMap<String, Uuid>,
     checked: Option<Instant>,
 }
@@ -461,6 +464,12 @@ impl Sessions {
         let cwd = nonempty(&params["cwd"])?;
         let run = actor["run_id"].as_str()?;
         let live = self.live.get_mut(run)?;
+        // The first hook may agree with the bridge's current directory.
+        if hook {
+            self.hook_worktrees.insert(run.to_owned());
+        } else if self.hook_worktrees.contains(run) {
+            return None;
+        }
         if live["cwd"] != cwd {
             // Do not display the previous folder's branch while Git is running.
             live["cwd"] = json!(cwd);
@@ -672,6 +681,7 @@ impl Sessions {
 
     pub fn remove(&mut self, run_id: &str) {
         self.pending_worktrees.remove(run_id);
+        self.hook_worktrees.remove(run_id);
         self.status_only.remove(run_id);
         if self.live.remove(run_id).is_some() {
             self.revision += 1;
@@ -747,6 +757,7 @@ impl Sessions {
                 self.revision += 1;
                 self.status_only.remove(run);
                 self.pending_worktrees.remove(run);
+                self.hook_worktrees.remove(run);
                 holder["state"] = json!("interrupted");
                 expired.push(holder.clone());
             }
