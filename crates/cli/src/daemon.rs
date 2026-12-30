@@ -42,8 +42,8 @@ struct CardVersion {
     id: String,
     revision: u64,
     node_id: Value,
-    sessions: Value,
-    online: HashSet<String>,
+    // One identity and its live display fields per distinct visible holder.
+    holders: HashSet<Value>,
     created: DateTime<Utc>,
     expires: DateTime<Utc>,
 }
@@ -169,11 +169,10 @@ impl<'a> HolderSessions<'a> {
         }
     }
 
-    fn decorate(&mut self, holder: &mut Value) {
+    fn presence(&mut self, holder: &Value) -> HolderPresence<'a> {
         let id = holder["node_id"].as_str().unwrap_or_default();
         let Some(node) = self.nodes.get_mut(id) else {
-            holder["state"] = json!("offline");
-            return;
+            return HolderPresence::Offline;
         };
         let index = node.get_or_insert_with(|| {
             if self.local == id {
@@ -183,7 +182,42 @@ impl<'a> HolderSessions<'a> {
             }
         });
         let current = session_key(holder).and_then(|key| index.get(&key).copied());
-        show_session(holder, current);
+        HolderPresence::Online(current)
+    }
+}
+
+enum HolderPresence<'a> {
+    Offline,
+    Online(Option<&'a Value>),
+}
+
+impl HolderPresence<'_> {
+    fn show(&self, holder: &mut Value) {
+        match self {
+            Self::Offline => holder["state"] = json!("offline"),
+            Self::Online(current) => show_session(holder, *current),
+        }
+    }
+
+    fn projection(&self, holder: &Value) -> Value {
+        // Never carry over fields from an earlier match when a session ends.
+        let mut display = peglane_core::session_identity(holder);
+        self.show(&mut display);
+        display
+    }
+}
+
+impl CardVersion {
+    fn presence_matches(
+        &self,
+        local: &[Value],
+        remote: &HashMap<String, Vec<Value>>,
+        peers: &[Peer],
+    ) -> bool {
+        let mut live = HolderSessions::new(&self.node_id, local, remote, peers);
+        self.holders
+            .iter()
+            .all(|h| live.presence(h).projection(h) == *h)
     }
 }
 
@@ -686,14 +720,7 @@ impl State {
         let mut next_version = None;
         if desktop {
             let mut sessions = self.sessions.list();
-            let mut online = HashSet::new();
-            for peer in peers.iter().filter(|p| p.online) {
-                online.insert(peer.node_id.clone());
-                if let Some(live) = self.remote.get(&peer.node_id) {
-                    sessions.extend_from_slice(live);
-                }
-            }
-            result["sessions"] = Value::Array(sessions);
+            let mut unchanged = false;
             // Filtered requests must never populate or hit the unfiltered cache.
             if p.as_object()
                 .is_some_and(|args| args.keys().all(|k| k == "cards_version"))
@@ -702,15 +729,12 @@ impl State {
                 let previous = self.card_version.as_ref().filter(|v| {
                     v.revision == revision
                         && v.node_id == self.settings["node_id"]
-                        && v.sessions == result["sessions"]
-                        && v.online == online
                         && (v.created..=v.expires).contains(&now)
+                        && v.presence_matches(&sessions, &self.remote, peers)
                 });
                 if let Some(v) = previous {
                     result["cards_version"] = json!(v.id);
-                    if p["cards_version"] == v.id {
-                        return Ok(BoardRead { result, data: None });
-                    }
+                    unchanged = p["cards_version"] == v.id;
                 } else {
                     let id = uuid::Uuid::new_v4().to_string();
                     result["cards_version"] = json!(id);
@@ -718,12 +742,20 @@ impl State {
                         id,
                         revision,
                         node_id: self.settings["node_id"].clone(),
-                        sessions: result["sessions"].clone(),
-                        online,
+                        holders: HashSet::new(),
                         created: now,
                         expires: DateTime::<Utc>::MAX_UTC,
                     });
                 }
+            }
+            for peer in peers.iter().filter(|p| p.online) {
+                if let Some(live) = self.remote.get(&peer.node_id) {
+                    sessions.extend_from_slice(live);
+                }
+            }
+            result["sessions"] = Value::Array(sessions);
+            if unchanged {
+                return Ok(BoardRead { result, data: None });
             }
         }
 
@@ -855,9 +887,13 @@ impl BoardRead<'_> {
                 }
             }
             if c["holder"].is_object() {
-                holders
+                let presence = holders
                     .get_or_insert_with(|| HolderSessions::new(&node_id, &sessions, &remote, peers))
-                    .decorate(&mut c["holder"]);
+                    .presence(&c["holder"]);
+                if let Some(version) = &mut next_version {
+                    version.holders.insert(presence.projection(&c["holder"]));
+                }
+                presence.show(&mut c["holder"]);
             }
             c["mine"] = json!(mine);
             c.as_object_mut().unwrap().remove("previous");

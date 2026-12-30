@@ -800,6 +800,28 @@ fn desktop_snapshot_expires_done_cards_only_after_thirty_days() -> Result<()> {
 }
 
 #[test]
+fn desktop_snapshot_keeps_cards_when_an_unassigned_session_changes() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let p = json!({"card":"org/repo#1","github_state":authored(1)});
+    let claim = app.claim(&p, &actor("owner"), false)?;
+    assert_eq!(claim["result"], "granted");
+    session_hook(&app, "SessionStart", "unassigned")?;
+    let poll = |p: &Value| app.snapshot("snapshot", p, &Value::Null);
+    let first = poll(&json!({}))?;
+    let request = json!({"cards_version":first["cards_version"]});
+    let reads = app.shared.lock().snapshot_reads;
+    for (event, expected) in [("Stop", "waiting"), ("UserPromptSubmit", "active")] {
+        session_hook(&app, event, "unassigned")?;
+        let response = poll(&request)?;
+        assert_eq!(response["sessions"][0]["state"], expected);
+        assert_eq!(response["cards_version"], first["cards_version"]);
+        assert!(response.get("cards").is_none());
+        assert_eq!(app.shared.lock().snapshot_reads, reads);
+    }
+    Ok(())
+}
+
+#[test]
 fn desktop_snapshot_tracks_local_sessions_and_online_peers_without_card_writes() -> Result<()> {
     let (app, _dir) = sandbox()?;
     let local = actor("local");
@@ -842,6 +864,35 @@ fn desktop_snapshot_tracks_local_sessions_and_online_peers_without_card_writes()
     assert_eq!(live["sessions"][1]["state"], "waiting");
     assert_eq!(live["cards"][1]["holder"]["state"], "waiting");
     assert!(poll(&mut state, true)?.get("cards").is_none());
+    let reads = state.snapshot_reads;
+    let mut unrelated = actor("unassigned");
+    unrelated["node_id"] = json!("two");
+    state.remote.get_mut("two").unwrap().push(unrelated);
+    for (field, value) in [("state", "waiting"), ("cwd", "new"), ("branch", "feature")] {
+        state.remote.get_mut("two").unwrap()[1][field] = json!(value);
+        let current = poll(&mut state, true)?;
+        assert_eq!(current["sessions"][2][field], value);
+        assert_eq!(current["cards_version"], live["cards_version"]);
+        assert!(current.get("cards").is_none());
+    }
+    state.remote.get_mut("two").unwrap()[0]["cwd"] = json!("elsewhere");
+    assert!(poll(&mut state, true)?.get("cards").is_none());
+    assert_eq!(state.snapshot_reads, reads);
+    for (field, value) in [
+        ("state", "active"),
+        ("display_name", "New name"),
+        ("branch", "updated"),
+        ("account", "new-account"),
+        ("node", "Renamed"),
+    ] {
+        state.remote.get_mut("two").unwrap()[0][field] = json!(value);
+        assert_eq!(poll(&mut state, true)?["cards"][1]["holder"][field], value);
+    }
+    state.remote.get_mut("two").unwrap().remove(0);
+    assert_eq!(
+        poll(&mut state, true)?["cards"][1]["holder"]["state"],
+        "interrupted"
+    );
     let offline = poll(&mut state, false)?;
     assert_eq!(offline["cards"][1]["holder"]["state"], "offline");
     assert_eq!(offline["sessions"], json!([local]));
@@ -2538,6 +2589,9 @@ fn holder_presence_matches_detail_order_and_is_scoped_to_each_response() -> Resu
             online: id == "three" || online,
         });
         let response = state.desktop_at(&json!({}), &peers, Utc::now())?;
+        let request = json!({"cards_version":response["cards_version"]});
+        let cached = state.desktop_at(&request, &peers, Utc::now())?;
+        assert!(cached.get("cards").is_none());
         let cards = &response["cards"];
         assert_eq!(cards.as_array().unwrap().len(), 4);
         for c in cards.as_array().unwrap() {
