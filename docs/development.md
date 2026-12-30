@@ -14,7 +14,7 @@ mise exec -- make build
 mise exec -- make ci
 ```
 
-`make ci` checks formatting, treats Clippy warnings as errors and runs the workspace tests. To exercise [two daemons on loopback](../crates/cli/tests/coordination.rs) without signing in to GitHub or starting an agent, run `mise exec -- cargo test --locked -p peglane-cli --test coordination`. This covers concurrent claims, conflicts after disconnection and recovery after a restart.
+`make ci` checks formatting, treats Clippy warnings as errors and runs workspace tests. It also runs `make lint-workflows` (actionlint) and `make test-store-submit` against a local HTTP server with dummy credentials. To exercise [two daemons on loopback](../crates/cli/tests/coordination.rs) without signing in to GitHub or starting an agent, run `mise exec -- cargo test --locked -p peglane-cli --test coordination`. This covers concurrent claims, conflicts after disconnection and recovery after a restart.
 
 ## Try the board without installing
 
@@ -79,4 +79,4 @@ To retry the latest release without creating a new tag, run **Update Homebrew** 
 
 The updater expects a free app with one x64 package. Manage pricing, markets, images and new languages in Partner Center. For manual changes, leave `store` off and use the artifact. If the job fails, check pending submissions before retrying the failed job. Avoid editing an API draft in the portal. A timeout after commit can mean Microsoft already accepted the update.
 
-`dry_run` always skips publication and checks a disposable test identity, as does packaging without any Store variables. On Windows with the SDK, run `mise exec -- make store-check` to verify a temporary MSIX or export the three identity variables and run `mise exec -- make store` to write `target/dist/store/peglane-<version>-windows-x64.msix`. Neither command installs the app. With a signed Store build, check the Start menu, CLI alias, login, daemon recovery and a desktop-only action after an update. `mise exec -- make ci` includes actionlint and `make test-store-submit`, which uses a local HTTP server and dummy credentials.
+`dry_run` always skips publication and checks a disposable test identity, as does packaging without any Store variables. On Windows with the SDK, run `mise exec -- make store-check` to verify a temporary MSIX or export the three identity variables and run `mise exec -- make store` to write `target/dist/store/peglane-<version>-windows-x64.msix`. Neither command installs the app. With a signed Store build, check the Start menu, CLI alias, login, daemon recovery and a desktop-only action after an update.

@@ -37,7 +37,7 @@ export INSTALL_DIR
 PACKAGE := bash packaging/package-macos.sh
 endif
 
-.PHONY: help setup build release dev fmt fmt-check lint check test ci bundle test-install install uninstall run clean store store-check test-store-submit
+.PHONY: help setup build release dev fmt fmt-check lint check test ci bundle test-install install uninstall run clean store store-check test-store-submit lint-workflows
 
 help: ## Show this help
 	@echo Peglane development commands
@@ -80,7 +80,9 @@ check: fmt-check lint ## Run fmt-check and lint (no changes)
 test: ## Run the tests
 	$(RUN) cargo test $(CARGO_FLAGS) --workspace --no-fail-fast
 
-ci: check test test-store-submit ## Run the same checks as CI (no changes)
+ci: check test test-store-submit lint-workflows ## Run the same checks as CI (no changes)
+
+lint-workflows: ## Check GitHub Actions workflows
 	$(RUN) actionlint
 
 test-store-submit: ## Exercise Store updates against a local test server

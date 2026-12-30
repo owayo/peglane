@@ -14,7 +14,7 @@ mise exec -- make build
 mise exec -- make ci
 ```
 
-`make ci` は書式を検査し、Clippy の警告をエラーとして扱い、ワークスペース全体をテストします。[デーモンを 2 つ起動するテスト](../crates/cli/tests/coordination.rs) は `mise exec -- cargo test --locked -p peglane-cli --test coordination` で実行できます。GitHub へのログインも AI の起動も要りません。同時着手、通信が切れた間の重複、再起動後の復旧を同じ PC で確認できます。
+`make ci` は書式を検査し、Clippy の警告をエラーとして扱い、ワークスペース全体をテストします。`make lint-workflows` で actionlint を実行し、`make test-store-submit` で模擬サーバーとダミーの認証情報を使って提出処理を検査します。[デーモンを 2 つ起動するテスト](../crates/cli/tests/coordination.rs) は `mise exec -- cargo test --locked -p peglane-cli --test coordination` で実行できます。GitHub へのログインも AI の起動も要りません。同時着手、通信が切れた間の重複、再起動後の復旧を同じ PC で確認できます。
 
 ## インストール前に試す
 
@@ -79,4 +79,4 @@ GitHub の環境 `homebrew` は `main` ブランチだけに許可し、tap に�
 
 自動提出の対象は x64 パッケージが 1 つの無料アプリです。価格、対象地域、画像、言語の追加は Partner Center で管理します。手動で更新する版では `store` をオフにして成果物を使います。失敗したジョブを再実行する前に、処理中の申請や下書きを確認してください。API で作った下書きは画面で編集しないでください。確定後のタイムアウトでも申請が受理されている場合があります。
 
-`dry_run` では公開や提出を行いません。Store 変数がすべて未設定のときと同様に、テスト用の製品名で梱包を検査します。Windows SDK がある環境では `mise exec -- make store-check` で一時 MSIX を検査できます。製品情報の環境変数 3 件を設定して `mise exec -- make store` を実行すると、`target/dist/store/peglane-<バージョン>-windows-x64.msix` を作成します。どちらもインストールは行いません。署名済みの Store 版では、更新後にスタートメニュー、CLI のエイリアス、ログイン起動、デーモンの再起動、デスクトップ専用操作を確認します。`mise exec -- make ci` は actionlint と、模擬サーバーとダミーの認証情報を使う `make test-store-submit` も実行します。
+`dry_run` では公開や提出を行いません。Store 変数がすべて未設定のときと同様に、テスト用の製品名で梱包を検査します。Windows SDK がある環境では `mise exec -- make store-check` で一時 MSIX を検査できます。製品情報の環境変数 3 件を設定して `mise exec -- make store` を実行すると、`target/dist/store/peglane-<バージョン>-windows-x64.msix` を作成します。どちらもインストールは行いません。署名済みの Store 版を更新したら、スタートメニューや CLI のエイリアスから起動できるか確認してください。ログイン起動、デーモンの再起動、デスクトップ専用操作も試します。
