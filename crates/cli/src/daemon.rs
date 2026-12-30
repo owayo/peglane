@@ -788,7 +788,21 @@ impl State {
 }
 
 impl BoardData<'_> {
-    fn candidates(&self, reader: peglane_core::BoardSnapshot) -> Result<Vec<Value>> {
+    fn candidates(&mut self, reader: peglane_core::BoardSnapshot) -> Result<Vec<Value>> {
+        if let Some(page) = &mut self.page
+            && !self.p["repo"].is_string()
+            && !self.p["column"].is_string()
+            && self.p["mine"] != true
+            && self.p["to_me"] != true
+        {
+            let rows = reader.page_candidates(self.now - DONE_RETENTION, page.after, page.limit)?;
+            for (status, count) in rows.omitted {
+                if let Some(n) = page.counts.get_mut(&status) {
+                    *n = json!(count);
+                }
+            }
+            return Ok(rows.cards);
+        }
         reader.cards(
             self.actor,
             self.p,
@@ -801,7 +815,7 @@ impl BoardData<'_> {
 impl BoardRead<'_> {
     fn read(self, mut unread: Option<&mut Replies>) -> Result<(Value, Option<CardVersion>)> {
         let mut result = self.result;
-        let Some((reader, data)) = self.data else {
+        let Some((reader, mut data)) = self.data else {
             return Ok((result, None));
         };
         let stored = data.candidates(reader)?;

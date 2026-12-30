@@ -1305,7 +1305,7 @@ fn filtered_lists_and_empty_inbox_skip_the_full_board() -> Result<()> {
             .shared
             .lock()
             .prepare_board(method, p, actor, &[], Utc::now())?;
-        let (reader, data) = board.data.unwrap();
+        let (reader, mut data) = board.data.unwrap();
         Ok(data.candidates(reader)?.len())
     };
     assert_eq!(candidates("inbox", &json!({}), &other)?, 0);
@@ -2802,6 +2802,99 @@ fn board_pages_count_only_visible_cards_and_keep_details_out_of_the_list() -> Re
     for bad in [json!({"limit":0}), json!({"limit":101}), json!({"after":7})] {
         assert!(list(bad).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn default_pages_match_full_visibility_without_decoding_every_completion() -> Result<()> {
+    let (app, _dir) = sandbox()?;
+    let owner = actor("owner");
+    let other = actor("other");
+    app.create(&json!({"title":"private","to":{}}), &other, false)?;
+    app.refresh_created(|| Ok(("octo".into(), vec![authored(7)])))?;
+    let now = Utc::now();
+    {
+        let mut state = app.shared.lock();
+        for (id, holder) in [("gh:org/repo#1", &owner), ("gh:org/repo#2", &other)] {
+            let stamp = state.store.stamp();
+            state.store.append(
+                id,
+                json!({"op":"claim","stamp":stamp,"base":0,"holder":holder,
+                "fields":{"kind":"issue","repo":"org/repo","pr":23}}),
+            )?;
+        }
+        for (id, time) in [
+            (
+                "Rold",
+                Some(now - DONE_RETENTION - chrono::Duration::seconds(1)),
+            ),
+            ("Rexact", Some(now - DONE_RETENTION)),
+            ("Rlegacy", None),
+        ] {
+            state.store.append(
+                id,
+                json!({"op":"create","at":time.map(|t|t.to_rfc3339()),
+                "fields":{"kind":"issue","status":"done"}}),
+            )?;
+        }
+        state.store.append_many((0..35).map(|i| (format!("R{i:03}"),
+            json!({"op":"create","at":now.to_rfc3339(),"fields":{"kind":"request","status":"todo"}}))))?;
+    }
+    let check = |viewer: &Value| -> Result<usize> {
+        let mut state = app.shared.lock();
+        let stored = state.store.cards()?;
+        let feeds = sync::created_feeds(&stored, "one");
+        let mut after = None;
+        let mut decoded = 0;
+        let mut conflicts = 0;
+        loop {
+            let mut p = json!({"limit":4});
+            if let Some(id) = after.take() {
+                p["after"] = id;
+            }
+            let mut reference = BoardPage::new(&p)?;
+            let mut cards = vec![];
+            for card in &stored {
+                if !retained(card, &feeds, now, None) {
+                    continue;
+                }
+                if let Some(mut c) = visible(card.clone(), viewer)
+                    && reference.includes(&c, cards.len())
+                {
+                    state.decorate(&mut c, &[]);
+                    c["mine"] = json!(same(viewer, &c["holder"]));
+                    cards.push(list_card(c));
+                }
+            }
+            let prepare =
+                |state: &mut State| state.prepare_board("board_list", &p, viewer, &[], now);
+            let (reader, mut data) = prepare(&mut state)?.data.unwrap();
+            decoded += data.candidates(reader)?.len();
+            let (result, _) = prepare(&mut state)?.read(None)?;
+            assert_eq!(result["cards"], json!(cards));
+            assert_eq!(result["counts"], reference.counts);
+            let next = reference.more.then(|| cards.last().unwrap()["id"].clone());
+            assert_eq!(result.get("next_after"), next.as_ref());
+            conflicts += cards.iter().filter(|c| c["pr_conflict"] == true).count();
+            if next.is_none() {
+                break;
+            }
+            after = next;
+        }
+        assert_eq!(conflicts, 2);
+        Ok(decoded)
+    };
+    let before = check(&owner)?;
+    app.shared.lock().store.append_many((0..500).map(|i| {
+        (
+            format!("RD{i:03}"),
+            json!({"op":"create","at":now.to_rfc3339(),"fields":{"kind":"issue","status":"done"}}),
+        )
+    }))?;
+    assert_eq!(check(&owner)?, before);
+    check(&other)?;
+    app.refresh_created(|| Ok(("other".into(), vec![])))?;
+    check(&owner)?;
     Ok(())
 }
 

@@ -1,6 +1,8 @@
 //! A node's sequence number is its replication cursor. The HLC orders events
 //! across nodes, including events learned via a third computer.
+mod page;
 mod replay;
+pub use page::PageCandidates;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -499,7 +501,10 @@ impl Store {
                 json_extract(value, '$.creator.node_id'), json_extract(value, '$.creator.session'), id
              ) WHERE json_extract(value, '$.creator.session') IS NOT NULL;
              CREATE INDEX IF NOT EXISTS card_status ON cards (json_extract(value, '$.status'), id);
-             CREATE INDEX IF NOT EXISTS unfinished_cards ON cards(id)
+             CREATE INDEX IF NOT EXISTS unfinished_cards ON cards(
+                id, json_extract(value, '$.status'), json_extract(value, '$.kind'),
+                json_type(value, '$.approved'), json_extract(value, '$.created_feed')
+             )
                 WHERE json_extract(value, '$.status') IS NOT 'done';
              CREATE INDEX IF NOT EXISTS approved_handoffs ON cards (id)
                 WHERE json_extract(value, '$.handoff.approved') = 1;

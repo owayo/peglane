@@ -5,7 +5,7 @@ mod reducer;
 mod store;
 pub use claims::*;
 pub use reducer::reduce;
-pub use store::{BoardSnapshot, Stamp, Store};
+pub use store::{BoardSnapshot, PageCandidates, Stamp, Store};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
