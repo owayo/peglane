@@ -1,9 +1,12 @@
-name: Verify installers
+name: Verify installer downloads
 
 on:
   workflow_call:
     inputs:
       version:
+        type: string
+        required: true
+      macos_checksums:
         type: string
         required: true
       revision:
@@ -18,16 +21,18 @@ permissions:
 
 jobs:
   verify:
-    name: Install, upgrade and remove (${{ matrix.os }})
+    name: ${{ matrix.check }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
+            check: Install, upgrade and remove (windows-latest)
             installer: peglane-${{ inputs.version }}-windows-x64-setup.exe
             archive: peglane-${{ inputs.version }}-x86_64-pc-windows-msvc.zip
-          - os: macos-latest
+          - os: ubuntu-latest
+            check: Verify macOS downloads
             installer: peglane-${{ inputs.version }}-macos-arm64.pkg
             archive: peglane-${{ inputs.version }}-aarch64-apple-darwin.tar.gz
     steps:
@@ -63,17 +68,13 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           [IO.Compression.ZipFile]::ExtractToDirectory("$PWD\target\dist\$env:ARCHIVE", "$PWD\target\release")
           ./packaging/package-windows.ps1 verify-ci
-      - name: Verify Apple Silicon app, CLI and LaunchAgent
-        if: runner.os == 'macOS'
+      - name: Compare the downloads with the files tested on the Mac
+        if: runner.os == 'Linux'
         env:
-          ARCHIVE: ${{ matrix.archive }}
-          PACKAGE: ${{ matrix.installer }}
+          EXPECTED: ${{ inputs.macos_checksums }}
         run: |
-          mkdir -p target/release
-          tar -xzf "target/dist/$ARCHIVE" -C target/release
-          pkgutil --expand-full "target/dist/$PACKAGE" target/check
-          for binary in peglane peglane-desktop; do
-            cmp "target/release/Peglane.app/Contents/MacOS/$binary" \
-                "target/check/Peglane.pkg/Payload/Peglane.app/Contents/MacOS/$binary"
-          done
-          bash packaging/package-macos.sh verify-ci
+          actual=$(bash packaging/package-macos.sh checksums)
+          if [[ -z "$EXPECTED" || "$actual" != "$EXPECTED" ]]; then
+            echo "::error::The downloaded PKG or archive differs from the macOS build"
+            exit 1
+          fi

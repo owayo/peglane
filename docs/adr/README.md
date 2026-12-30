@@ -40,5 +40,6 @@
 | 0036 | [Count visible board pages from a pinned snapshot](0036-board-indexes.md) | Accepted |
 | 0037 | [Send compact cards and validate visible holder presence](0037-desktop-summaries.md) | Accepted |
 | 0038 | [Use mimalloc in the Windows executables](0038-windows-allocator.md) | Accepted |
+| 0039 | [Verify the macOS packages on the build runner](0039-macos-package-checks.md) | Accepted |
 
 [Development guide](../development.md)

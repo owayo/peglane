@@ -57,6 +57,10 @@ Windows では `mise exec -- make install` を実行します。インストー�
 
 [CI](../.github/workflows/ci.yml) は Windows x64 と Apple Silicon Mac でコードを検査し、配布物を作ります。GitHub のランナーでは初回インストール、停止したデーモンの CLI からの再起動、MCP 接続中の上書き、削除を確認します。更新中も別のフォルダのポータブル版が動き続けることを確認します。
 
+CI と Release は、それぞれ [1 台の Mac](adr/0039-macos-package-checks.md) でテストからインストールまでを実行します。`make test-install` で照合するのは、アーカイブと PKG に含まれる CLI とデスクトップアプリです。続いて同じ Mac で PKG を 2 回実行し、最後にアプリを削除します。
+
+アップロード後は、Ubuntu ランナーがアーカイブと PKG をダウンロードし、SHA-256 を Mac での計算結果と照合します。Windows 版の検証には ZIP と EXE をダウンロードした別のランナーを使います。
+
 Windows のランナーでは、初回インストールと上書きの直後に、インストール先の CLI の内部コマンド `check-daemon` で名前付きパイプの接続先と実行ファイルを照合します。`status` を先に実行すると、停止中のタスクが再起動して起動失敗を見落とすことがあります。インストーラーは `check-daemon --wait` で起動を最長 3 分待ちます。
 
 既定ブランチから [Release](../.github/workflows/release.yml) を手動で実行します。**既定では公開します。** 試すときは `dry_run` を選択してください。コミットやタグを push せず、リリースも公開せずに配布物を検査できます。

@@ -137,6 +137,8 @@ jobs:
 
   build:
     needs: prepare-release
+    outputs:
+      macos_checksums: ${{ steps.macos.outputs.checksums }}
     env:
       ZIP: peglane-${{ needs.prepare-release.outputs.version }}-${{ matrix.target }}.zip
       TAR_GZ: peglane-${{ needs.prepare-release.outputs.version }}-${{ matrix.target }}.tar.gz
@@ -222,6 +224,13 @@ jobs:
           cp target/${{ matrix.target }}/release/{peglane,peglane-desktop} target/release/
           bash packaging/package-macos.sh bundle
           bash packaging/package-macos.sh test-install
+      - name: Install, upgrade and remove the Apple Silicon PKG
+        id: macos
+        if: runner.os == 'macOS'
+        run: |
+          bash packaging/package-macos.sh verify-ci
+          checksums=$(bash packaging/package-macos.sh checksums)
+          echo "checksums=$checksums" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: target/dist/${{ runner.os == 'Windows' && env.ZIP || env.TAR_GZ }}
@@ -237,6 +246,7 @@ jobs:
     needs: [prepare-release, build]
     uses: ./.github/workflows/installers.yml
     with:
+      macos_checksums: ${{ needs.build.outputs.macos_checksums }}
       version: ${{ needs.prepare-release.outputs.version }}
       revision: ${{ needs.prepare-release.outputs.commit }}
       preview: ${{ inputs.dry_run }}
@@ -376,7 +386,7 @@ jobs:
           {
             echo "## Peglane $TAG"
             echo "Dry run — $DRY_RUN"
-            echo "Prepare — $PREPARE / Build — $BUILD / Installers — $INSTALLERS / Release — $RELEASE"
+            echo "Prepare — $PREPARE / Build and macOS installation — $BUILD / Downloads and Windows installation — $INSTALLERS / Release — $RELEASE"
             echo "[Homebrew Cask](https://github.com/owayo/homebrew-peglane) — $HOMEBREW"
             echo "Microsoft Store submission — $STORE"
             if [ "$RELEASE" = success ]; then

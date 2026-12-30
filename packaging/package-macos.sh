@@ -87,11 +87,18 @@ case "$1" in
         fi
         tar -xzf "$archive" -C "$stage"
         verify_app "$stage/Peglane.app"
+        for bin in peglane peglane-desktop; do
+            cmp "$stage/Peglane.app/Contents/MacOS/$bin" "$app/Contents/MacOS/$bin"
+        done
         bash packaging/test-pkg-distribution.sh "$pkg" "$stage"
         bash packaging/test-pkg-upgrade.sh "$component/Scripts"
         bash packaging/test-install-macos.sh "$stage" "$component/Scripts/stop-peglane"
         ;;
     uninstall|run) bash packaging/local-macos.sh "$1" ;;
+    checksums)
+        # Compare the exact PKG and archive across runners without sending local paths.
+        openssl dgst -sha256 "$pkg" "$archive" | awk '{print $NF}' | paste -sd ' ' -
+        ;;
     verify-ci)
         [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]
         [[ ! -e "$installed" && ! -e /usr/local/bin/peglane ]]

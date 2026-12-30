@@ -23,22 +23,10 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  quality:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          minimum_release_age: 14d
-          cache: false
-      - run: make setup
-      - run: make ci
-
   # macOS の空き待ちで Windows の検査を止めない。
   build:
     outputs:
+      macos_checksums: ${{ steps.macos.outputs.checksums }}
       version: ${{ steps.version.outputs.version }}
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -85,6 +73,11 @@ jobs:
             echo "SETUP=peglane-$version-windows-x64-setup.exe"
             echo "PKG=peglane-$version-macos-arm64.pkg"
           } >> "$GITHUB_ENV"
+      - name: Check the workspace and workflows on macOS
+        if: runner.os == 'macOS'
+        run: |
+          make setup
+          make ci
       - name: Lint on Windows
         if: runner.os == 'Windows'
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
@@ -93,6 +86,13 @@ jobs:
         run: cargo test --locked --workspace --no-fail-fast
       - name: Build and verify the native packages
         run: mise exec -- make test-install
+      - name: Install, upgrade and remove the Apple Silicon PKG
+        id: macos
+        if: runner.os == 'macOS'
+        run: |
+          bash packaging/package-macos.sh verify-ci
+          checksums=$(bash packaging/package-macos.sh checksums)
+          echo "checksums=$checksums" >> "$GITHUB_OUTPUT"
       - name: Verify the unsigned MSIX
         if: runner.os == 'Windows'
         run: mise exec -- make store-check
@@ -111,5 +111,6 @@ jobs:
     needs: build
     uses: ./.github/workflows/installers.yml
     with:
+      macos_checksums: ${{ needs.build.outputs.macos_checksums }}
       version: ${{ needs.build.outputs.version }}
       revision: ${{ github.sha }}
