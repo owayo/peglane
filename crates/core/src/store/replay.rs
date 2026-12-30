@@ -67,8 +67,9 @@ fn advance_cursors<'a>(
     for node in nodes {
         let old = cursor(tx, node)?;
         let mut seq = old;
-        let mut stmt =
-            tx.prepare("SELECT seq, card FROM events WHERE node = ?1 AND seq > ?2 ORDER BY seq")?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT seq, card FROM events WHERE node = ?1 AND seq > ?2 ORDER BY seq",
+        )?;
         let mut rows = stmt.query(params![node, old])?;
         while let Some(row) = rows.next()? {
             if row.get::<_, i64>(0)? != seq + 1 {
@@ -98,11 +99,11 @@ fn advance_cursors<'a>(
                 }));
         }
         if seq > old {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO received (node, seq) VALUES (?1, ?2)
                  ON CONFLICT(node) DO UPDATE SET seq = excluded.seq",
-                params![node, seq],
-            )?;
+            )?
+            .execute(params![node, seq])?;
         }
     }
     Ok(dirty)
@@ -242,13 +243,14 @@ fn touches_attachments(db: &Connection, card: &str, current: Option<&Value>) -> 
 
 fn write_card(tx: &Transaction<'_>, card: &str, current: Option<&Value>) -> Result<()> {
     if let Some(value) = current {
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO cards (id, value) VALUES (?1, ?2)
              ON CONFLICT(id) DO UPDATE SET value = excluded.value",
-            params![card, value.to_string()],
-        )?;
+        )?
+        .execute(params![card, value.to_string()])?;
     } else {
-        tx.execute("DELETE FROM cards WHERE id = ?1", [card])?;
+        tx.prepare_cached("DELETE FROM cards WHERE id = ?1")?
+            .execute([card])?;
     }
     Ok(())
 }

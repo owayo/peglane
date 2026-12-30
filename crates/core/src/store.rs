@@ -399,6 +399,8 @@ impl Store {
     pub fn open(path: &Path, node_id: &str) -> Result<Self> {
         ensure!(!node_id.is_empty(), "missing node ID");
         let db = Connection::open(path)?;
+        // Keep write and replay statements hot alongside the indexed board queries.
+        db.set_prepared_statement_cache_capacity(64);
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
@@ -594,11 +596,8 @@ impl Store {
     pub fn get(&self, card: &str) -> Result<Option<Value>> {
         let data: Option<String> = self
             .db
-            .query_row(
-                "SELECT value FROM current_cards WHERE id = ?1",
-                [card],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT value FROM current_cards WHERE id = ?1")?
+            .query_row([card], |row| row.get(0))
             .optional()?;
         Ok(data.map(|text| serde_json::from_str(&text)).transpose()?)
     }
@@ -659,7 +658,7 @@ impl Store {
     }
 
     fn cursors(&self) -> Result<BTreeMap<String, i64>> {
-        let mut stmt = self.db.prepare("SELECT node, seq FROM received")?;
+        let mut stmt = self.db.prepare_cached("SELECT node, seq FROM received")?;
         Ok(stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
@@ -671,7 +670,7 @@ impl Store {
 
     pub fn delta(&self, summary: &Value) -> Result<Value> {
         let peer: BTreeMap<String, i64> = serde_json::from_value(summary.clone())?;
-        let mut stmt = self.db.prepare(
+        let mut stmt = self.db.prepare_cached(
             "SELECT seq, millis, counter, card, action FROM events
              WHERE node = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq",
         )?;
@@ -734,9 +733,8 @@ impl Store {
 
 fn cursor(tx: &Transaction<'_>, node: &str) -> Result<i64> {
     Ok(tx
-        .query_row("SELECT seq FROM received WHERE node = ?1", [node], |row| {
-            row.get(0)
-        })
+        .prepare_cached("SELECT seq FROM received WHERE node = ?1")?
+        .query_row([node], |row| row.get(0))
         .optional()?
         .unwrap_or(0))
 }
@@ -762,31 +760,32 @@ fn insert_event(tx: &Transaction<'_>, mut event: Event, local_echo: bool) -> Res
         event.encoded_len(&encoded)? <= MAX_EVENT,
         "event exceeds 16 MiB"
     );
-    let changed = tx.execute(
-        "INSERT INTO events (node, seq, millis, counter, card, action)
+    let changed = tx
+        .prepare_cached(
+            "INSERT INTO events (node, seq, millis, counter, card, action)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(node, seq) DO NOTHING",
-        params![
+        )?
+        .execute(params![
             stamp.node,
             event.seq,
             stamp.millis,
             stamp.counter,
             event.card,
             encoded
-        ],
-    )?;
+        ])?;
     if changed == 0 {
         // Replay is normal. Reusing a sequence with different content suggests
         // that an old backup has been restored or a node ID has been copied.
-        let same = tx.query_row(
-            "SELECT millis, counter, card, action FROM events WHERE node = ?1 AND seq = ?2",
-            params![stamp.node, event.seq],
-            |row| {
+        let same = tx
+            .prepare_cached(
+                "SELECT millis, counter, card, action FROM events WHERE node = ?1 AND seq = ?2",
+            )?
+            .query_row(params![stamp.node, event.seq], |row| {
                 Ok(row.get::<_, i64>(0)? == stamp.millis
                     && row.get::<_, u32>(1)? == stamp.counter
                     && row.get::<_, String>(2)? == event.card
                     && row.get::<_, String>(3)? == encoded)
-            },
-        )?;
+            })?;
         ensure!(same, "conflicting sequence for node {}", stamp.node);
     } else {
         ensure!(!local_echo, "peer created an event under our node ID");
@@ -1383,6 +1382,60 @@ mod tests {
         assert_eq!(store.attachment_revision(), files);
         assert_eq!(store.summary()?, json!({}));
         assert!(store.cards()?.is_empty());
+
+        // Reuse the same statements after the aborted batch, with new bindings.
+        store.append("R3", create("Retry"))?;
+        assert_eq!(store.summary()?, json!({"one":1}));
+        assert_eq!(store.get("R3")?.unwrap()["title"], "Retry");
+        assert!(store.get("R1")?.is_none());
+        assert!(store.get("R2")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "manual release-mode measurement"]
+    fn measure_card_writes() -> Result<()> {
+        use std::time::Instant;
+
+        let mut store = memory("local")?;
+        let id = |n| format!("gh:org/repo#{n}");
+        let comment = || json!({"op":"comment","note":"Progress","at":"2026-12-02T00:00:00Z"});
+        store.append_many((1..=784).flat_map(|n| {
+            let create = json!({"op":"create","fields":{"kind":"issue","title":"Work",
+                "repo":"org/repo","number":n,"approved":true,"status":"todo"}});
+            std::iter::once((id(n), create)).chain((0..8).map(move |_| (id(n), comment())))
+        }))?;
+        let single = id(101);
+        let mut batches = Vec::new();
+        let mut appends = Vec::new();
+        let mut reads = Vec::new();
+        for i in 0..12 {
+            let batch: Vec<_> = (1..=100).map(|n| (id(n), comment())).collect();
+            let action = comment();
+            let start = Instant::now();
+            store.append_many(batch)?;
+            let batch_time = start.elapsed();
+            let start = Instant::now();
+            store.append(&single, action)?;
+            let append_time = start.elapsed();
+            let start = Instant::now();
+            let card = store.get(&single)?.unwrap();
+            let read_time = start.elapsed();
+            assert_eq!(card["thread"].as_array().unwrap().len(), 9 + i);
+            if i > 0 {
+                batches.push(batch_time);
+                appends.push(append_time);
+                reads.push(read_time);
+            }
+        }
+        for (name, mut times) in [
+            ("append_many(100)", batches),
+            ("append", appends),
+            ("get", reads),
+        ] {
+            times.sort_unstable();
+            eprintln!("{name} median: {:?}", times[times.len() / 2]);
+        }
         Ok(())
     }
 
